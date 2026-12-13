@@ -682,6 +682,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Space+X exports the song's clips as a MIDI file: to `untitled.mid`
+    /// in the sessions folder before the song has a name, and beside the
+    /// session, named after it, once it has one.
+    #[test]
+    fn space_x_exports_the_clips_as_a_midi_file() {
+        use phosphor_core::clip::NoteSnapshot;
+        let dir = projects("midiexport");
+        let mut app = ready_to_save(&dir, InstrumentType::Synth);
+        let ti = app.nav.track_cursor;
+        app.nav.tracks[ti].clips.push(Clip {
+            number: 1, width: 4, has_content: true,
+            start_tick: 3840, length_ticks: 3840,
+            notes: vec![NoteSnapshot { note: 62, velocity: 99, start_tick: 0, duration_ticks: 960, muted: false }],
+            hidden_notes: Vec::new(),
+            controls: Vec::new(),
+        });
+
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('x'));
+        let unnamed = dir.join("untitled.mid");
+        let bytes = std::fs::read(&unnamed).expect("space+x wrote nothing");
+        assert_eq!(&bytes[..4], b"MThd");
+        assert!(
+            bytes.windows(3).any(|w| w == [0x90, 62, 99]),
+            "the clip's note is not in the file",
+        );
+        let status = app.live_status().unwrap_or_default();
+        assert!(status.starts_with("exported: untitled.mid"), "{status:?}");
+
+        app.session_path = Some(dir.join("riff.phos"));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('x'));
+        assert!(dir.join("riff.mid").is_file(), "a named song did not export beside itself");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Space+S is Save As, always — and it saves into the folder the picker
     /// was walked into, which the next picker then opens on.
     #[test]

@@ -63,6 +63,9 @@ impl App {
                 // `/` inside it is still the typed path.
                 self.open_session_picker();
             }
+            SpaceAction::ExportMidi => {
+                self.export_midi();
+            }
             SpaceAction::Delete => {
                 self.handle_delete_request();
             }

@@ -41,6 +41,16 @@ struct Cli {
     /// it keeps up, then exit. Takes about half a minute.
     #[arg(long)]
     benchmark: bool,
+
+    /// Export a saved session's clips as a Standard MIDI File, one track per
+    /// instrument track, then exit. Writes `<session>.mid` beside the session
+    /// unless --output says where.
+    #[arg(long, value_name = "SESSION")]
+    export_midi: Option<std::path::PathBuf>,
+
+    /// Where --export-midi writes its file.
+    #[arg(long, value_name = "FILE", requires = "export_midi")]
+    output: Option<std::path::PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -48,6 +58,14 @@ fn main() -> Result<()> {
 
     if cli.deck_layout {
         println!("{}", phosphor_app::surface::layout::layout_json());
+        return Ok(());
+    }
+
+    if let Some(session_path) = cli.export_midi {
+        let session = phosphor_app::session::load(&session_path)?;
+        let out = cli.output.unwrap_or_else(|| session_path.with_extension("mid"));
+        phosphor_app::midi_file::write(&out, &session)?;
+        println!("{}", out.display());
         return Ok(());
     }
 

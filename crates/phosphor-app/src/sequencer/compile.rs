@@ -24,7 +24,7 @@
 //! [`Bounce::stops_playback`] says so, and the caller acts on it.
 
 use phosphor_core::clip::{ClipEvent, MidiClip, NoteSnapshot};
-use phosphor_core::pattern::compile_cycle;
+use phosphor_core::pattern::{compile_cycle, PatternEvent};
 
 use super::SequencerState;
 use crate::state::Clip;
@@ -84,6 +84,34 @@ pub fn bounce_chain(state: &SequencerState, playhead: i64, clips: &[Clip]) -> Op
         return bounce_pattern(state, playhead, clips);
     }
 
+    let (events, length) = compile_chain(state);
+    finish(state, events, length, playhead, clips)
+}
+
+/// What the sequencer plays over a song, one time round, for the MIDI export:
+/// the chain with its repeats expanded, or, without one, the slot that is
+/// live — the one the transport plays, which need not be the one the editor
+/// is showing.
+///
+/// Both are anchored at tick zero, as the audio thread anchors them (see
+/// `PatternPlayer::locate` in `phosphor-core`), so laying copies end to end
+/// from bar 1 is the part as the song hears it. `None` for a sequencer with
+/// nothing switched on.
+#[must_use]
+pub fn song_cycle(state: &SequencerState) -> Option<(Vec<PatternEvent>, i64)> {
+    let (events, length) = if state.is_chained() {
+        compile_chain(state)
+    } else {
+        let block = state.block(state.live_slot() as usize);
+        let mut events = Vec::new();
+        compile_cycle(&block, 0, &mut events);
+        (events, block.length_ticks())
+    };
+    (!events.is_empty() && length > 0).then_some((events, length))
+}
+
+/// The chain's entries in order, repeats expanded, and its total length.
+fn compile_chain(state: &SequencerState) -> (Vec<PatternEvent>, i64) {
     let mut events = Vec::new();
     let mut origin = 0i64;
     for entry in state.chain() {
@@ -97,12 +125,12 @@ pub fn bounce_chain(state: &SequencerState, playhead: i64, clips: &[Clip]) -> Op
         }
     }
     events.sort_by_key(|e| e.tick);
-    finish(state, events, origin, playhead, clips)
+    (events, origin)
 }
 
 fn finish(
     state: &SequencerState,
-    events: Vec<phosphor_core::pattern::PatternEvent>,
+    events: Vec<PatternEvent>,
     length_ticks: i64,
     playhead: i64,
     clips: &[Clip],
