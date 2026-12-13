@@ -2,8 +2,8 @@
 //!
 //! # The layout
 //!
-//! Which key plays what is a profile — qwerty by default, the way most DAWs
-//! lay it out:
+//! Which key plays what is a musical layout — piano by default, the way most
+//! DAWs lay it out, drawn here on a QWERTY keyboard:
 //!
 //! ```text
 //!   w e   t y u   o p          black keys
@@ -12,9 +12,10 @@
 //!  c v  velocity down / up
 //! ```
 //!
-//! azerty, qwertz and a two-row tracker layout come built in, and more can be
-//! written into `keyboard.json`; Space+Shift+K steps through them. See
-//! [`crate::keyboard_layouts`].
+//! A layout names physical keys, not letters, so it sits under the same
+//! fingers on AZERTY, QWERTZ or Dvorak. Tracker and two isomorphic grids
+//! come built in, more can be written into `keyboard.json`, and
+//! Space+Shift+K steps through them. See [`crate::keyboard_layouts`].
 //!
 //! Every other printable key is swallowed while the keyboard is on: a letter
 //! next to the piano is a command to the rest of the app, and a stray one
@@ -90,8 +91,8 @@ pub(crate) enum Outcome {
 
 #[derive(Debug, Clone, Copy)]
 struct Held {
-    /// The key as the layout knows it, so its release finds it whatever
-    /// Shift did to the character.
+    /// The physical key, by its QWERTY name, so its release finds it
+    /// whatever Shift did to the character.
     key: char,
     note: u8,
     /// When this key was last seen, struck or repeated.
@@ -169,9 +170,16 @@ impl VirtualKeys {
     }
 
     /// Space+K. Switched off, every note still down is let go.
+    /// Switched on, the typing layout is looked at again, so a change of
+    /// input source since last time is followed.
     pub(crate) fn toggle(&mut self) -> Vec<Note> {
         self.on = !self.on;
-        if self.on { Vec::new() } else { self.release_all() }
+        if !self.on {
+            return self.release_all();
+        }
+        self.layouts.refresh_typing();
+        self.refresh_banner();
+        Vec::new()
     }
 
     /// Space+Shift+K: the next layout profile. Notes down are let go, since
@@ -212,7 +220,8 @@ impl VirtualKeys {
         // field opened or the keyboard went off.
         if key.kind == KeyEventKind::Release {
             if let KeyCode::Char(c) = key.code {
-                if let Some(at) = self.held.iter().position(|h| self.same_key(h.key, c)) {
+                let key = self.layouts.key_of(c);
+                if let Some(at) = self.held.iter().position(|h| Some(h.key) == key) {
                     let held = self.held.remove(at);
                     return Outcome::Played(vec![Note::Off { note: held.note }]);
                 }
@@ -231,11 +240,11 @@ impl VirtualKeys {
         if c == ' ' || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return Outcome::Pass;
         }
-        let semi = match self.layouts.current().role(c) {
-            None => return Outcome::Played(Vec::new()),
-            Some(Role::Octave(by)) => return self.shift_octave(by),
-            Some(Role::Velocity(by)) => return self.shift_velocity(by),
-            Some(Role::Note(semi)) => semi,
+        let Some((at, role)) = self.layouts.find(c) else { return Outcome::Played(Vec::new()) };
+        let semi = match role {
+            Role::Octave(by) => return self.shift_octave(by),
+            Role::Velocity(by) => return self.shift_velocity(by),
+            Role::Note(semi) => semi,
         };
         // A key held down repeats. With releases on, the terminal says so,
         // and the note simply carries on. Octave and velocity keys sweep.
@@ -243,12 +252,7 @@ impl VirtualKeys {
             return Outcome::Played(Vec::new());
         }
         let Some(note) = self.note_for(semi) else { return Outcome::Played(Vec::new()) };
-        Outcome::Played(self.strike(key_id(semi), note, now))
-    }
-
-    /// Whether character `c` is the key a held note was struck on.
-    fn same_key(&self, held: char, c: char) -> bool {
-        matches!(self.layouts.current().role(c), Some(Role::Note(semi)) if key_id(semi) == held)
+        Outcome::Played(self.strike(at, note, now))
     }
 
     fn note_for(&self, semi: u8) -> Option<u8> {
@@ -335,8 +339,9 @@ impl VirtualKeys {
 
     /// The notes the lowest and highest key play, by name.
     fn range(&self) -> String {
-        let lo = self.note_for(0).map_or("-".into(), note_name);
-        let hi = self.note_for(self.layouts.current().top()).map_or("-".into(), note_name);
+        let (lo, hi) = self.layouts.current().span();
+        let lo = self.note_for(lo).map_or("-".into(), note_name);
+        let hi = self.note_for(hi).map_or("-".into(), note_name);
         format!("{lo}–{hi}")
     }
 
@@ -346,22 +351,15 @@ impl VirtualKeys {
     }
 
     fn refresh_banner(&mut self) {
-        let layout = self.layouts.current();
         self.banner = format!(
             "♪ KEYS {} {} · vel {} · {}{} · spc+K layout · spc+k exit",
-            layout.name,
+            self.layouts.current().name,
             self.range(),
             self.velocity,
-            layout.help(),
+            self.layouts.help(),
             if self.releases { "" } else { " · no key-up: notes end on auto-repeat" }
         );
     }
-}
-
-/// A held note is known by its semitone in the layout rather than the
-/// character typed, so Shift or Caps Lock on its release can't lose it.
-fn key_id(semi: u8) -> char {
-    char::from(semi)
 }
 
 fn note_name(n: u8) -> String {
@@ -635,13 +633,13 @@ mod tests {
         keys.key(&press('a'), false, t);
         let (off, words) = keys.next_layout();
         assert_eq!(off, vec![Note::Off { note: 60 }], "a held note outlived its layout");
-        assert_eq!(words, "keys: layout azerty");
-        assert!(keys.banner().contains("azerty"));
+        assert_eq!(words, "keys: layout tracker");
+        assert!(keys.banner().contains("tracker"));
         assert_eq!(
             keys.key(&press('q'), false, t),
-            Outcome::Played(vec![Note::On { note: 60, velocity: 100 }])
+            Outcome::Played(vec![Note::On { note: 72, velocity: 100 }])
         );
-        assert_eq!(keys.range(), "C4–F5");
+        assert_eq!(keys.range(), "C4–E6");
     }
 
     /// Released with Shift down, a key still finds its note.

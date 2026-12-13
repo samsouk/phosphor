@@ -335,34 +335,49 @@ program with `program`.
 - Press **`Space` then `k`** and the letter keys play the selected instrument, like a
   plugged-in MIDI keyboard: it records, step-records and works in the practice room.
   `Space` then `k` again gives the letters back
-- With the default **qwerty** layout `a s d f g h j k l ; '` are the white keys from C,
-  `w e t y u o p` the black keys, `z`/`x` move down or up an octave and `c`/`v` lower
-  or raise velocity (starts at C4, 100)
-- **Layout profiles**: `Space` then `K` (Shift+K) steps through them and remembers the
-  choice. Built in:
+- With the default **piano** layout the home row is the white keys from C and the row
+  above it the black keys, the bottom-left keys move the octave and velocity — on US
+  QWERTY that's `a s d f g h j k l ; '`, `w e t y u o p`, `z`/`x` octave, `c`/`v`
+  velocity (starts at C4, 100)
+- **Musical layouts are by key position, not by letter**, so they sit under the same
+  fingers whatever you type on. On macOS Phosphor asks the system which layout is
+  active (each time the keyboard is switched on), so AZERTY, QWERTZ, Dvorak or anything
+  else just works, and the status bar names the keys as printed on yours (`w/x octave`
+  on AZERTY). Elsewhere, set `"typing"` in the file below (`qwerty`, `azerty`,
+  `qwertz`, `dvorak`); it also overrides what macOS says
+- `Space` then `K` (Shift+K) steps through the musical layouts and remembers the choice.
+  Built in, drawn on US QWERTY keys:
 
-  | profile   | white keys              | black keys        | octave | velocity |
-  |-----------|-------------------------|-------------------|--------|----------|
-  | `qwerty`  | `a s d f g h j k l ; '` | `w e t y u o p`   | `z x`  | `c v`    |
-  | `azerty`  | `q s d f g h j k l m ù` | `z e t y u o p`   | `w x`  | `c v`    |
-  | `qwertz`  | `a s d f g h j k l ö ä` | `w e t z u o p`   | `y x`  | `c v`    |
-  | `tracker` | `z x c v b n m` then `q w e r t y u i o p` | `s d g h j` then `2 3 5 6 7 9 0` | `[ ]` | `- =` |
+  | layout    | notes | octave | velocity |
+  |-----------|-------|--------|----------|
+  | `piano`   | home row white keys, row above black keys, C to F | `z x` | `c v` |
+  | `tracker` | `z s x d c v g b h n j m`, then `q 2 w 3 e r 5 t 6 y 7 u i 9 o 0 p` an octave up | `, .` | `; '` |
+  | `fourths` | 4 rows × 9 keys (`z`…`.`, `a`…`l`, `q`…`o`, `1`…`9`), a semitone a key, each row a fourth up — like a bass neck | `/ ;` | `p 0` |
+  | `wicki`   | the same 4 × 9 keys in Wicki–Hayden: a whole tone a key, a fourth up-left, a fifth up-right | `/ ;` | `p 0` |
 
 - Pick one, or write your own, in `~/.phosphor/keyboard.json` (`%APPDATA%\phosphor`
-  on Windows). `notes` is read one key per semitone upward from C; `octave` and
-  `velocity` are two keys each, down then up (they default to `zx` and `cv`). A
-  layout with a built-in's name replaces it; a broken one is skipped and the status
-  bar says why when the keyboard is switched on:
+  on Windows). Keys are always spelled as on US QWERTY. `notes` is read one key per
+  semitone upward from C; `rows` gives runs of keys from a semitone (`from`) by a step
+  (`step`); `octave` and `velocity` are two keys each, down then up (default `zx` and
+  `cv`). A layout with a built-in's name replaces it; a broken one is skipped and the
+  status bar says why when the keyboard is switched on:
 
   ```json
   {
     "layout": "mine",
     "layouts": {
-      "mine": { "notes": "awsedftgyhujkolp;'", "octave": "zx", "velocity": "cv" }
+      "mine": { "notes": "awsedftgyhujkolp;'", "octave": "zx", "velocity": "cv" },
+      "thirds": {
+        "rows": [ { "keys": "zxcvbnm", "from": 0, "step": 4 },
+                  { "keys": "asdfghj", "from": 3, "step": 4 } ],
+        "octave": "/;", "velocity": "p0"
+      }
     }
   }
   ```
 
+- A dead key (`^` on French AZERTY, `´` on German QWERTZ) types nothing until the next
+  key, so it can't play; the built-in layouts stay off them
 - While it's on, other letters do nothing. Space, Esc, Enter, the arrows and Ctrl
   shortcuts still work. Text fields keep their keys. Since `k` in the Space menu is
   this switch, the menu's cursor moves with `j` and the arrow keys

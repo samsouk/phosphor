@@ -1,45 +1,75 @@
 //! Which keys of the computer keyboard play which notes: layout profiles.
 //!
-//! A profile is three things: the keys that play, in order from the
-//! octave's C upward, one semitone each; the two keys that move the octave
-//! down and up; and the two that lower and raise the velocity.
+//! # Two layouts, kept apart
 //!
-//! Four come built in:
+//! A *musical* layout — piano, tracker, an isomorphic grid — is about where
+//! keys sit under the fingers. A *typing* layout — QWERTY, AZERTY, QWERTZ,
+//! Dvorak — is about which character each of those keys types. They have
+//! nothing to do with each other, so they are not chosen together: the
+//! musical layout is a profile, and the typing layout is whatever the
+//! machine is set to.
+//!
+//! So a musical layout names physical keys, never characters. A key is
+//! spelled by what it types on a US QWERTY keyboard — `a` is the key left of
+//! the home row, wherever the system puts the letter A — and the typing
+//! layout turns the character a keystroke arrives as back into that key.
+//! Piano on an AZERTY Mac plays C on the key printed Q, and the status bar
+//! says `w/x octave`, because that is what is printed on those keys.
+//!
+//! A terminal reports characters, not keys, and crossterm drops the kitty
+//! protocol's physical-key field. On macOS the active keyboard layout is
+//! asked instead, through `UCKeyTranslate`, whenever the keyboard is switched
+//! on, so any layout works and switching input source is followed. Elsewhere
+//! the typing layout is named in the file (`typing`), and is QWERTY unless it
+//! says otherwise.
+//!
+//! # Built-in musical layouts
+//!
+//! Drawn on the keys' QWERTY names:
 //!
 //! ```text
-//! qwerty    a s d f g h j k l ; '   white      w e  t y u  o p   black
+//! piano     a s d f g h j k l ; '   white      w e  t y u  o p   black
 //!           z/x octave · c/v velocity
-//! azerty    q s d f g h j k l m ù   white      z e  t y u  o p   black
-//!           w/x octave · c/v velocity
-//! qwertz    a s d f g h j k l ö ä   white      w e  t z u  o p   black
-//!           y/x octave · c/v velocity
 //! tracker   z s x d c v g b h n j m             one octave, bottom rows
 //!           q 2 w 3 e r 5 t 6 y 7 u i 9 o 0 p   the next, top rows
-//!           [/] octave · -/= velocity
+//!           ,/. octave · ;/' velocity
+//! fourths   four rows of nine, a semitone a key, each row a fourth above
+//!           the one below (z = C, a = F, q = B♭, 1 = E♭), like a bass neck
+//!           / and ; octave · p and 0 velocity (the column on the right)
+//! wicki     Wicki–Hayden: a whole tone a key, a fourth up-left, a fifth
+//!           up-right, on the same 4 × 9 keys and the same right column
 //! ```
 //!
 //! # The file
 //!
 //! `keyboard.json` in the application directory (`~/.phosphor` on macOS and
-//! Linux) picks one and may add more. It is its own file rather than a key in
-//! `config.json`, because the theme writes that file whole and would drop it.
+//! Linux) picks a musical layout and may add more:
 //!
 //! ```json
 //! {
 //!   "layout": "mine",
+//!   "typing": "azerty",
 //!   "layouts": {
-//!     "mine": { "notes": "awsedftgyhujkolp;'", "octave": "zx", "velocity": "cv" }
+//!     "mine": { "notes": "awsedftgyhujkolp;'", "octave": "zx", "velocity": "cv" },
+//!     "grid": { "rows": [ { "keys": "zxcvbnm", "from": 0, "step": 2 },
+//!                         { "keys": "asdfghj", "from": 5, "step": 2 } ] }
 //!   }
 //! }
 //! ```
 //!
-//! `notes` is a string read one character per semitone, from C. A layout of
-//! the file's that has a built-in's name replaces it. One that is malformed
-//! — empty, a key used twice — is left out, and the app says why. Space+K
-//! (capital) moves to the next profile and writes its name back to
-//! `layout`, keeping everything else in the file as it was.
+//! Every key in it is spelled on QWERTY, as above. `notes` is a string read
+//! one key per semitone from C; `rows` gives runs of keys that start on a
+//! semitone and climb by `step`. Either or both. A layout with a built-in's
+//! name replaces it; one that is malformed is left out, and the app says
+//! why. `typing` (`qwerty`, `azerty`, `qwertz`, `dvorak`) overrides what the
+//! system says. Space+K (capital) moves to the next musical layout and
+//! writes its name back to `layout`, keeping the rest of the file as it was.
+//!
+//! A dead key (`^` on French AZERTY, `´` on German QWERTZ) sends nothing
+//! until the next key, so it can't play. The built-ins keep off every key
+//! that is dead on the common European layouts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -47,23 +77,60 @@ use serde::Deserialize;
 /// The file, under the application directory.
 const FILE: &str = "keyboard.json";
 
-/// Where the profiles come from when there is no file or it names nothing.
-pub(crate) const DEFAULT: &str = "qwerty";
+/// The musical layout when the file names none.
+pub(crate) const DEFAULT: &str = "piano";
 
-/// The profiles every install has, as `(name, notes, octave, velocity)`.
-const BUILT_IN: [(&str, &str, &str, &str); 4] = [
-    ("qwerty", "awsedftgyhujkolp;'", "zx", "cv"),
-    ("azerty", "qzsedftgyhujkolpmù", "wx", "cv"),
-    ("qwertz", "awsedftgzhujkolpöä", "yx", "cv"),
-    ("tracker", "zsxdcvgbhnjmq2w3er5t6y7ui9o0p", "[]", "-="),
+/// Every key a layout may use, by its US QWERTY name, in rows.
+const POSITIONS: &str = "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./";
+
+/// What each of [`POSITIONS`] types with Shift on US QWERTY.
+const QWERTY_SHIFTED: &str = "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>?";
+
+/// Typing layouts for when the system can't be asked: what each of
+/// [`POSITIONS`] types, unshifted. PC variants.
+const TYPING: [(&str, &str); 4] = [
+    ("qwerty", POSITIONS),
+    ("azerty", "²&é\"'(-è_çà)=azertyuiop^$*qsdfghjklmùwxcvbn,;:!"),
+    ("qwertz", "^1234567890ß´qwertzuiopü+#asdfghjklöäyxcvbnm,.-"),
+    ("dvorak", "`1234567890[]',.pyfgcrl/=\\aoeuidhtns-;qjkxbmwvz"),
 ];
 
-/// One profile: which key plays which note.
+/// A run of keys that climbs from one semitone by a fixed step.
+struct Run {
+    keys: &'static str,
+    from: u8,
+    step: u8,
+}
+
+const fn run(keys: &'static str, from: u8, step: u8) -> Run {
+    Run { keys, from, step }
+}
+
+/// The built-in musical layouts: name, runs, octave keys, velocity keys.
+const BUILT_IN: [(&str, &[Run], &str, &str); 4] = [
+    ("piano", &[run("awsedftgyhujkolp;'", 0, 1)], "zx", "cv"),
+    ("tracker", &[run("zsxdcvgbhnjmq2w3er5t6y7ui9o0p", 0, 1)], ",.", ";'"),
+    (
+        "fourths",
+        &[run("zxcvbnm,.", 0, 1), run("asdfghjkl", 5, 1), run("qwertyuio", 10, 1), run("123456789", 15, 1)],
+        "/;",
+        "p0",
+    ),
+    (
+        "wicki",
+        &[run("zxcvbnm,.", 0, 2), run("asdfghjkl", 5, 2), run("qwertyuio", 10, 2), run("123456789", 15, 2)],
+        "/;",
+        "p0",
+    ),
+];
+
+/// One musical layout: which key plays which note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Layout {
     pub(crate) name: String,
-    /// The key for each semitone above the octave's C.
-    notes: Vec<char>,
+    /// Each playing key, by QWERTY name, and its semitone above the
+    /// octave's C. Isomorphic layouts have several keys on one note.
+    keys: Vec<(char, u8)>,
     octave: [char; 2],
     velocity: [char; 2],
 }
@@ -80,68 +147,75 @@ pub(crate) enum Role {
 }
 
 impl Layout {
-    /// A profile from its four parts, or why it can't be one.
-    pub(crate) fn new(name: &str, notes: &str, octave: &str, velocity: &str) -> Result<Self, String> {
-        let notes: Vec<char> = notes.chars().map(fold).collect();
-        if notes.is_empty() {
+    /// A layout from runs of keys, or why it can't be one.
+    fn new(
+        name: &str,
+        runs: impl IntoIterator<Item = (String, u8, u8)>,
+        octave: &str,
+        velocity: &str,
+    ) -> Result<Self, String> {
+        let key = |c: char| -> Result<char, String> {
+            let k = unshift(c);
+            if POSITIONS.contains(k) {
+                Ok(k)
+            } else {
+                Err(format!("layout {name}: '{c}' is not a key (spell keys as on US QWERTY)"))
+            }
+        };
+        let mut keys = Vec::new();
+        for (spelled, from, step) in runs {
+            for (i, c) in spelled.chars().enumerate() {
+                let semi = usize::from(from) + i * usize::from(step);
+                let semi = u8::try_from(semi)
+                    .ok()
+                    .filter(|s| *s <= 127)
+                    .ok_or_else(|| format!("layout {name}: '{c}' is past note 127"))?;
+                keys.push((key(c)?, semi));
+            }
+        }
+        if keys.is_empty() {
             return Err(format!("layout {name}: no note keys"));
         }
-        if notes.len() > 128 {
-            return Err(format!("layout {name}: more than 128 note keys"));
-        }
-        let pair = |what: &str, keys: &str| -> Result<[char; 2], String> {
-            match keys.chars().map(fold).collect::<Vec<_>>()[..] {
+        let pair = |what: &str, spelled: &str| -> Result<[char; 2], String> {
+            match spelled.chars().map(key).collect::<Result<Vec<_>, _>>()?[..] {
                 [down, up] => Ok([down, up]),
                 _ => Err(format!("layout {name}: {what} needs two keys, down then up")),
             }
         };
         let octave = pair("octave", octave)?;
         let velocity = pair("velocity", velocity)?;
-        let mut all: Vec<char> = notes.iter().chain(&octave).chain(&velocity).copied().collect();
+        let mut all: Vec<char> = keys.iter().map(|(k, _)| *k).chain(octave).chain(velocity).collect();
         all.sort_unstable();
         if let Some(w) = all.windows(2).find(|w| w[0] == w[1]) {
             return Err(format!("layout {name}: '{}' is used twice", w[0]));
         }
-        if all.contains(&' ') {
-            return Err(format!("layout {name}: space is the menu key and can't play"));
-        }
-        Ok(Self { name: name.to_string(), notes, octave, velocity })
+        Ok(Self { name: name.to_string(), keys, octave, velocity })
     }
 
-    /// The built-in profile of this name.
+    /// The built-in layout of this name.
     pub(crate) fn built_in(name: &str) -> Option<Self> {
-        let (name, notes, octave, velocity) = BUILT_IN.iter().find(|(n, ..)| *n == name)?;
-        Self::new(name, notes, octave, velocity).ok()
+        let (name, runs, octave, velocity) = BUILT_IN.iter().find(|(n, ..)| *n == name)?;
+        let runs = runs.iter().map(|r| (r.keys.to_string(), r.from, r.step));
+        Self::new(name, runs, octave, velocity).ok()
     }
 
-    /// What `c` does, if anything. The character as typed is tried first,
-    /// so a layout may use `:` or `"`; then the key it was shifted from.
-    pub(crate) fn role(&self, c: char) -> Option<Role> {
-        self.role_exact(fold(c)).or_else(|| self.role_exact(unshift(c)))
-    }
-
-    fn role_exact(&self, c: char) -> Option<Role> {
-        if let Some(i) = self.notes.iter().position(|k| *k == c) {
-            return u8::try_from(i).ok().map(Role::Note);
+    /// What the key at QWERTY position `key` does, if anything.
+    pub(crate) fn role(&self, key: char) -> Option<Role> {
+        if let Some((_, semi)) = self.keys.iter().find(|(k, _)| *k == key) {
+            return Some(Role::Note(*semi));
         }
-        let step = |pair: [char; 2]| match c {
-            _ if c == pair[0] => Some(-1),
-            _ if c == pair[1] => Some(1),
+        let step = |pair: [char; 2]| match key {
+            _ if key == pair[0] => Some(-1),
+            _ if key == pair[1] => Some(1),
             _ => None,
         };
         step(self.octave).map(Role::Octave).or_else(|| step(self.velocity).map(Role::Velocity))
     }
 
-    /// The highest semitone it reaches above the octave's C.
-    pub(crate) fn top(&self) -> u8 {
-        u8::try_from(self.notes.len() - 1).unwrap_or(127)
-    }
-
-    /// `z/x octave · c/v velocity`, for the status bar.
-    pub(crate) fn help(&self) -> String {
-        let [od, ou] = self.octave;
-        let [vd, vu] = self.velocity;
-        format!("{od}/{ou} octave · {vd}/{vu} velocity")
+    /// The lowest and highest semitone it reaches above the octave's C.
+    pub(crate) fn span(&self) -> (u8, u8) {
+        let semis = self.keys.iter().map(|(_, s)| *s);
+        (semis.clone().min().unwrap_or(0), semis.max().unwrap_or(0))
     }
 }
 
@@ -150,27 +224,93 @@ fn fold(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
-/// The US key a shifted symbol is typed on, for the built-in `;` and `'`.
+/// The US QWERTY key a character is typed on, for spelling keys in the file.
 fn unshift(c: char) -> char {
-    match c {
-        ':' => ';',
-        '"' => '\'',
-        '{' => '[',
-        '}' => ']',
-        '_' => '-',
-        '+' => '=',
-        _ => fold(c),
+    QWERTY_SHIFTED.chars().position(|s| s == c).and_then(|i| POSITIONS.chars().nth(i)).unwrap_or(fold(c))
+}
+
+/// Which character each key types, and back.
+#[derive(Debug, Clone)]
+pub(crate) struct Typing {
+    pub(crate) name: String,
+    /// Character typed → key, shifted characters included where known.
+    to_key: HashMap<char, char>,
+    /// Key → the character it types unshifted, for the status bar.
+    label: HashMap<char, char>,
+}
+
+impl Typing {
+    /// From what each of [`POSITIONS`] types, unshifted and (if known)
+    /// shifted. `None` for a key that types nothing — a dead key.
+    fn from_chars(name: &str, plain: &[Option<char>], shifted: &[Option<char>]) -> Self {
+        let mut to_key = HashMap::new();
+        let mut label = HashMap::new();
+        for (i, key) in POSITIONS.chars().enumerate() {
+            if let Some(Some(c)) = plain.get(i) {
+                to_key.insert(*c, key);
+                label.insert(key, *c);
+            }
+        }
+        // Shifted second, so a character both ways keeps its plain key.
+        for (i, key) in POSITIONS.chars().enumerate() {
+            if let Some(Some(c)) = shifted.get(i) {
+                to_key.entry(*c).or_insert(key);
+            }
+        }
+        Self { name: name.to_string(), to_key, label }
+    }
+
+    /// One of the built-in tables.
+    pub(crate) fn table(name: &str) -> Option<Self> {
+        let (name, plain) = TYPING.iter().find(|(n, _)| *n == name)?;
+        let plain: Vec<_> = plain.chars().map(Some).collect();
+        let shifted: Vec<_> = if *name == "qwerty" {
+            QWERTY_SHIFTED.chars().map(Some).collect()
+        } else {
+            Vec::new()
+        };
+        Some(Self::from_chars(name, &plain, &shifted))
+    }
+
+    /// The layout the system is typing with now, where it can be asked.
+    fn system() -> Option<Self> {
+        if cfg!(test) {
+            return None;
+        }
+        system_typing()
+    }
+
+    /// The key a typed character came from.
+    pub(crate) fn key(&self, c: char) -> Option<char> {
+        self.to_key.get(&c).or_else(|| self.to_key.get(&fold(c))).copied()
+    }
+
+    /// What is printed on a key, near enough: what it types.
+    pub(crate) fn label(&self, key: char) -> char {
+        self.label.get(&key).copied().unwrap_or(key)
     }
 }
 
 /// A layout as the file spells it.
 #[derive(Debug, Deserialize)]
 struct Spelled {
-    notes: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    rows: Vec<SpelledRun>,
     #[serde(default = "default_octave")]
     octave: String,
     #[serde(default = "default_velocity")]
     velocity: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpelledRun {
+    keys: String,
+    #[serde(default)]
+    from: u8,
+    #[serde(default = "one")]
+    step: u8,
 }
 
 fn default_octave() -> String {
@@ -179,27 +319,36 @@ fn default_octave() -> String {
 fn default_velocity() -> String {
     "cv".into()
 }
+fn one() -> u8 {
+    1
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct File {
     #[serde(default)]
     layout: Option<String>,
     #[serde(default)]
+    typing: Option<String>,
+    #[serde(default)]
     layouts: BTreeMap<String, Spelled>,
 }
 
-/// Every profile there is, and which one is in use.
+/// Every musical layout there is, which one is in use, and the typing
+/// layout that turns characters into keys.
 #[derive(Debug, Clone)]
 pub(crate) struct Layouts {
     all: Vec<Layout>,
     at: usize,
+    typing: Typing,
+    /// The file's `typing`, which wins over the system.
+    typing_named: Option<String>,
     /// Where the choice is saved. `None` under test, and on a machine with
     /// no application directory.
     path: Option<PathBuf>,
 }
 
 impl Layouts {
-    /// The built-ins alone, on qwerty, saved nowhere.
+    /// The built-ins alone, on piano and QWERTY, saved nowhere.
     pub(crate) fn built_in() -> Self {
         Self::from_json(None, None).0
     }
@@ -229,10 +378,14 @@ impl Layouts {
                 File::default()
             }
         };
-        let mut all: Vec<Layout> =
-            BUILT_IN.iter().filter_map(|(n, ..)| Layout::built_in(n)).collect();
+        let mut all: Vec<Layout> = BUILT_IN.iter().filter_map(|(n, ..)| Layout::built_in(n)).collect();
         for (name, spelled) in &file.layouts {
-            match Layout::new(name, &spelled.notes, &spelled.octave, &spelled.velocity) {
+            let runs = spelled
+                .notes
+                .iter()
+                .map(|n| (n.clone(), 0, 1))
+                .chain(spelled.rows.iter().map(|r| (r.keys.clone(), r.from, r.step)));
+            match Layout::new(name, runs, &spelled.octave, &spelled.velocity) {
                 Ok(layout) => match all.iter_mut().find(|l| l.name == *name) {
                     Some(slot) => *slot = layout,
                     None => all.push(layout),
@@ -248,15 +401,65 @@ impl Layouts {
                 all.iter().position(|l| l.name == DEFAULT).unwrap_or(0)
             }
         };
-        (Self { all, at, path }, problems)
+        let typing_named = file.typing.filter(|name| {
+            let known = Typing::table(name).is_some();
+            if !known {
+                problems.push(format!("{FILE}: no typing layout called {name}"));
+            }
+            known
+        });
+        let mut layouts = Self { all, at, typing: Typing::table("qwerty").expect("built in"), typing_named, path };
+        layouts.refresh_typing();
+        (layouts, problems)
+    }
+
+    /// Look again at how the machine types: the file's choice if it made
+    /// one, else the system's, else QWERTY. Called when the keyboard is
+    /// switched on, so a change of input source since is followed.
+    pub(crate) fn refresh_typing(&mut self) {
+        self.typing = self
+            .typing_named
+            .as_deref()
+            .and_then(Typing::table)
+            .or_else(Typing::system)
+            .or_else(|| Typing::table("qwerty"))
+            .expect("qwerty is built in");
     }
 
     pub(crate) fn current(&self) -> &Layout {
         &self.all[self.at]
     }
 
-    /// Move to the next profile and save the choice. The words are what to
-    /// tell the player if the save failed.
+    pub(crate) fn typing(&self) -> &Typing {
+        &self.typing
+    }
+
+    /// A typed character's key and what it does there.
+    pub(crate) fn find(&self, c: char) -> Option<(char, Role)> {
+        let key = self.typing.key(c)?;
+        Some((key, self.current().role(key)?))
+    }
+
+    /// The key a typed character came from, whatever it does.
+    pub(crate) fn key_of(&self, c: char) -> Option<char> {
+        self.typing.key(c)
+    }
+
+    /// `w/x octave · c/v velocity`, as printed on this machine's keys.
+    pub(crate) fn help(&self) -> String {
+        let l = self.current();
+        let t = &self.typing;
+        format!(
+            "{}/{} octave · {}/{} velocity",
+            t.label(l.octave[0]),
+            t.label(l.octave[1]),
+            t.label(l.velocity[0]),
+            t.label(l.velocity[1])
+        )
+    }
+
+    /// Move to the next musical layout and save the choice. The words are
+    /// what to tell the player if the save failed.
     pub(crate) fn next(&mut self) -> Option<String> {
         self.at = (self.at + 1) % self.all.len();
         let path = self.path.clone()?;
@@ -279,35 +482,156 @@ fn save_choice(path: &Path, name: &str) -> std::io::Result<()> {
     std::fs::write(path, text + "\n")
 }
 
+/// The macOS virtual key code of each of [`POSITIONS`] (ANSI).
+#[cfg(target_os = "macos")]
+const MAC_KEYCODES: [u16; 47] = [
+    50, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24, // ` 1 2 … 0 - =
+    12, 13, 14, 15, 17, 16, 32, 34, 31, 35, 33, 30, 42, // q … p [ ] \
+    0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39, // a … l ; '
+    6, 7, 8, 9, 11, 45, 46, 43, 47, 44, // z … m , . /
+];
+
+/// Ask the active keyboard layout what each key types, plain and shifted.
+#[cfg(target_os = "macos")]
+fn system_typing() -> Option<Typing> {
+    use std::ffi::c_void;
+
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut c_void;
+        fn TISGetInputSourceProperty(source: *mut c_void, key: *const c_void) -> *const c_void;
+        static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+        fn LMGetKbdType() -> u8;
+        #[allow(clippy::too_many_arguments)]
+        fn UCKeyTranslate(
+            layout: *const c_void,
+            key_code: u16,
+            key_action: u16,
+            modifier_key_state: u32,
+            keyboard_type: u32,
+            options: u32,
+            dead_key_state: *mut u32,
+            max_length: usize,
+            actual_length: *mut usize,
+            out: *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn CFRelease(cf: *const c_void);
+    }
+    /// `kUCKeyActionDown`.
+    const KEY_DOWN: u16 = 0;
+    /// `shiftKey >> 8`, as `UCKeyTranslate` wants modifiers.
+    const SHIFT: u32 = 0x02;
+
+    // SAFETY: the input source is released once read from; the layout
+    // data belongs to it and is only read while it is held. Called on the
+    // main thread, as the Text Input Sources API requires.
+    unsafe {
+        let source = TISCopyCurrentKeyboardLayoutInputSource();
+        if source.is_null() {
+            return None;
+        }
+        let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+        let layout = if data.is_null() { std::ptr::null() } else { CFDataGetBytePtr(data) };
+        let result = (!layout.is_null()).then(|| {
+            let kbd = u32::from(LMGetKbdType());
+            let translate = |code: u16, mods: u32| -> Option<char> {
+                let mut dead = 0u32;
+                let mut len = 0usize;
+                let mut out = [0u16; 4];
+                let status = UCKeyTranslate(
+                    layout.cast(),
+                    code,
+                    KEY_DOWN,
+                    mods,
+                    kbd,
+                    0,
+                    &mut dead,
+                    out.len(),
+                    &mut len,
+                    out.as_mut_ptr(),
+                );
+                // A dead key types nothing yet and leaves a state behind.
+                if status != 0 || dead != 0 || len != 1 {
+                    return None;
+                }
+                char::from_u32(u32::from(out[0])).filter(|c| !c.is_control())
+            };
+            let plain: Vec<_> = MAC_KEYCODES.iter().map(|k| translate(*k, 0)).collect();
+            let shifted: Vec<_> = MAC_KEYCODES.iter().map(|k| translate(*k, SHIFT)).collect();
+            Typing::from_chars("system", &plain, &shifted)
+        });
+        CFRelease(source.cast_const());
+        result
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_typing() -> Option<Typing> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_built_in_is_well_formed() {
+        assert_eq!(POSITIONS.chars().count(), QWERTY_SHIFTED.chars().count());
+        for (name, plain) in TYPING {
+            assert_eq!(plain.chars().count(), POSITIONS.chars().count(), "typing {name}");
+        }
         for (name, ..) in BUILT_IN {
             assert!(Layout::built_in(name).is_some(), "{name} is malformed");
         }
     }
 
-    #[test]
-    fn qwerty_is_the_daw_layout() {
-        let q = Layout::built_in("qwerty").unwrap();
-        assert_eq!(q.role('a'), Some(Role::Note(0)));
-        assert_eq!(q.role('W'), Some(Role::Note(1)));
-        assert_eq!(q.role('"'), Some(Role::Note(17)));
-        assert_eq!(q.role('z'), Some(Role::Octave(-1)));
-        assert_eq!(q.role('v'), Some(Role::Velocity(1)));
-        assert_eq!(q.role('b'), None);
+    fn on(layouts: &Layouts, c: char) -> Option<Role> {
+        layouts.find(c).map(|(_, role)| role)
+    }
+
+    fn with_typing(typing: &str) -> Layouts {
+        let json = format!(r#"{{ "typing": "{typing}" }}"#);
+        Layouts::from_json(None, Some(&json)).0
     }
 
     #[test]
-    fn azerty_puts_c_under_q() {
-        let a = Layout::built_in("azerty").unwrap();
-        assert_eq!(a.role('q'), Some(Role::Note(0)));
-        assert_eq!(a.role('z'), Some(Role::Note(1)));
-        assert_eq!(a.role('ù'), Some(Role::Note(17)));
-        assert_eq!(a.role('w'), Some(Role::Octave(-1)));
+    fn piano_on_qwerty_is_the_daw_layout() {
+        let l = Layouts::built_in();
+        assert_eq!(l.current().name, "piano");
+        assert_eq!(on(&l, 'a'), Some(Role::Note(0)));
+        assert_eq!(on(&l, 'W'), Some(Role::Note(1)));
+        assert_eq!(on(&l, '"'), Some(Role::Note(17)));
+        assert_eq!(on(&l, 'z'), Some(Role::Octave(-1)));
+        assert_eq!(on(&l, 'v'), Some(Role::Velocity(1)));
+        assert_eq!(on(&l, 'b'), None);
+        assert_eq!(l.help(), "z/x octave · c/v velocity");
+    }
+
+    /// The same piano, typed on AZERTY: the keys are where they were.
+    #[test]
+    fn piano_on_azerty_stays_under_the_same_fingers() {
+        let l = with_typing("azerty");
+        assert_eq!(on(&l, 'q'), Some(Role::Note(0)), "the key printed Q is C");
+        assert_eq!(on(&l, 'z'), Some(Role::Note(1)), "the key printed Z is C#");
+        assert_eq!(on(&l, 'm'), Some(Role::Note(16)));
+        assert_eq!(on(&l, 'ù'), Some(Role::Note(17)));
+        assert_eq!(on(&l, 'w'), Some(Role::Octave(-1)));
+        assert_eq!(on(&l, 'a'), None, "A on AZERTY is where Q is");
+        assert_eq!(l.help(), "w/x octave · c/v velocity");
+    }
+
+    #[test]
+    fn piano_on_dvorak_and_qwertz() {
+        let d = with_typing("dvorak");
+        assert_eq!(on(&d, 'a'), Some(Role::Note(0)));
+        assert_eq!(on(&d, 'o'), Some(Role::Note(2)), "dvorak O sits on QWERTY S");
+        let g = with_typing("qwertz");
+        assert_eq!(on(&g, 'z'), Some(Role::Note(8)), "qwertz Z sits on QWERTY Y");
+        assert_eq!(on(&g, 'y'), Some(Role::Octave(-1)));
     }
 
     #[test]
@@ -317,30 +641,82 @@ mod tests {
         assert_eq!(t.role('m'), Some(Role::Note(11)));
         assert_eq!(t.role('q'), Some(Role::Note(12)));
         assert_eq!(t.role('p'), Some(Role::Note(28)));
-        assert_eq!(t.role(']'), Some(Role::Octave(1)));
-        assert_eq!(t.role('_'), Some(Role::Velocity(-1)));
+        assert_eq!(t.role('.'), Some(Role::Octave(1)));
+        assert_eq!(t.role('\''), Some(Role::Velocity(1)));
     }
 
     #[test]
-    fn no_file_is_qwerty() {
+    fn fourths_and_wicki_are_isomorphic() {
+        let f = Layout::built_in("fourths").unwrap();
+        assert_eq!(f.role('z'), Some(Role::Note(0)));
+        assert_eq!(f.role('a'), Some(Role::Note(5)));
+        assert_eq!(f.role('x'), Some(Role::Note(1)));
+        assert_eq!(f.role('1'), Some(Role::Note(15)));
+        assert_eq!(f.span(), (0, 23));
+        let w = Layout::built_in("wicki").unwrap();
+        assert_eq!(w.role('x'), Some(Role::Note(2)), "a whole tone to the right");
+        assert_eq!(w.role('a'), Some(Role::Note(5)), "a fourth up-left");
+        assert_eq!(w.role('s'), Some(Role::Note(7)), "a fifth up-right");
+        assert_eq!(w.role('/'), Some(Role::Octave(-1)));
+        assert_eq!(w.role('0'), Some(Role::Velocity(1)));
+    }
+
+    /// On the layouts a European types on, no built-in leans on a dead key.
+    #[test]
+    fn the_built_ins_keep_off_dead_keys() {
+        let dead = ['^', '´', '`', '¨'];
+        for (typing, _) in TYPING {
+            let t = Typing::table(typing).unwrap();
+            for (name, ..) in BUILT_IN {
+                let l = Layout::built_in(name).unwrap();
+                let used = l.keys.iter().map(|(k, _)| *k).chain(l.octave).chain(l.velocity);
+                for key in used {
+                    assert!(!dead.contains(&t.label(key)), "{name} uses a dead key on {typing}");
+                }
+            }
+        }
+    }
+
+    /// Asks this machine's real keyboard layout: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "reads the system keyboard layout"]
+    fn the_system_layout_can_be_read() {
+        let Some(t) = system_typing() else { panic!("no system layout") };
+        let row: String = POSITIONS.chars().map(|k| t.label(k)).collect();
+        println!("system types: {row}");
+        assert_eq!(t.key(t.label('a')), Some('a'));
+    }
+
+    #[test]
+    fn no_file_is_piano() {
         let (l, problems) = Layouts::from_json(None, None);
-        assert_eq!(l.current().name, "qwerty");
+        assert_eq!(l.current().name, "piano");
         assert!(problems.is_empty());
     }
 
     #[test]
     fn the_file_picks_and_adds() {
-        let json = r#"{ "layout": "mine", "layouts": { "mine": { "notes": "asdf" } } }"#;
+        let json = r#"{ "layout": "mine", "layouts": {
+            "mine": { "rows": [ { "keys": "zxc", "from": 3, "step": 2 } ], "octave": "12", "velocity": "34" } } }"#;
         let (l, problems) = Layouts::from_json(None, Some(json));
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(l.current().name, "mine");
-        assert_eq!(l.current().role('f'), Some(Role::Note(3)));
+        assert_eq!(l.current().role('c'), Some(Role::Note(7)));
+        assert_eq!(l.current().role(','), None);
+    }
+
+    #[test]
+    fn a_file_layout_spells_keys_on_qwerty_and_defaults_its_controls() {
+        let json = r#"{ "layout": "mine", "layouts": { "mine": { "notes": "asdf:" } } }"#;
+        let (l, problems) = Layouts::from_json(None, Some(json));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(l.current().role(';'), Some(Role::Note(4)), "':' spells the ';' key");
         assert_eq!(l.current().role('z'), Some(Role::Octave(-1)), "octave keys default to z/x");
     }
 
     #[test]
     fn a_file_layout_replaces_a_built_in_of_its_name() {
-        let json = r#"{ "layouts": { "qwerty": { "notes": "qwe", "octave": "12", "velocity": "34" } } }"#;
+        let json = r#"{ "layouts": { "piano": { "notes": "qwe", "octave": "12", "velocity": "34" } } }"#;
         let (l, _) = Layouts::from_json(None, Some(json));
         assert_eq!(l.current().role('q'), Some(Role::Note(0)));
         assert_eq!(l.current().role('a'), None);
@@ -349,17 +725,20 @@ mod tests {
 
     #[test]
     fn a_bad_layout_is_left_out_and_said() {
-        let json = r#"{ "layout": "bad", "layouts": { "bad": { "notes": "aaz" } } }"#;
+        let json = r#"{ "layout": "bad", "typing": "klingon", "layouts": {
+            "bad": { "notes": "aaz" }, "worse": { "notes": "é" } } }"#;
         let (l, problems) = Layouts::from_json(None, Some(json));
-        assert_eq!(l.current().name, "qwerty");
-        assert!(problems.iter().any(|p| p.contains("used twice")), "{problems:?}");
-        assert!(problems.iter().any(|p| p.contains("no layout called bad")), "{problems:?}");
+        assert_eq!(l.current().name, "piano");
+        assert_eq!(l.typing().name, "qwerty");
+        for want in ["used twice", "not a key", "no layout called bad", "no typing layout called klingon"] {
+            assert!(problems.iter().any(|p| p.contains(want)), "{want}: {problems:?}");
+        }
     }
 
     #[test]
     fn broken_json_still_plays() {
         let (l, problems) = Layouts::from_json(None, Some("{ nope"));
-        assert_eq!(l.current().name, "qwerty");
+        assert_eq!(l.current().name, "piano");
         assert_eq!(problems.len(), 1);
     }
 
@@ -368,20 +747,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("phosphor-layouts-{}", std::process::id()));
         let path = dir.join(FILE);
         std::fs::create_dir_all(&dir).unwrap();
-        let json = r#"{ "layouts": { "mine": { "notes": "asdf" } }, "other": 1 }"#;
+        let json = r#"{ "layouts": { "mine": { "notes": "asdf" } }, "typing": "azerty" }"#;
         std::fs::write(&path, json).unwrap();
         let (mut l, _) = Layouts::from_json(Some(path.clone()), Some(json));
         assert_eq!(l.next(), None);
-        assert_eq!(l.current().name, "azerty");
+        assert_eq!(l.current().name, "tracker");
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["layout"], "azerty");
-        assert_eq!(saved["other"], 1);
+        assert_eq!(saved["layout"], "tracker");
+        assert_eq!(saved["typing"], "azerty");
         assert_eq!(saved["layouts"]["mine"]["notes"], "asdf");
         for _ in 0..BUILT_IN.len() {
             l.next();
         }
-        assert_eq!(l.current().name, "qwerty", "wraps around past the file's own");
+        assert_eq!(l.current().name, "piano", "wraps around past the file's own");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

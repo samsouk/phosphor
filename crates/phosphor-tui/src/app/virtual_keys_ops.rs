@@ -179,7 +179,7 @@ mod tests {
         keys_on(&mut app);
         press(&mut app, ' ');
         press(&mut app, 'K');
-        assert_eq!(app.virtual_keys.layout_name(), "azerty");
+        assert_eq!(app.virtual_keys.layout_name(), "tracker");
         assert!(app.virtual_keys.is_on());
     }
 }
