@@ -331,7 +331,20 @@ program with `program`.
 - A generative jazz-piano technique trainer over your own instruments — see
   [its section below](#fingers--the-practice-room)
 
-**Session Management**
+**Computer keyboard as a MIDI keyboard**
+- Turn **Caps Lock** on and the letter keys play the selected instrument, like a
+  plugged-in MIDI keyboard: it records, step-records and works in the practice room
+- `a s d f g h j k l ; '` are the white keys from C, `w e t y u o p` the black keys
+- `z`/`x` move down or up an octave, `c`/`v` lower or raise velocity (starts at C4, 100)
+- While it's on, other letters do nothing. Space, Esc, Enter, the arrows and Ctrl
+  shortcuts still work. Text fields keep their keys
+- In Ghostty, kitty, WezTerm or iTerm2 a note lasts exactly as long as its key is
+  held, so legato and chords work. Phosphor asks the terminal to report key-ups
+  (the kitty keyboard protocol) only while Caps Lock is on
+- Other terminals (Terminal.app) send no key-up, so a note lasts as long as the key
+  auto-repeats: a quick tap sounds for about your key-repeat delay, and holding one
+  key while pressing another cuts the first off
+
 - Save/load projects as `.phos` files (human-readable JSON)
 - `Ctrl+S` quick save, `Space+S` save under a name, `Space+O` open — saving and
   opening are both a **file picker**: a list of the projects folder, walked with

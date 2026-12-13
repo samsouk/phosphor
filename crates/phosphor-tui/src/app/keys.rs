@@ -30,6 +30,14 @@ impl App {
         use crate::debug_log as dbg;
 
         let Event::Key(key) = event else { return };
+        let key = crate::virtual_keys::as_typed(key);
+
+        // Caps Lock on: the letters are a piano. Ahead of the release filter
+        // below, because a key coming up is when its note ends. See
+        // `crate::virtual_keys`.
+        if self.virtual_keys_key(&key) {
+            return;
+        }
 
         // One keystroke, one trip through everything below.
         //

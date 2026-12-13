@@ -21,7 +21,8 @@
 //! The engine's ring has one producer, and with several ports there are
 //! several callbacks, possibly on several threads, so the producer sits
 //! behind a mutex. That lock is held for one push and is only ever wanted by
-//! MIDI callbacks — never by the audio thread, which owns the other end.
+//! MIDI callbacks and the computer keyboard ([`crate::virtual_keys`]) —
+//! never by the audio thread, which owns the other end.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -62,12 +63,12 @@ pub(crate) struct MidiInputs {
 impl MidiInputs {
     /// Connect to every port there is now.
     pub(crate) fn start(
-        engine: MidiRingSender,
+        engine: Arc<Mutex<MidiRingSender>>,
         app: crossbeam_channel::Sender<Tap>,
         pads: Arc<PadRoute>,
         status: Arc<MidiStatus>,
     ) -> Self {
-        let sinks = Sinks { engine: Arc::new(Mutex::new(engine)), app, pads, status };
+        let sinks = Sinks { engine, app, pads, status };
         let lister = midir::MidiInput::new(CLIENT)
             .map_err(|e| tracing::warn!("MIDI unavailable: {e}"))
             .ok();
