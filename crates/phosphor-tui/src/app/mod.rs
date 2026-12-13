@@ -173,14 +173,15 @@ pub struct App {
     /// The mode rides along because a single pass ends on its own and a loop
     /// does not: only one of the two can be left behind.
     pub(crate) sampler_preview: Option<(usize, phosphor_plugin::sample::PreviewMode)>,
-    /// The computer keyboard as a MIDI keyboard, while Caps Lock is on.
+    /// The computer keyboard as a MIDI keyboard, switched with Space+K.
     pub(crate) virtual_keys: crate::virtual_keys::VirtualKeys,
     /// The engine's MIDI ring, for the computer keyboard's notes.
     virtual_keys_tx: Arc<std::sync::Mutex<phosphor_midi::ring::MidiRingSender>>,
     /// Whether the terminal can report keys coming back up (the kitty
     /// keyboard protocol). Asked once, in `run`; never under test.
     pub(crate) key_releases_supported: bool,
-    /// Whether that reporting is switched on now — only while Caps Lock is.
+    /// Whether that reporting is switched on now — only while the computer
+    /// keyboard plays.
     pub(crate) key_releases_on: bool,
     /// Notes with a key still down.
     pub(crate) held_notes: Vec<u8>,
@@ -335,6 +336,9 @@ impl App {
         let transport = engine.transport.clone();
         let limiter_gr = Arc::new(GrMeter::new());
 
+        // The computer keyboard's layout profiles, and what was wrong with
+        // the file if anything: said once the app is up.
+        let keyboard_layouts = crate::keyboard_layouts::Layouts::load();
         let midi_status = Arc::new(MidiStatus::new());
         let (midi_tx, midi_rx) = midi_ring_buffer();
         // Shared by every MIDI port's callback and the computer keyboard.
@@ -448,14 +452,18 @@ impl App {
             seq_pattern_clip: None,
             midi_ui_rx: enable_midi.then_some(midi_ui_rx),
             sampler_preview: None,
-            virtual_keys: crate::virtual_keys::VirtualKeys::new(if cfg!(test) {
-                crate::virtual_keys::Repeat {
-                    initial: Duration::from_millis(375),
-                    interval: Duration::from_millis(30),
-                }
-            } else {
-                crate::virtual_keys::Repeat::system()
-            }),
+            virtual_keys: crate::virtual_keys::VirtualKeys::new(
+                if cfg!(test) {
+                    crate::virtual_keys::Repeat {
+                        initial: Duration::from_millis(375),
+                        interval: Duration::from_millis(30),
+                    }
+                } else {
+                    crate::virtual_keys::Repeat::system()
+                },
+                keyboard_layouts.0,
+            )
+            .with_problems(keyboard_layouts.1),
             virtual_keys_tx: midi_tx,
             key_releases_supported: false,
             key_releases_on: false,

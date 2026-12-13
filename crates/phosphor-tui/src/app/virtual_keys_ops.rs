@@ -13,11 +13,37 @@ use phosphor_midi::{MidiMessage, MidiMessageType};
 use crate::virtual_keys::{Note, Outcome};
 
 impl App {
+    /// Space+K: the letters play, or go back to being commands.
+    pub(crate) fn toggle_virtual_keys(&mut self) {
+        let notes = self.virtual_keys.toggle();
+        self.play_virtual(&notes);
+        if !self.virtual_keys.is_on() {
+            self.flash("keys off".to_string());
+            return;
+        }
+        // The banner takes over the status bar once this has had its say.
+        let problems = self.virtual_keys.take_problems();
+        if !problems.is_empty() {
+            self.flash(format!("keys: {}", problems.join(" · ")));
+        } else {
+            self.status_message = None;
+        }
+    }
+
+    /// Space+Shift+K: the next layout profile, saved for next time.
+    pub(crate) fn next_keyboard_layout(&mut self) {
+        let (notes, words) = self.virtual_keys.next_layout();
+        self.play_virtual(&notes);
+        self.flash(words);
+    }
+
     /// Offer a keystroke to the virtual keyboard. True when it took it.
     pub(crate) fn virtual_keys_key(&mut self, key: &KeyEvent) -> bool {
+        // The Space menu's keys are its own: `k` there is the way back out.
         let typing = self.nav.input_modal.open
             || self.nav.file_picker.open
-            || self.nav.preset_modal.open;
+            || self.nav.preset_modal.open
+            || self.nav.space_menu.open;
         match self.virtual_keys.key(key, typing, std::time::Instant::now()) {
             Outcome::Pass => false,
             Outcome::Played(notes) => {
@@ -32,7 +58,7 @@ impl App {
     }
 
     /// Once a frame: let go of the notes whose keys have come up, and ask
-    /// the terminal for key releases exactly while Caps Lock is on.
+    /// the terminal for key releases exactly while the keyboard is on.
     pub(crate) fn tick_virtual_keys(&mut self) {
         let mut notes = self.virtual_keys.tick(std::time::Instant::now());
         let want = self.key_releases_supported && self.virtual_keys.is_on();
@@ -96,48 +122,64 @@ mod tests {
     use phosphor_core::EngineConfig;
 
     use crate::app::App;
-    use crate::virtual_keys::{Repeat, VirtualKeys};
 
-    fn app(caps_lock: fn(KeyEventState) -> bool) -> App {
-        let mut app = App::new(EngineConfig { buffer_size: 64, sample_rate: 44100 }, false, false);
-        let repeat = Repeat {
-            initial: std::time::Duration::from_millis(375),
-            interval: std::time::Duration::from_millis(30),
-        };
-        app.virtual_keys = VirtualKeys::with_caps_lock(repeat, caps_lock);
-        app
+    fn app() -> App {
+        App::new(EngineConfig { buffer_size: 64, sample_rate: 44100 }, false, false)
     }
 
     fn press(app: &mut App, c: char) {
         app.handle_event(Event::Key(KeyEvent {
             code: KeyCode::Char(c),
-            modifiers: KeyModifiers::NONE,
+            modifiers: if c.is_ascii_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE },
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }));
     }
 
-    /// With Caps Lock on, `j` is a note, not "move down".
+    fn keys_on(app: &mut App) {
+        press(app, ' ');
+        press(app, 'k');
+        assert!(app.virtual_keys.is_on(), "space+k did not switch the keyboard on");
+    }
+
+    /// Space+K on: `j` is a note, not "move down".
     #[test]
-    fn caps_lock_turns_the_letters_into_notes() {
-        let mut app = app(|_| true);
-        press(&mut app, 'J');
+    fn space_k_turns_the_letters_into_notes() {
+        let mut app = app();
+        keys_on(&mut app);
+        assert!(!app.nav.space_menu.open);
+        press(&mut app, 'j');
         assert_eq!(app.nav.track_cursor, 0, "a key played as a note also ran its command");
         assert!(app.live_status().is_some_and(|s| s.contains("KEYS")));
     }
 
-    /// Space still reaches the app, so the transport stays in reach.
+    /// Space reaches the app, and Space+K again gives the letters back.
     #[test]
-    fn space_still_reaches_the_app() {
-        let mut app = app(|_| true);
+    fn space_k_again_switches_it_off() {
+        let mut app = app();
+        keys_on(&mut app);
         press(&mut app, ' ');
         assert!(app.nav.space_menu.open);
+        press(&mut app, 'k');
+        assert!(!app.virtual_keys.is_on());
+        press(&mut app, 'j');
+        assert_eq!(app.nav.track_cursor, 1);
     }
 
     #[test]
-    fn caps_lock_off_leaves_the_keys_alone() {
-        let mut app = app(|_| false);
+    fn off_by_default_the_keys_are_left_alone() {
+        let mut app = app();
         press(&mut app, 'j');
         assert_eq!(app.nav.track_cursor, 1);
+    }
+
+    #[test]
+    fn space_shift_k_moves_to_the_next_layout() {
+        let mut app = app();
+        keys_on(&mut app);
+        press(&mut app, ' ');
+        press(&mut app, 'K');
+        assert_eq!(app.virtual_keys.layout_name(), "azerty");
+        assert!(app.virtual_keys.is_on());
     }
 }

@@ -578,6 +578,10 @@ pub enum SpaceAction {
     Presets,
     /// The practice room.
     Fingers,
+    /// The computer keyboard plays notes, or stops.
+    VirtualKeys,
+    /// The computer keyboard's next layout profile.
+    KeyboardLayout,
 }
 
 // ── Confirmation Modal ──
@@ -1066,6 +1070,8 @@ pub const SPACE_ACTIONS: &[(&str, &str, &str)] = &[
     ("spc+w", "presets",   "save / load instrument presets"),
     ("spc+v", "vibe",      "cycle color theme"),
     ("spc+f", "fingers",   "practice room: technique drills"),
+    ("spc+k", "keys",      "computer keyboard plays notes"),
+    ("spc+K", "keys layout","next computer keyboard layout"),
     ("spc+h", "help",      "open help topics"),
 ];
 

@@ -80,6 +80,8 @@ impl App {
             SpaceAction::Presets => {
                 self.open_preset_browser();
             }
+            SpaceAction::VirtualKeys => self.toggle_virtual_keys(),
+            SpaceAction::KeyboardLayout => self.next_keyboard_layout(),
             SpaceAction::Fingers => {
                 self.open_practice();
             }

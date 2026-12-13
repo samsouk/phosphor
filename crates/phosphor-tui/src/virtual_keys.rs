@@ -1,8 +1,9 @@
-//! The computer keyboard as a MIDI keyboard, while Caps Lock is on.
+//! The computer keyboard as a MIDI keyboard, switched on and off with Space+K.
 //!
 //! # The layout
 //!
-//! Two rows, the way most DAWs lay it out:
+//! Which key plays what is a profile — qwerty by default, the way most DAWs
+//! lay it out:
 //!
 //! ```text
 //!   w e   t y u   o p          black keys
@@ -11,20 +12,24 @@
 //!  c v  velocity down / up
 //! ```
 //!
-//! Every other printable key is swallowed while the keyboard is on. Caps Lock
-//! turns `b` into `B`, and an uppercase letter is a different command to the
-//! rest of the app, so a stray key would do something unexpected. Space, Esc,
-//! Enter, the arrows and Ctrl combinations still pass through, so the
-//! transport stays in reach.
+//! azerty, qwertz and a two-row tracker layout come built in, and more can be
+//! written into `keyboard.json`; Space+Shift+K steps through them. See
+//! [`crate::keyboard_layouts`].
+//!
+//! Every other printable key is swallowed while the keyboard is on: a letter
+//! next to the piano is a command to the rest of the app, and a stray one
+//! would do something unexpected mid-phrase. Space, Esc, Enter, the arrows
+//! and Ctrl combinations still pass through, so the transport — and Space+K,
+//! to switch it off — stay in reach.
 //!
 //! # Holding a note
 //!
 //! A terminal that speaks the kitty keyboard protocol (Ghostty, kitty,
 //! WezTerm, iTerm2) can report a key coming back up. The app asks for that
-//! while Caps Lock is on (see `App::tick_virtual_keys`), and then a note
+//! while the keyboard is on (see `App::tick_virtual_keys`), and then a note
 //! lasts exactly as long as its key is down — legato and chords included.
-//! The protocol is switched off again with Caps Lock, so the rest of the app
-//! never sees it.
+//! The protocol is switched off again with the keyboard, so the rest of the
+//! app never sees it.
 //!
 //! ## Without key-up events
 //!
@@ -36,26 +41,22 @@
 //!
 //! The same key struck again *before* the initial delay can't be a repeat, so
 //! it plays the note again. That is what makes fast repeated notes work.
-//!
-//! # Where Caps Lock comes from
-//!
-//! On macOS the system is asked directly (`CGEventSourceFlagsState`), so it
-//! does not matter what the terminal sends. Elsewhere it is read from the
-//! key event's lock state, which only terminals using the kitty keyboard
-//! protocol report.
 
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
+use crate::keyboard_layouts::{Layouts, Role};
+
 /// Octaves are numbered so that MIDI note 60 is C4.
-/// The lowest octave: `a` is C-1, MIDI note 0.
+/// The lowest octave: the first note key is C-1, MIDI note 0.
 const MIN_OCTAVE: i8 = -1;
-/// The highest: `a` is C9, MIDI note 120. The keys above G9 play nothing.
+/// The highest: the first note key is C9, MIDI note 120. Keys above G9 play
+/// nothing.
 const MAX_OCTAVE: i8 = 9;
-/// Where it starts: `a` is C4, MIDI note 60 (middle C).
+/// Where it starts: the first note key is C4, MIDI note 60 (middle C).
 const START_OCTAVE: i8 = 4;
-/// What `c` and `v` step through.
+/// What the velocity keys step through.
 const VELOCITIES: [u8; 8] = [1, 20, 40, 60, 80, 100, 120, 127];
 const START_VELOCITY: u8 = 100;
 
@@ -68,41 +69,6 @@ const SLACK: Duration = Duration::from_millis(90);
 /// for a repeat; events are stamped as they are read, so it need not cover
 /// a slow frame.
 const JITTER: Duration = Duration::from_millis(30);
-
-/// Semitones above the octave's C, for each key that plays.
-fn semitone(c: char) -> Option<u8> {
-    Some(match c {
-        'a' => 0,
-        'w' => 1,
-        's' => 2,
-        'e' => 3,
-        'd' => 4,
-        'f' => 5,
-        't' => 6,
-        'g' => 7,
-        'y' => 8,
-        'h' => 9,
-        'u' => 10,
-        'j' => 11,
-        'k' => 12,
-        'o' => 13,
-        'l' => 14,
-        'p' => 15,
-        ';' => 16,
-        '\'' => 17,
-        _ => return None,
-    })
-}
-
-/// A key with Caps Lock or Shift held types a different character. This
-/// maps it back to the key it was struck on.
-fn base_key(c: char) -> char {
-    match c {
-        ':' => ';',
-        '"' => '\'',
-        _ => c.to_ascii_lowercase(),
-    }
-}
 
 /// One thing for the instrument to hear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +90,8 @@ pub(crate) enum Outcome {
 
 #[derive(Debug, Clone, Copy)]
 struct Held {
+    /// The key as the layout knows it, so its release finds it whatever
+    /// Shift did to the character.
     key: char,
     note: u8,
     /// When this key was last seen, struck or repeated.
@@ -151,10 +119,10 @@ impl Repeat {
 }
 
 pub(crate) struct VirtualKeys {
-    /// Asked whether Caps Lock is on. A field so a test can say.
-    caps_lock: fn(KeyEventState) -> bool,
-    /// The last answer, so the keyboard can tell when it was switched off.
+    /// Space+K turns it on and off.
     on: bool,
+    /// Which key plays what.
+    layouts: Layouts,
     octave: i8,
     velocity: u8,
     repeat: Repeat,
@@ -164,35 +132,64 @@ pub(crate) struct VirtualKeys {
     releases: bool,
     /// The status bar's line, kept current as the settings change.
     banner: String,
+    /// What was wrong with `keyboard.json`, said the first time the
+    /// keyboard is switched on.
+    problems: Vec<String>,
 }
 
 impl VirtualKeys {
-    pub(crate) fn new(repeat: Repeat) -> Self {
+    pub(crate) fn new(repeat: Repeat, layouts: Layouts) -> Self {
         let mut keys = Self {
-            // A test never reads the real Caps Lock: one left on at the
-            // desk would turn every keystroke in the suite into a note.
-            caps_lock: if cfg!(test) { |_| false } else { system_caps_lock },
             on: false,
+            layouts,
             octave: START_OCTAVE,
             velocity: START_VELOCITY,
             repeat,
             held: Vec::new(),
             releases: false,
             banner: String::new(),
+            problems: Vec::new(),
         };
         keys.refresh_banner();
         keys
     }
 
-    /// A keyboard whose Caps Lock is whatever `caps_lock` says.
-    #[cfg(test)]
-    pub(crate) fn with_caps_lock(repeat: Repeat, caps_lock: fn(KeyEventState) -> bool) -> Self {
-        Self { caps_lock, ..Self::new(repeat) }
+    pub(crate) fn with_problems(self, problems: Vec<String>) -> Self {
+        Self { problems, ..self }
     }
 
-    /// Whether the keyboard was on when it last looked.
+    /// What was wrong with the layout file, once: empty after the first ask.
+    pub(crate) fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.problems)
+    }
+
+    /// Whether the keyboard is playing.
     pub(crate) fn is_on(&self) -> bool {
         self.on
+    }
+
+    /// Space+K. Switched off, every note still down is let go.
+    pub(crate) fn toggle(&mut self) -> Vec<Note> {
+        self.on = !self.on;
+        if self.on { Vec::new() } else { self.release_all() }
+    }
+
+    /// Space+Shift+K: the next layout profile. Notes down are let go, since
+    /// their keys may mean something else now. The words are for the status
+    /// bar.
+    pub(crate) fn next_layout(&mut self) -> (Vec<Note>, String) {
+        let off = self.release_all();
+        let problem = self.layouts.next();
+        self.refresh_banner();
+        let name = &self.layouts.current().name;
+        let words = problem.map_or_else(|| format!("keys: layout {name}"), |p| format!("keys: layout {name} · {p}"));
+        (off, words)
+    }
+
+    /// The layout profile in use.
+    #[cfg(test)]
+    pub(crate) fn layout_name(&self) -> &str {
+        &self.layouts.current().name
     }
 
     /// Switch between notes that end on a key's release and notes that end
@@ -208,16 +205,14 @@ impl VirtualKeys {
     }
 
     /// One keystroke — a press, a repeat, or with key releases on, a release.
-    /// `typing` is true when a text field has the keys, and then the keyboard
-    /// keeps out of the way whatever Caps Lock says.
+    /// `typing` is true when a text field or the Space menu has the keys, and
+    /// then the keyboard keeps out of the way.
     pub(crate) fn key(&mut self, key: &KeyEvent, typing: bool, now: Instant) -> Outcome {
-        self.on = (self.caps_lock)(key.state);
         // A release always ends its note, even one struck before a text
-        // field opened or Caps Lock went off.
+        // field opened or the keyboard went off.
         if key.kind == KeyEventKind::Release {
             if let KeyCode::Char(c) = key.code {
-                let c = base_key(c);
-                if let Some(at) = self.held.iter().position(|h| h.key == c) {
+                if let Some(at) = self.held.iter().position(|h| self.same_key(h.key, c)) {
                     let held = self.held.remove(at);
                     return Outcome::Played(vec![Note::Off { note: held.note }]);
                 }
@@ -236,22 +231,24 @@ impl VirtualKeys {
         if c == ' ' || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return Outcome::Pass;
         }
-        let c = base_key(c);
+        let semi = match self.layouts.current().role(c) {
+            None => return Outcome::Played(Vec::new()),
+            Some(Role::Octave(by)) => return self.shift_octave(by),
+            Some(Role::Velocity(by)) => return self.shift_velocity(by),
+            Some(Role::Note(semi)) => semi,
+        };
         // A key held down repeats. With releases on, the terminal says so,
         // and the note simply carries on. Octave and velocity keys sweep.
-        if self.releases && key.kind == KeyEventKind::Repeat && semitone(c).is_some() {
+        if self.releases && key.kind == KeyEventKind::Repeat {
             return Outcome::Played(Vec::new());
         }
-        match c {
-            'z' => return self.shift_octave(-1),
-            'x' => return self.shift_octave(1),
-            'c' => return self.shift_velocity(-1),
-            'v' => return self.shift_velocity(1),
-            _ => {}
-        }
-        let Some(semi) = semitone(c) else { return Outcome::Played(Vec::new()) };
         let Some(note) = self.note_for(semi) else { return Outcome::Played(Vec::new()) };
-        Outcome::Played(self.strike(c, note, now))
+        Outcome::Played(self.strike(key_id(semi), note, now))
+    }
+
+    /// Whether character `c` is the key a held note was struck on.
+    fn same_key(&self, held: char, c: char) -> bool {
+        matches!(self.layouts.current().role(c), Some(Role::Note(semi)) if key_id(semi) == held)
     }
 
     fn note_for(&self, semi: u8) -> Option<u8> {
@@ -296,13 +293,8 @@ impl VirtualKeys {
     }
 
     /// Called every frame: let go of the notes whose keys stopped repeating,
-    /// and of every note if Caps Lock went off.
+    /// and of every note if the keyboard is off.
     pub(crate) fn tick(&mut self, now: Instant) -> Vec<Note> {
-        // Only macOS can be asked between keystrokes; elsewhere Caps Lock is
-        // known only from the last key event.
-        if cfg!(target_os = "macos") {
-            self.on = (self.caps_lock)(KeyEventState::NONE);
-        }
         if !self.on {
             return self.release_all();
         }
@@ -341,10 +333,10 @@ impl VirtualKeys {
         Outcome::Changed(format!("keys: velocity {}", self.velocity))
     }
 
-    /// The notes `a` and `'` play, by name.
+    /// The notes the lowest and highest key play, by name.
     fn range(&self) -> String {
         let lo = self.note_for(0).map_or("-".into(), note_name);
-        let hi = self.note_for(17).map_or("-".into(), note_name);
+        let hi = self.note_for(self.layouts.current().top()).map_or("-".into(), note_name);
         format!("{lo}–{hi}")
     }
 
@@ -354,13 +346,22 @@ impl VirtualKeys {
     }
 
     fn refresh_banner(&mut self) {
+        let layout = self.layouts.current();
         self.banner = format!(
-            "⇪ KEYS {} · vel {} · z/x octave · c/v velocity{} · caps lock off to exit",
+            "♪ KEYS {} {} · vel {} · {}{} · spc+K layout · spc+k exit",
+            layout.name,
             self.range(),
             self.velocity,
+            layout.help(),
             if self.releases { "" } else { " · no key-up: notes end on auto-repeat" }
         );
     }
+}
+
+/// A held note is known by its semitone in the layout rather than the
+/// character typed, so Shift or Caps Lock on its release can't lose it.
+fn key_id(semi: u8) -> char {
+    char::from(semi)
 }
 
 fn note_name(n: u8) -> String {
@@ -380,26 +381,6 @@ pub(crate) fn as_typed(mut key: KeyEvent) -> KeyEvent {
         }
     }
     key
-}
-
-/// Caps Lock, from the system on macOS and from the key event elsewhere.
-#[cfg(target_os = "macos")]
-fn system_caps_lock(_state: KeyEventState) -> bool {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGEventSourceFlagsState(state_id: i32) -> u64;
-    }
-    /// `kCGEventSourceStateHIDSystemState`: the keyboard as the hardware has it.
-    const HID_SYSTEM_STATE: i32 = 1;
-    /// `kCGEventFlagMaskAlphaShift`: Caps Lock.
-    const ALPHA_SHIFT: u64 = 0x0001_0000;
-    // SAFETY: a read of the current modifier flags; no pointers, no state.
-    unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) & ALPHA_SHIFT != 0 }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn system_caps_lock(state: KeyEventState) -> bool {
-    state.contains(KeyEventState::CAPS_LOCK)
 }
 
 /// macOS keeps its repeat settings in ticks of 15 ms.
@@ -431,11 +412,13 @@ mod tests {
     const REPEAT: Repeat =
         Repeat { initial: Duration::from_millis(375), interval: Duration::from_millis(30) };
 
-    fn on(_: KeyEventState) -> bool {
-        true
+    fn on() -> VirtualKeys {
+        let mut keys = off();
+        keys.toggle();
+        keys
     }
-    fn off(_: KeyEventState) -> bool {
-        false
+    fn off() -> VirtualKeys {
+        VirtualKeys::new(REPEAT, Layouts::built_in())
     }
 
     fn press(c: char) -> KeyEvent {
@@ -452,14 +435,14 @@ mod tests {
     }
 
     #[test]
-    fn caps_lock_off_passes_everything_through() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, off);
+    fn off_passes_everything_through() {
+        let mut keys = off();
         assert_eq!(keys.key(&press('A'), false, Instant::now()), Outcome::Pass);
     }
 
     #[test]
     fn a_is_middle_c_and_the_rows_are_a_piano() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         let t = Instant::now();
         assert_eq!(
             keys.key(&press('A'), false, t),
@@ -477,13 +460,13 @@ mod tests {
 
     #[test]
     fn a_text_field_keeps_its_keys() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         assert_eq!(keys.key(&press('A'), true, Instant::now()), Outcome::Pass);
     }
 
     #[test]
     fn space_and_control_keys_pass_through() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         let t = Instant::now();
         assert_eq!(keys.key(&press(' '), false, t), Outcome::Pass);
         let ctrl_s = KeyEvent { modifiers: KeyModifiers::CONTROL, ..press('s') };
@@ -494,13 +477,13 @@ mod tests {
 
     #[test]
     fn other_letters_are_swallowed() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         assert_eq!(keys.key(&press('B'), false, Instant::now()), Outcome::Played(vec![]));
     }
 
     #[test]
     fn a_tap_lets_go_after_the_initial_delay() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         let t = Instant::now();
         keys.key(&press('A'), false, t);
         assert!(keys.tick(t + ms(300)).is_empty(), "let go before a repeat was due");
@@ -509,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_held_key_holds_while_it_repeats() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         let t = Instant::now();
         keys.key(&press('A'), false, t);
         let mut now = t + ms(375);
@@ -524,7 +507,7 @@ mod tests {
 
     #[test]
     fn a_quick_second_strike_plays_again() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         let t = Instant::now();
         keys.key(&press('A'), false, t);
         assert_eq!(
@@ -536,7 +519,7 @@ mod tests {
     /// Three strikes a second on one key: each one plays.
     #[test]
     fn a_strike_just_short_of_the_repeat_delay_plays_again() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         let t = Instant::now();
         keys.key(&press('A'), false, t);
         assert_eq!(
@@ -548,7 +531,7 @@ mod tests {
     /// Held, let go, struck again: the new strike is not a late repeat.
     #[test]
     fn a_strike_after_a_hold_plays_again() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         let t = Instant::now();
         keys.key(&press('A'), false, t);
         keys.key(&press('A'), false, t + ms(375));
@@ -567,7 +550,7 @@ mod tests {
     /// timer ends it, and overlapping keys overlap.
     #[test]
     fn with_releases_a_note_ends_on_its_key_coming_up() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         keys.set_releases(true);
         let t = Instant::now();
         keys.key(&press('a'), false, t);
@@ -590,7 +573,7 @@ mod tests {
     /// A release with nothing held is the app's to ignore.
     #[test]
     fn a_stray_release_passes() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         keys.set_releases(true);
         assert_eq!(keys.key(&with_kind('b', KeyEventKind::Release), false, Instant::now()), Outcome::Pass);
     }
@@ -604,7 +587,7 @@ mod tests {
 
     #[test]
     fn octave_and_velocity_move_and_stop_at_the_ends() {
-        let mut keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let mut keys = on();
         let t = Instant::now();
         keys.key(&press('X'), false, t);
         keys.key(&press('V'), false, t);
@@ -635,10 +618,50 @@ mod tests {
     }
 
     #[test]
+    fn switching_off_lets_go_of_every_note() {
+        let mut keys = on();
+        let t = Instant::now();
+        keys.key(&press('a'), false, t);
+        keys.key(&press('s'), false, t);
+        assert_eq!(keys.toggle(), vec![Note::Off { note: 60 }, Note::Off { note: 62 }]);
+        assert!(!keys.is_on());
+        assert_eq!(keys.key(&press('a'), false, t), Outcome::Pass);
+    }
+
+    #[test]
+    fn the_next_layout_moves_the_keys() {
+        let mut keys = on();
+        let t = Instant::now();
+        keys.key(&press('a'), false, t);
+        let (off, words) = keys.next_layout();
+        assert_eq!(off, vec![Note::Off { note: 60 }], "a held note outlived its layout");
+        assert_eq!(words, "keys: layout azerty");
+        assert!(keys.banner().contains("azerty"));
+        assert_eq!(
+            keys.key(&press('q'), false, t),
+            Outcome::Played(vec![Note::On { note: 60, velocity: 100 }])
+        );
+        assert_eq!(keys.range(), "C4–F5");
+    }
+
+    /// Released with Shift down, a key still finds its note.
+    #[test]
+    fn a_release_finds_its_note_whatever_shift_did() {
+        let mut keys = on();
+        keys.set_releases(true);
+        let t = Instant::now();
+        keys.key(&press(';'), false, t);
+        assert_eq!(
+            keys.key(&with_kind(':', KeyEventKind::Release), false, t),
+            Outcome::Played(vec![Note::Off { note: 76 }])
+        );
+    }
+
+    #[test]
     fn names_read_like_a_daw() {
         assert_eq!(note_name(60), "C4");
         assert_eq!(note_name(0), "C-1");
-        let keys = VirtualKeys::with_caps_lock(REPEAT, on);
+        let keys = on();
         assert_eq!(keys.range(), "C4–F5");
     }
 }

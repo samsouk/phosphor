@@ -332,15 +332,43 @@ program with `program`.
   [its section below](#fingers--the-practice-room)
 
 **Computer keyboard as a MIDI keyboard**
-- Turn **Caps Lock** on and the letter keys play the selected instrument, like a
-  plugged-in MIDI keyboard: it records, step-records and works in the practice room
-- `a s d f g h j k l ; '` are the white keys from C, `w e t y u o p` the black keys
-- `z`/`x` move down or up an octave, `c`/`v` lower or raise velocity (starts at C4, 100)
+- Press **`Space` then `k`** and the letter keys play the selected instrument, like a
+  plugged-in MIDI keyboard: it records, step-records and works in the practice room.
+  `Space` then `k` again gives the letters back
+- With the default **qwerty** layout `a s d f g h j k l ; '` are the white keys from C,
+  `w e t y u o p` the black keys, `z`/`x` move down or up an octave and `c`/`v` lower
+  or raise velocity (starts at C4, 100)
+- **Layout profiles**: `Space` then `K` (Shift+K) steps through them and remembers the
+  choice. Built in:
+
+  | profile   | white keys              | black keys        | octave | velocity |
+  |-----------|-------------------------|-------------------|--------|----------|
+  | `qwerty`  | `a s d f g h j k l ; '` | `w e t y u o p`   | `z x`  | `c v`    |
+  | `azerty`  | `q s d f g h j k l m ù` | `z e t y u o p`   | `w x`  | `c v`    |
+  | `qwertz`  | `a s d f g h j k l ö ä` | `w e t z u o p`   | `y x`  | `c v`    |
+  | `tracker` | `z x c v b n m` then `q w e r t y u i o p` | `s d g h j` then `2 3 5 6 7 9 0` | `[ ]` | `- =` |
+
+- Pick one, or write your own, in `~/.phosphor/keyboard.json` (`%APPDATA%\phosphor`
+  on Windows). `notes` is read one key per semitone upward from C; `octave` and
+  `velocity` are two keys each, down then up (they default to `zx` and `cv`). A
+  layout with a built-in's name replaces it; a broken one is skipped and the status
+  bar says why when the keyboard is switched on:
+
+  ```json
+  {
+    "layout": "mine",
+    "layouts": {
+      "mine": { "notes": "awsedftgyhujkolp;'", "octave": "zx", "velocity": "cv" }
+    }
+  }
+  ```
+
 - While it's on, other letters do nothing. Space, Esc, Enter, the arrows and Ctrl
-  shortcuts still work. Text fields keep their keys
+  shortcuts still work. Text fields keep their keys. Since `k` in the Space menu is
+  this switch, the menu's cursor moves with `j` and the arrow keys
 - In Ghostty, kitty, WezTerm or iTerm2 a note lasts exactly as long as its key is
   held, so legato and chords work. Phosphor asks the terminal to report key-ups
-  (the kitty keyboard protocol) only while Caps Lock is on
+  (the kitty keyboard protocol) only while the keyboard is on
 - Other terminals (Terminal.app) send no key-up, so a note lasts as long as the key
   auto-repeats: a quick tap sounds for about your key-repeat delay, and holding one
   key while pressing another cuts the first off
