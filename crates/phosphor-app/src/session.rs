@@ -424,7 +424,9 @@ pub fn save(path: &Path, nav: &NavState, transport: &Transport) -> Result<()> {
     Ok(())
 }
 
-fn extract_session(nav: &NavState, transport: &Transport) -> SessionFile {
+/// The session as it would be saved, without writing it. Public for the
+/// MIDI export, which has to see the same song a save would.
+pub fn extract_session(nav: &NavState, transport: &Transport) -> SessionFile {
     let mut tracks = Vec::new();
 
     // A sidechain key names a track by the mixer id it has *this run*, and

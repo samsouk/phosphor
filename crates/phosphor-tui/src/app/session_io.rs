@@ -41,6 +41,27 @@ impl App {
     }
 
 
+    /// Space+X: the song's clips as a Standard MIDI File.
+    ///
+    /// Beside the open session and named after it, so `myjam.phos` exports
+    /// to `myjam.mid` and the two are found together. A song that has never
+    /// been saved has no name yet and goes to `untitled.mid` in the sessions
+    /// folder. No picker: the status bar says where it went, and exporting
+    /// again overwrites it, which is what re-exporting after an edit wants.
+    pub(crate) fn export_midi(&mut self) {
+        let path = match &self.session_path {
+            Some(session) => session.with_extension("mid"),
+            None => self.projects_dir().join("untitled.mid"),
+        };
+        let session = crate::session::extract_session(&self.nav, &self.engine.transport);
+        let message = match phosphor_app::midi_file::write(&path, &session) {
+            Ok(()) => format!("exported: {}", where_it_went(&path)),
+            Err(e) => format!("export failed: {e}"),
+        };
+        crate::debug_log::user(&message);
+        self.status_message = Some((message, std::time::Instant::now()));
+    }
+
     /// Write the session to `path_str`, answering whether it landed.
     ///
     /// The answer is not decoration: the save picker keeps itself open over

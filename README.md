@@ -338,6 +338,9 @@ program with `program`.
   the same keys, so nothing has to be typed from memory. The save picker adds a
   name line; the folder it writes into is the folder on the screen
 - Saves all tracks, instruments, synth parameters, clips, MIDI notes, transport settings
+- `Space+X` exports the song's clips as a **Standard MIDI File** for any other
+  DAW or notation program, or `phosphor --export-midi myjam.phos` from a
+  terminal
 - A kit, a patch or a cartridge is stored by **which one it is**, not by where its
   knob sat: a knob position only names a patch while the bank is the size it was
   when the session was written, and reopening on a different instrument is the
@@ -1408,6 +1411,20 @@ to narrow a long list, `h` walks up a folder, `Esc` closes. `/` inside either
 list swaps it for a typed path, for a file kept somewhere else. It is one
 folder for both, wherever you started phosphor from. See
 [Where files live](#where-files-live).
+
+**Export to MIDI** — `Space+X` writes the song's clips as a Standard MIDI File, `myjam.mid` beside
+`myjam.phos` — or `untitled.mid` in the projects folder for a song not yet
+saved. Press it again after an edit and it is overwritten. From a terminal,
+`phosphor --export-midi myjam.phos` does the same to a saved session without
+opening it (`--output somewhere.mid` to put it elsewhere).
+
+The file has one track per instrument track, named after it, with the tempo,
+at Phosphor's own 960 ticks per beat so nothing moves. What is written is what
+plays: muted notes are left out, a note running past its clip's end stops
+there, and recorded sustain, wheels and aftertouch go with the notes. Drum
+Racks go out on channel 10, so a General MIDI player hears drums; every other
+track gets a channel of its own. A step sequencer pattern is exported once it
+is bounced to a clip (`b`).
 
 **Panic** — `Space+!` from anywhere: all sound stops immediately.
 

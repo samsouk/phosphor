@@ -569,6 +569,8 @@ pub enum SpaceAction {
     Panic,
     Save,
     Open,
+    /// Write the song's clips out as a Standard MIDI File.
+    ExportMidi,
     AddInstrument,
     Delete,
     CycleTheme,
@@ -1060,6 +1062,7 @@ pub const SPACE_ACTIONS: &[(&str, &str, &str)] = &[
     ("spc+a", "add instr", "add instrument track"),
     ("spc+s", "save",      "save project"),
     ("spc+o", "open",      "open project"),
+    ("spc+x", "export",    "export clips as a .mid file"),
     ("spc+d", "delete",    "delete selected track/clip"),
     ("spc+e", "edit mode", "note-level piano roll editing"),
     ("spc+q", "quantize",  "snap notes to grid"),

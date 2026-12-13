@@ -28,6 +28,7 @@ impl NavState {
             'a' => Some(SpaceAction::AddInstrument),
             's' => Some(SpaceAction::Save),
             'o' => Some(SpaceAction::Open),
+            'x' => Some(SpaceAction::ExportMidi),
             'd' => Some(SpaceAction::Delete),
             'e' => Some(SpaceAction::EditMode),
             'q' => Some(SpaceAction::Quantize),
