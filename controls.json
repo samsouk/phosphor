@@ -29,6 +29,8 @@
     "q": "quantize notes to grid",
     "w": "write/recall instrument presets",
     "v": "cycle color theme",
+    "k": "computer keyboard plays notes (again to stop) — while it is on the menu's cursor moves with the arrows only, since k is this switch",
+    "K": "next musical layout for the computer keyboard (piano, tracker, fourths, wicki, then your own) — by key position, so it is the same on any typing layout; saved to <app dir>/keyboard.json",
     "h": "help topics"
   },
   "preset_browser": {

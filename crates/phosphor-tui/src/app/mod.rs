@@ -43,6 +43,7 @@ mod deck_lights;
 mod deck_tracks;
 mod midi_fx_ops;
 mod practice_ops;
+mod virtual_keys_ops;
 mod sampler_chop;
 mod sampler_clipboard;
 mod sampler_keys;
@@ -172,6 +173,16 @@ pub struct App {
     /// The mode rides along because a single pass ends on its own and a loop
     /// does not: only one of the two can be left behind.
     pub(crate) sampler_preview: Option<(usize, phosphor_plugin::sample::PreviewMode)>,
+    /// The computer keyboard as a MIDI keyboard, switched with Space+K.
+    pub(crate) virtual_keys: crate::virtual_keys::VirtualKeys,
+    /// The engine's MIDI ring, for the computer keyboard's notes.
+    virtual_keys_tx: Arc<std::sync::Mutex<phosphor_midi::ring::MidiRingSender>>,
+    /// Whether the terminal can report keys coming back up (the kitty
+    /// keyboard protocol). Asked once, in `run`; never under test.
+    pub(crate) key_releases_supported: bool,
+    /// Whether that reporting is switched on now — only while the computer
+    /// keyboard plays.
+    pub(crate) key_releases_on: bool,
     /// Notes with a key still down.
     pub(crate) held_notes: Vec<u8>,
     /// Every note touched since the last one was let go — the chord being
@@ -325,21 +336,25 @@ impl App {
         let transport = engine.transport.clone();
         let limiter_gr = Arc::new(GrMeter::new());
 
+        // The computer keyboard's layout profiles, and what was wrong with
+        // the file if anything: said once the app is up.
+        let keyboard_layouts = crate::keyboard_layouts::Layouts::load();
         let midi_status = Arc::new(MidiStatus::new());
         let (midi_tx, midi_rx) = midi_ring_buffer();
+        // Shared by every MIDI port's callback and the computer keyboard.
+        let midi_tx = Arc::new(std::sync::Mutex::new(midi_tx));
 
         // Start MIDI input FIRST so the controller can finish its init burst
         let (midi_ui_tx, midi_ui_rx) = crossbeam_channel::unbounded();
         let deck_pads = Arc::new(phosphor_app::surface::pads::PadRoute::default());
         let midi_inputs = if enable_midi {
             Some(crate::midi_in::MidiInputs::start(
-                midi_tx,
+                Arc::clone(&midi_tx),
                 midi_ui_tx,
                 Arc::clone(&deck_pads),
                 midi_status.clone(),
             ))
         } else {
-            drop(midi_tx);
             drop(midi_ui_tx);
             None
         };
@@ -437,6 +452,21 @@ impl App {
             seq_pattern_clip: None,
             midi_ui_rx: enable_midi.then_some(midi_ui_rx),
             sampler_preview: None,
+            virtual_keys: crate::virtual_keys::VirtualKeys::new(
+                if cfg!(test) {
+                    crate::virtual_keys::Repeat {
+                        initial: Duration::from_millis(375),
+                        interval: Duration::from_millis(30),
+                    }
+                } else {
+                    crate::virtual_keys::Repeat::system()
+                },
+                keyboard_layouts.0,
+            )
+            .with_problems(keyboard_layouts.1),
+            virtual_keys_tx: midi_tx,
+            key_releases_supported: false,
+            key_releases_on: false,
             held_notes: Vec::new(),
             recorded_notes: Vec::new(),
             live_take_notes: 0,
@@ -472,6 +502,7 @@ impl App {
             .as_ref()
             .filter(|(_, at)| at.elapsed() < Self::STATUS_TIMEOUT)
             .map(|(msg, _)| msg.as_str())
+            .or_else(|| self.virtual_keys.is_on().then(|| self.virtual_keys.banner()))
     }
 
     /// Everything the UI has sent to the audio thread since the last drain.
@@ -621,12 +652,23 @@ impl App {
         terminal::enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)?;
+        // Whether the computer keyboard can end notes on key-up. A terminal
+        // that doesn't know the question answers the one asked beside it,
+        // so this returns at once either way.
+        self.key_releases_supported =
+            terminal::supports_keyboard_enhancement().unwrap_or(false);
+        crate::debug_log::system(&format!(
+            "keyboard: key releases {}",
+            if self.key_releases_supported { "supported" } else { "not supported" }
+        ));
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
 
         // Install panic hook that restores terminal before printing the panic
         let original_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // A terminal left reporting every key would garble the shell.
+            let _ = execute!(io::stdout(), event::PopKeyboardEnhancementFlags);
             let _ = terminal::disable_raw_mode();
             let _ = execute!(
                 io::stdout(),
@@ -639,6 +681,9 @@ impl App {
         let result = self.main_loop(&mut terminal);
 
         // Restore terminal — always runs even if main_loop errored
+        if self.key_releases_on {
+            let _ = execute!(terminal.backend_mut(), event::PopKeyboardEnhancementFlags);
+        }
         let _ = terminal::disable_raw_mode();
         let _ = execute!(
             terminal.backend_mut(),
@@ -668,6 +713,7 @@ impl App {
             }
             self.refresh_deck_lights();
             self.poll_step_record();
+            self.tick_virtual_keys();
             self.poll_audio_overruns();
             self.poll_update_notice();
             for track in &self.nav.tracks {
@@ -771,8 +817,15 @@ impl App {
 
             frame_count += 1;
 
+            // Wait up to a frame for input, then take everything that is
+            // waiting, not one key per frame. Fast playing on the computer
+            // keyboard queues several keys inside one redraw, and handled one
+            // per frame they would land late and bunched together.
             if event::poll(Duration::from_millis(16))? {
                 self.handle_event(event::read()?);
+                while self.running && event::poll(Duration::ZERO)? {
+                    self.handle_event(event::read()?);
+                }
             }
         }
         Ok(())

@@ -30,6 +30,14 @@ impl App {
         use crate::debug_log as dbg;
 
         let Event::Key(key) = event else { return };
+        let key = crate::virtual_keys::as_typed(key);
+
+        // Space+K on: the letters are a piano. Ahead of the release filter
+        // below, because a key coming up is when its note ends. See
+        // `crate::virtual_keys`.
+        if self.virtual_keys_key(&key) {
+            return;
+        }
 
         // One keystroke, one trip through everything below.
         //
@@ -360,7 +368,8 @@ impl App {
                     self.nav.space_menu.open = false;
                 }
                 KeyCode::Char('j') | KeyCode::Down => self.nav.move_down(),
-                KeyCode::Char('k') | KeyCode::Up => self.nav.move_up(),
+                // Not `k`: Space+K is the computer keyboard's switch.
+                KeyCode::Up => self.nav.move_up(),
                 KeyCode::Tab => self.nav.space_menu.switch_section(),
                 KeyCode::Enter => {
                     if let Some(action) = self.nav.enter() {

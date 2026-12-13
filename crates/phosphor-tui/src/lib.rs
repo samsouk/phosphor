@@ -71,6 +71,8 @@ mod test_whats_new;
 mod theme;
 mod ui;
 mod update;
+mod keyboard_layouts;
+mod virtual_keys;
 
 use anyhow::Result;
 use phosphor_core::AudioRequest;
