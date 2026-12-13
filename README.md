@@ -340,11 +340,12 @@ program with `program`.
   QWERTY that's `a s d f g h j k l ; '`, `w e t y u o p`, `z`/`x` octave, `c`/`v`
   velocity (starts at C4, 100)
 - **Musical layouts are by key position, not by letter**, so they sit under the same
-  fingers whatever you type on. On macOS Phosphor asks the system which layout is
-  active (each time the keyboard is switched on), so AZERTY, QWERTZ, Dvorak or anything
-  else just works, and the status bar names the keys as printed on yours (`w/x octave`
-  on AZERTY). Elsewhere, set `"typing"` in the file below (`qwerty`, `azerty`,
-  `qwertz`, `dvorak`); it also overrides what macOS says
+  fingers whatever you type on. On macOS and Windows Phosphor asks the system which
+  layout is active (each time the keyboard is switched on), so AZERTY, QWERTZ, Dvorak or
+  anything else just works, and the status bar names the keys as printed on yours
+  (`w/x octave` on AZERTY). Linux can't be asked from a terminal, so there set
+  `"typing"` in the file below (`qwerty`, `azerty`, `qwertz`, `dvorak`); it also
+  overrides what macOS or Windows says
 - `Space` then `K` (Shift+K) steps through the musical layouts and remembers the choice.
   Built in, drawn on US QWERTY keys:
 
@@ -384,9 +385,11 @@ program with `program`.
 - In Ghostty, kitty, WezTerm or iTerm2 a note lasts exactly as long as its key is
   held, so legato and chords work. Phosphor asks the terminal to report key-ups
   (the kitty keyboard protocol) only while the keyboard is on
-- Other terminals (Terminal.app) send no key-up, so a note lasts as long as the key
-  auto-repeats: a quick tap sounds for about your key-repeat delay, and holding one
-  key while pressing another cuts the first off
+- Windows always reports key-ups, so it works there too, Windows Terminal included
+- Other terminals (Terminal.app, GNOME Terminal, Konsole) send no key-up, so a note
+  lasts as long as the key auto-repeats: a quick tap sounds for about your key-repeat
+  delay, and holding one key while pressing another cuts the first off. The repeat
+  timing is read from the system — macOS, Windows, GNOME, KDE, or X11's `xset`
 
 - Save/load projects as `.phos` files (human-readable JSON)
 - `Ctrl+S` quick save, `Space+S` save under a name, `Space+O` open — saving and

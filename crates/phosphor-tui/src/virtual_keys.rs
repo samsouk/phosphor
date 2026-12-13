@@ -397,7 +397,100 @@ fn system_repeat() -> Option<Repeat> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows keeps a delay of 0–3 (250 ms to a second) and a speed of 0–31
+/// (about 2.5 to 30 repeats a second).
+#[cfg(windows)]
+fn system_repeat() -> Option<Repeat> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, out: *mut u32, ini: u32) -> i32;
+    }
+    const SPI_GETKEYBOARDDELAY: u32 = 0x16;
+    const SPI_GETKEYBOARDSPEED: u32 = 0x0A;
+    let read = |action| {
+        let mut value = 0u32;
+        // SAFETY: both settings are written as one 32-bit integer.
+        (unsafe { SystemParametersInfoW(action, 0, &mut value, 0) } != 0).then_some(value)
+    };
+    Some(windows_repeat(read(SPI_GETKEYBOARDDELAY)?, read(SPI_GETKEYBOARDSPEED)?))
+}
+
+/// Windows' two settings, as times.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_repeat(delay: u32, speed: u32) -> Repeat {
+    let per_second = 2.5 + f64::from(speed.min(31)) * (30.0 - 2.5) / 31.0;
+    Repeat {
+        initial: Duration::from_millis(250 * (u64::from(delay.min(3)) + 1)),
+        interval: Duration::from_secs_f64(1.0 / per_second),
+    }
+}
+
+/// Linux and the other Unixes: the desktop's setting where there is one to
+/// ask, else the X server's. GNOME and KDE come first because under Wayland
+/// the X server is only Xwayland, which doesn't know what the desktop set.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_repeat() -> Option<Repeat> {
+    let run = |program: &str, args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new(program).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_uppercase();
+    if desktop.contains("GNOME") || desktop.contains("UNITY") || desktop.contains("CINNAMON") {
+        let get = |key| run("gsettings", &["get", "org.gnome.desktop.peripherals.keyboard", key]);
+        let delay = get("delay").as_deref().and_then(gsettings_number);
+        let interval = get("repeat-interval").as_deref().and_then(gsettings_number);
+        if let (Some(delay), Some(interval)) = (delay, interval) {
+            return Some(Repeat {
+                initial: Duration::from_millis(delay),
+                interval: Duration::from_millis(interval),
+            });
+        }
+    }
+    if desktop.contains("KDE") {
+        let get = |key| {
+            ["kreadconfig6", "kreadconfig5"].iter().find_map(|program| {
+                run(program, &["--file", "kcminputrc", "--group", "Keyboard", "--key", key])
+            })
+        };
+        // KDE's own defaults, for a key it never wrote.
+        let delay = get("RepeatDelay").and_then(|s| s.trim().parse().ok()).unwrap_or(600.0);
+        let rate = get("RepeatRate").and_then(|s| s.trim().parse().ok()).unwrap_or(25.0);
+        return Some(rate_repeat(delay, rate));
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        if let Some((delay, rate)) = run("xset", &["q"]).as_deref().and_then(xset_repeat) {
+            return Some(rate_repeat(delay, rate));
+        }
+    }
+    None
+}
+
+/// A delay in milliseconds and a rate in repeats a second, as times.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+fn rate_repeat(delay: f64, rate: f64) -> Repeat {
+    Repeat {
+        initial: Duration::from_secs_f64(delay.max(0.0) / 1000.0),
+        interval: Duration::from_secs_f64(1.0 / rate.clamp(1.0, 1000.0)),
+    }
+}
+
+/// `uint32 500` → 500.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+fn gsettings_number(out: &str) -> Option<u64> {
+    out.split_whitespace().last()?.parse().ok()
+}
+
+/// From `xset q`: `auto repeat delay:  660    repeat rate:  25`.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+fn xset_repeat(out: &str) -> Option<(f64, f64)> {
+    let line = out.lines().find(|l| l.contains("auto repeat delay:"))?;
+    let after = |label: &str| -> Option<f64> {
+        line.split(label).nth(1)?.split_whitespace().next()?.parse().ok()
+    };
+    Some((after("auto repeat delay:")?, after("repeat rate:")?))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn system_repeat() -> Option<Repeat> {
     None
 }
@@ -653,6 +746,20 @@ mod tests {
             keys.key(&with_kind(':', KeyEventKind::Release), false, t),
             Outcome::Played(vec![Note::Off { note: 76 }])
         );
+    }
+
+    #[test]
+    fn repeat_settings_read_from_each_system() {
+        let w = windows_repeat(1, 31);
+        assert_eq!(w.initial, ms(500));
+        assert_eq!(w.interval.as_millis(), 33);
+        assert_eq!(windows_repeat(0, 0).interval.as_millis(), 400);
+        assert_eq!(gsettings_number("uint32 500\n"), Some(500));
+        let xset = "Keyboard Control:\n  auto repeat:  on    key click percent:  0    LED mask:  00000000\n  \
+                    XKB indicators:\n  auto repeat delay:  660    repeat rate:  25\n";
+        assert_eq!(xset_repeat(xset), Some((660.0, 25.0)));
+        let x = rate_repeat(660.0, 25.0);
+        assert_eq!((x.initial, x.interval), (ms(660), ms(40)));
     }
 
     #[test]

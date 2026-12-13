@@ -17,11 +17,13 @@
 //! says `w/x octave`, because that is what is printed on those keys.
 //!
 //! A terminal reports characters, not keys, and crossterm drops the kitty
-//! protocol's physical-key field. On macOS the active keyboard layout is
-//! asked instead, through `UCKeyTranslate`, whenever the keyboard is switched
-//! on, so any layout works and switching input source is followed. Elsewhere
-//! the typing layout is named in the file (`typing`), and is QWERTY unless it
-//! says otherwise.
+//! protocol's physical-key field. So the system's active keyboard layout is
+//! asked instead, key by key, whenever the keyboard is switched on: through
+//! `UCKeyTranslate` on macOS, and `ToUnicodeEx` on the terminal window's
+//! layout on Windows. Any layout works, and switching input source is
+//! followed. Linux can't be asked from a terminal (under Wayland nothing
+//! outside the compositor can), so there the typing layout is named in the
+//! file (`typing`), and is QWERTY unless it says otherwise.
 //!
 //! # Built-in musical layouts
 //!
@@ -232,6 +234,8 @@ fn unshift(c: char) -> char {
 /// Which character each key types, and back.
 #[derive(Debug, Clone)]
 pub(crate) struct Typing {
+    /// For the tests to tell which table was chosen.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) name: String,
     /// Character typed → key, shifted characters included where known.
     to_key: HashMap<char, char>,
@@ -430,6 +434,7 @@ impl Layouts {
         &self.all[self.at]
     }
 
+    #[cfg(test)]
     pub(crate) fn typing(&self) -> &Typing {
         &self.typing
     }
@@ -480,6 +485,16 @@ fn save_choice(path: &Path, name: &str) -> std::io::Result<()> {
     }
     let text = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
     std::fs::write(path, text + "\n")
+}
+
+/// A typing layout from asking the system key by key: `codes` are the
+/// system's codes for each of [`POSITIONS`], and `translate` says what one
+/// types, unshifted or shifted — `None` for nothing or a dead key.
+#[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+fn typing_from(codes: &[u16], translate: impl Fn(u16, bool) -> Option<char>) -> Typing {
+    let plain: Vec<_> = codes.iter().map(|c| translate(*c, false)).collect();
+    let shifted: Vec<_> = codes.iter().map(|c| translate(*c, true)).collect();
+    Typing::from_chars("system", &plain, &shifted)
 }
 
 /// The macOS virtual key code of each of [`POSITIONS`] (ANSI).
@@ -538,7 +553,7 @@ fn system_typing() -> Option<Typing> {
         let layout = if data.is_null() { std::ptr::null() } else { CFDataGetBytePtr(data) };
         let result = (!layout.is_null()).then(|| {
             let kbd = u32::from(LMGetKbdType());
-            let translate = |code: u16, mods: u32| -> Option<char> {
+            let translate = |code: u16, shift: bool| -> Option<char> {
                 let mut dead = 0u32;
                 let mut len = 0usize;
                 let mut out = [0u16; 4];
@@ -546,7 +561,7 @@ fn system_typing() -> Option<Typing> {
                     layout.cast(),
                     code,
                     KEY_DOWN,
-                    mods,
+                    if shift { SHIFT } else { 0 },
                     kbd,
                     0,
                     &mut dead,
@@ -560,16 +575,99 @@ fn system_typing() -> Option<Typing> {
                 }
                 char::from_u32(u32::from(out[0])).filter(|c| !c.is_control())
             };
-            let plain: Vec<_> = MAC_KEYCODES.iter().map(|k| translate(*k, 0)).collect();
-            let shifted: Vec<_> = MAC_KEYCODES.iter().map(|k| translate(*k, SHIFT)).collect();
-            Typing::from_chars("system", &plain, &shifted)
+            typing_from(&MAC_KEYCODES, translate)
         });
         CFRelease(source.cast_const());
         result
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The PC scan code (set 1) of each of [`POSITIONS`]: the key's place on
+/// the board, whatever layout is loaded.
+#[cfg(windows)]
+const PC_SCANCODES: [u16; 47] = [
+    0x29, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, // ` 1 … = 
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x2B, // q … \
+    0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, // a … '
+    0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, // z … /
+];
+
+/// Ask the keyboard layout of the window in front — the terminal's, which
+/// is the one the player types with — what each key types. A console
+/// program's own thread keeps the layout it started with, so it is not
+/// asked.
+#[cfg(windows)]
+fn system_typing() -> Option<Typing> {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
+        fn GetKeyboardLayout(thread: u32) -> *mut c_void;
+        fn MapVirtualKeyExW(code: u32, map_type: u32, layout: *mut c_void) -> u32;
+        fn ToUnicodeEx(
+            virtual_key: u32,
+            scan_code: u32,
+            key_state: *const u8,
+            out: *mut u16,
+            out_len: i32,
+            flags: u32,
+            layout: *mut c_void,
+        ) -> i32;
+    }
+    /// `MAPVK_VSC_TO_VK_EX`: scan code to virtual key, this layout's.
+    const SCAN_TO_VK: u32 = 3;
+    /// `VK_SHIFT`.
+    const VK_SHIFT: usize = 0x10;
+    /// Leave the keyboard state alone, so a dead key asked about here is not
+    /// waiting to land on the player's next keystroke (Windows 10 1607+).
+    const NO_STATE_CHANGE: u32 = 0x4;
+
+    // SAFETY: plain calls with values and buffers that live across them.
+    unsafe {
+        let window = GetForegroundWindow();
+        let thread = if window.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(window, std::ptr::null_mut())
+        };
+        let layout = GetKeyboardLayout(thread);
+        if layout.is_null() {
+            return None;
+        }
+        Some(typing_from(&PC_SCANCODES, |scan, shift| {
+            let vk = MapVirtualKeyExW(u32::from(scan), SCAN_TO_VK, layout);
+            if vk == 0 {
+                return None;
+            }
+            let mut state = [0u8; 256];
+            if shift {
+                state[VK_SHIFT] = 0x80;
+            }
+            let mut out = [0u16; 4];
+            let n = ToUnicodeEx(
+                vk,
+                u32::from(scan),
+                state.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() as i32,
+                NO_STATE_CHANGE,
+                layout,
+            );
+            // Negative for a dead key; more than one for a ligature.
+            if n != 1 {
+                return None;
+            }
+            char::from_u32(u32::from(out[0])).filter(|c| !c.is_control())
+        }))
+    }
+}
+
+/// Linux and the rest: a terminal program can't see the keyboard layout —
+/// under Wayland nothing outside the compositor can — so `typing` in the
+/// file says it.
+#[cfg(not(any(target_os = "macos", windows)))]
 fn system_typing() -> Option<Typing> {
     None
 }
@@ -675,6 +773,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The system is asked key by key; a dead key comes back as nothing.
+    #[test]
+    fn a_layout_asked_key_by_key() {
+        let codes: Vec<u16> = (0..47).collect();
+        let azerty: Vec<char> = TYPING[1].1.chars().collect();
+        let t = typing_from(&codes, |code, shift| {
+            let c = azerty[usize::from(code)];
+            (c != '^').then(|| if shift { c.to_uppercase().next().unwrap() } else { c })
+        });
+        assert_eq!(t.key('q'), Some('a'));
+        assert_eq!(t.key('Q'), Some('a'));
+        assert_eq!(t.key('ù'), Some('\''));
+        assert_eq!(t.key('^'), None, "a dead key is no key");
+        assert_eq!(t.label('z'), 'w');
     }
 
     /// Asks this machine's real keyboard layout: `cargo test -- --ignored`.
