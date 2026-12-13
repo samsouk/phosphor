@@ -13,8 +13,12 @@
 //! What is written is what plays: muted notes are left out, a note that runs
 //! past the end of its clip is cut at the clip's end (playback stops it
 //! there too), and recorded controllers — sustain, the wheels, aftertouch —
-//! go out with the notes. A step sequencer's pattern is not a clip until it
-//! is bounced (`b`), so it is only exported once it has been.
+//! go out with the notes.
+//!
+//! A step sequencer has no clip to read, so its part is compiled by the
+//! bounce's own generator — the one the audio thread runs — and laid end to
+//! end from bar 1, which is where playback anchors a pattern, through to the
+//! end of the song. See [`song_end`].
 //!
 //! Written by hand rather than through a MIDI crate: the format is a few
 //! dozen lines to write, and every dependency is one more thing that has to
@@ -25,6 +29,7 @@ use std::path::Path;
 use anyhow::Result;
 use phosphor_core::transport::Transport;
 
+use crate::sequencer::compile::song_cycle;
 use crate::session::{session_notes_to_snapshots, SessionFile};
 
 /// The General MIDI drum channel, counting from zero. A Drum Rack goes out
@@ -36,6 +41,7 @@ const DRUM_CHANNEL: u8 = 9;
 pub fn encode(session: &SessionFile) -> Vec<u8> {
     let mut tracks: Vec<Vec<u8>> = Vec::with_capacity(session.tracks.len() + 1);
     tracks.push(conductor_track(session.transport.tempo_bpm));
+    let end = song_end(session);
 
     // Each melodic track gets its own channel, so that a player that merges
     // the tracks (anything General MIDI) still keeps the parts apart. Past
@@ -53,7 +59,7 @@ pub fn encode(session: &SessionFile) -> Vec<u8> {
             }
             c
         };
-        tracks.push(instrument_track(track, channel));
+        tracks.push(instrument_track(track, channel, end));
     }
 
     let mut out = Vec::new();
@@ -68,6 +74,31 @@ pub fn encode(session: &SessionFile) -> Vec<u8> {
         out.extend_from_slice(&body);
     }
     out
+}
+
+/// Where the song ends, for a sequencer part to run to: the end of the last
+/// clip on any track, or the loop's end if the loop is on and further.
+///
+/// A pattern repeats for as long as the transport runs, so something has to
+/// say when to stop writing it. The clips are the song's own answer; the loop
+/// is the answer for a song that is only patterns, which is played round its
+/// loop. Zero when neither says anything, and a sequencer part is then one
+/// time through.
+pub fn song_end(session: &SessionFile) -> i64 {
+    let clips = session
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .map(|c| c.start_tick + c.length_ticks)
+        .max()
+        .unwrap_or(0);
+    let t = &session.transport;
+    let loop_end = if t.loop_enabled {
+        t.loop_end_ticks.unwrap_or(i64::from(t.loop_end_bar.saturating_sub(1)) * Transport::PPQ * 4)
+    } else {
+        0
+    };
+    clips.max(loop_end).max(0)
 }
 
 /// Write a session to `path` as a Standard MIDI File.
@@ -105,7 +136,7 @@ fn conductor_track(tempo_bpm: f64) -> Vec<u8> {
 
 /// One instrument track: its name, then every clip's notes and controllers
 /// at their place in the song.
-fn instrument_track(track: &crate::session::SessionTrack, channel: u8) -> Vec<u8> {
+fn instrument_track(track: &crate::session::SessionTrack, channel: u8, song_end: i64) -> Vec<u8> {
     // (absolute tick, order at that tick, bytes). Offs sort ahead of ons on
     // the same tick, so a note repeated back to back is struck again rather
     // than cut off by its own predecessor's release.
@@ -140,6 +171,23 @@ fn instrument_track(track: &crate::session::SessionTrack, channel: u8) -> Vec<u8
             // Controllers ahead of notes on the same tick: a sustain pedal
             // pressed with a chord has to be down before the chord sounds.
             events.push((clip.start_tick + tick, 0, bytes));
+        }
+    }
+    if let Some(cycle) = track.sequencer.as_ref().and_then(|s| song_cycle(&s.to_state())) {
+        let (pattern, length) = cycle;
+        // Whole times through, at least one: a pattern cut off half way
+        // would leave its last notes without their ends.
+        let times = ((song_end + length - 1) / length).max(1);
+        for time in 0..times {
+            let origin = time * length;
+            for e in &pattern {
+                let key = e.data1 & 0x7F;
+                if e.status & 0xF0 == 0x90 && e.data2 > 0 {
+                    events.push((origin + e.tick, 1, vec![0x90 | channel, key, e.data2 & 0x7F]));
+                } else if matches!(e.status & 0xF0, 0x80 | 0x90) {
+                    events.push((origin + e.tick, 0, vec![0x80 | channel, key, 0]));
+                }
+            }
         }
     }
     events.sort_by_key(|(tick, order, _)| (*tick, *order));
@@ -319,6 +367,71 @@ mod tests {
         let (_, _, tracks) = decode(&encode(&s));
         let at_4800: Vec<_> = tracks[1].iter().filter(|(t, _)| *t == 4800).map(|(_, b)| b[0]).collect();
         assert_eq!(at_4800, vec![0x80, 0x90]);
+    }
+
+    /// A drum sequencer with four on the floor in its live slot, as a
+    /// session stores it.
+    fn four_on_the_floor() -> crate::sequencer::SessionSequencer {
+        use crate::sequencer::ops::{dispatch, SeqOp};
+        use crate::sequencer::SequencerState;
+        use crate::state::{InstrumentType, TrackState};
+        use phosphor_core::project::TrackKind;
+        let mut track = TrackState::new("seq", 0, false, TrackKind::Instrument, vec![]);
+        track.instrument_type = Some(InstrumentType::DrumRack);
+        track.sequencer = Some(Box::new(SequencerState::new(InstrumentType::DrumRack)));
+        for step in [0u8, 4, 8, 12] {
+            dispatch(&mut track, SeqOp::SelectStep(step));
+            dispatch(&mut track, SeqOp::ToggleStep);
+        }
+        crate::sequencer::SessionSequencer::from_state(
+            track.sequencer.as_ref().unwrap(),
+            InstrumentType::DrumRack,
+            &[],
+        )
+    }
+
+    fn note_ons(track: &[(u32, Vec<u8>)]) -> Vec<(u32, u8, u8)> {
+        track
+            .iter()
+            .filter(|(_, b)| b[0] & 0xF0 == 0x90)
+            .map(|(t, b)| (*t, b[0] & 0x0F, b[1]))
+            .collect()
+    }
+
+    /// A sequencer track has no clips, and its part still goes out: the
+    /// pattern from bar 1, repeated to the end of the song's last clip.
+    #[test]
+    fn a_sequencer_part_runs_from_bar_one_to_the_end_of_the_song() {
+        let mut s = session();
+        s.tracks[1].clips.clear();
+        s.tracks[1].sequencer = Some(four_on_the_floor());
+        // The keys clip ends at the end of bar 2.
+        assert_eq!(song_end(&s), 7680);
+
+        let (_, _, tracks) = decode(&encode(&s));
+        let ons = note_ons(&tracks[2]);
+        let ticks: Vec<u32> = ons.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!(ticks, vec![0, 960, 1920, 2880, 3840, 4800, 5760, 6720]);
+        assert!(ons.iter().all(|&(_, ch, note)| ch == 9 && note == 36), "{ons:?}");
+        let offs = tracks[2].iter().filter(|(_, b)| b[0] & 0xF0 == 0x80).count();
+        assert_eq!(offs, 8, "a sequencer note was left sounding");
+    }
+
+    /// A song of nothing but a pattern plays round its loop, and with no
+    /// loop either it is written one time through rather than not at all.
+    #[test]
+    fn a_song_that_is_only_a_pattern_runs_to_its_loop() {
+        let mut s = session();
+        s.tracks.truncate(2);
+        s.tracks.remove(0);
+        s.tracks[0].clips.clear();
+        s.tracks[0].sequencer = Some(four_on_the_floor());
+
+        s.transport.loop_enabled = true; // bars 1 to 5: four bars
+        assert_eq!(note_ons(&decode(&encode(&s)).2[1]).len(), 16);
+
+        s.transport.loop_enabled = false;
+        assert_eq!(note_ons(&decode(&encode(&s)).2[1]).len(), 4);
     }
 
     #[test]

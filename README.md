@@ -1423,8 +1423,9 @@ at Phosphor's own 960 ticks per beat so nothing moves. What is written is what
 plays: muted notes are left out, a note running past its clip's end stops
 there, and recorded sustain, wheels and aftertouch go with the notes. Drum
 Racks go out on channel 10, so a General MIDI player hears drums; every other
-track gets a channel of its own. A step sequencer pattern is exported once it
-is bounced to a clip (`b`).
+track gets a channel of its own. A step sequencer track goes out as it plays:
+its chain, or the pattern that is live, repeated from bar 1 to the end of the
+song's last clip — or round the loop, in a song that is only patterns.
 
 **Panic** — `Space+!` from anywhere: all sound stops immediately.
 
