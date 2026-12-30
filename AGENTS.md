@@ -16,6 +16,8 @@ published to crates.io as `phosphor-studio` (binary: `phosphor`).
 | `crates/phosphor-dsp` | Instruments and effects. Real-time code, **no IO**. |
 | `crates/phosphor-midi` | MIDI I/O and controller detection. |
 | `crates/phosphor-plugin` | Plugin API traits. |
+| `crates/phosphor-host` | CLAP and VST3 plugin hosting. |
+| `crates/phosphor-test-plugin` | Tiny deterministic CLAP and VST3 plugins that the tests host. |
 | `crates/phosphor-app` | Headless application: state, sessions, sequencer, sampler, presets, practice, deck surface, benchmark. Most feature work lands here. |
 | `crates/phosphor-tui` | The ratatui frontend. |
 | `crates/phosphor-gui` | egui frontend — a stub, but it must still compile. |
@@ -23,11 +25,8 @@ published to crates.io as `phosphor-studio` (binary: `phosphor`).
 | `firmware/` | Deck firmware for the Raspberry Pi Pico 2. **A separate Cargo workspace** (excluded from the root one). |
 | `hardware/deck-pcb` | The deck's circuit board. Excluded from the published crate. |
 
-Current documents: `README.md` (user-facing), `CHANGELOG.md`,
-`REBRANDING.md` (status as of v0.3.97), `firmware/README.md`.
-`architect.md` is the original plan and is partly out of date (it describes a
-`phosphor-ui` trait and a `plugins/` directory that do not exist) — trust the
-code over it.
+Current documents: `README.md` (user-facing), `CHANGELOG.md` and
+`firmware/README.md`.
 
 ## Commands
 
@@ -98,7 +97,7 @@ libxkbcommon-dev libwayland-dev libgl1-mesa-dev`.
 
 **Third-party material**
 - Do not add more third-party factory data, trademarked instrument names or
-  logos. `REBRANDING.md` explains what already ships and why it is a problem.
+  logos.
 
 ## Changelog and releases
 
