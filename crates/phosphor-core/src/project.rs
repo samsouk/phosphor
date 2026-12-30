@@ -4,7 +4,7 @@
 //! and the UI thread (TUI/GUI) can reference the same data without
 //! duplicating definitions. Audio-thread-safe state uses atomics.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::engine::VuLevels;
 
@@ -19,12 +19,14 @@ pub enum TrackKind {
     Instrument,
     /// Plays back audio clips.
     Audio,
-    /// Send bus A.
-    SendA,
-    /// Send bus B.
-    SendB,
+    /// A return: the strip the tracks' sends feed, in its slot.
+    Return(crate::fx::ReturnSlot),
     /// Master output bus.
     Master,
+    /// A summing folder: no instrument of its own; the tracks grouped in it
+    /// play into it, and it plays — through its own inserts, fader, pan and
+    /// sends — into the master.
+    Group,
 }
 
 /// Audio-thread-safe track configuration.
@@ -45,6 +47,19 @@ pub struct TrackConfig {
     /// Constrained to [`TrackConfig::MIN_VOLUME`]..=[`TrackConfig::MAX_VOLUME`]
     /// by [`TrackConfig::set_volume`], which is the only way to write it.
     pub volume: AtomicU32,
+    /// Which of the interface's inputs an audio track records, as
+    /// [`crate::audio_input::InputChoice::to_u8`]. Read by nothing else.
+    pub input: AtomicU8,
+    /// Whether an armed audio track lets its input through to the speakers.
+    /// On by default; off where the input would hear the speakers.
+    pub monitor: AtomicBool,
+    /// How this track's notes follow the chord track, as
+    /// [`crate::midi_fx::Follow::to_u8`]. Off unless the player asks.
+    pub follow: AtomicU8,
+    /// Where the track sits in the song's track list, for chance's dice —
+    /// see [`crate::chance::Dice::seat`]. The front end keeps it current;
+    /// the engine's own order of tracks is not the song's.
+    pub seat: AtomicU32,
 }
 
 impl TrackConfig {
@@ -65,12 +80,15 @@ impl TrackConfig {
     /// too. The master limiter is what makes the top of the range safe.
     pub const MAX_VOLUME: f32 = 2.0;
 
-    /// Where a new track's fader starts, −2.5 dB.
+    /// Where a new track's fader starts, −2 dB exactly: `10^(−2/20)`.
     ///
     /// Below unity so that adding a second and third track does not
     /// immediately need the limiter, and so the fader has visible travel in
-    /// both directions before it is touched.
-    pub const DEFAULT_VOLUME: f32 = 0.75;
+    /// both directions before it is touched. On the fader's one-decibel
+    /// grid, so the three-character readout tells the truth and the first
+    /// press moves it by one: it was 0.75, −2.5 dB, which read `-2` and
+    /// snapped on its first press. A song saved with 0.75 keeps it.
+    pub const DEFAULT_VOLUME: f32 = 0.794_328_2;
 
     pub fn new() -> Self {
         Self {
@@ -79,7 +97,26 @@ impl TrackConfig {
             armed: AtomicBool::new(false),
             midi_active: AtomicBool::new(false),
             volume: AtomicU32::new(Self::DEFAULT_VOLUME.to_bits()),
+            input: AtomicU8::new(0),
+            monitor: AtomicBool::new(true),
+            follow: AtomicU8::new(0),
+            seat: AtomicU32::new(0),
         }
+    }
+
+    /// The track's seat in the song — see [`Self::seat`].
+    pub fn seat(&self) -> u32 {
+        self.seat.load(Ordering::Relaxed)
+    }
+
+    /// The input an audio track records.
+    pub fn input(&self) -> crate::audio_input::InputChoice {
+        crate::audio_input::InputChoice::from_u8(self.input.load(Ordering::Relaxed))
+    }
+
+    /// Whether the input is heard while the track is armed.
+    pub fn is_monitoring(&self) -> bool {
+        self.monitor.load(Ordering::Relaxed)
     }
 
     pub fn get_volume(&self) -> f32 {
@@ -196,6 +233,35 @@ pub struct TrackHandle {
     /// Where the step sequencer on this track is, when it has one. Left at
     /// its defaults on every other track, which costs four bytes.
     pub pattern: PatternStatus,
+    /// An audio track's input meter: what the interface is sending it,
+    /// before the strip, armed or not.
+    pub input_vu: VuLevels,
+    /// Set when that input touched full scale; the screen clears it once it
+    /// has held the warning up long enough to be read.
+    pub input_clipped: AtomicBool,
+    /// Where each of the track's LFOs has put its control this block, as a
+    /// knob position (f32 bits), for the moving marker on the knob. Written
+    /// once a block by the engine, read once a frame by the screen; NaN
+    /// until the engine has said, so an engine that is not running (no
+    /// audio device) draws no marker rather than one at the bottom.
+    pub lfo: [AtomicU32; crate::modulation::MAX_LFOS],
+    /// The chord a chordulator on this track hears the left hand holding,
+    /// packed by [`crate::midi_fx::Heard::to_bits`]; zero for none. Written
+    /// once a block by the engine, read by the panel that names it.
+    pub left_hand: AtomicU32,
+    /// The keys around that chord — the voicing that named it, the keys
+    /// down, the right hand's fitted pitches — for the panel's keyboard.
+    /// Written once a block beside `left_hand`.
+    pub hand_keys: crate::midi_fx::HandKeysCell,
+    /// A Tonnetz's walk — its chord, whether it sounds, the trail behind
+    /// it — packed by [`crate::midi_fx::tonnetz::walk::Walk::to_bits`];
+    /// zero for none. Written once a block beside `left_hand`.
+    pub walk: AtomicU64,
+    /// Whether the front end has given this strip its channel processing
+    /// (see `MixerCommand::AddChannel`): written by the front end as it
+    /// sends one, read by it to know whether the next turn of a knob is a
+    /// control's change or the first install. The engine never reads it.
+    pub channel: AtomicBool,
 }
 
 impl TrackHandle {
@@ -206,6 +272,13 @@ impl TrackHandle {
             config: TrackConfig::new(),
             vu: VuLevels::new(),
             pattern: PatternStatus::new(),
+            input_vu: VuLevels::new(),
+            input_clipped: AtomicBool::new(false),
+            lfo: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
+            left_hand: AtomicU32::new(0),
+            hand_keys: crate::midi_fx::HandKeysCell::default(),
+            walk: AtomicU64::new(0),
+            channel: AtomicBool::new(false),
         }
     }
 }
@@ -288,7 +361,7 @@ mod tests {
     #[test]
     fn track_kind_variants() {
         assert_ne!(TrackKind::Instrument, TrackKind::Audio);
-        assert_ne!(TrackKind::SendA, TrackKind::SendB);
+        assert_ne!(TrackKind::Return(crate::fx::ReturnSlot::at(0)), TrackKind::Return(crate::fx::ReturnSlot::at(1)));
         assert_ne!(TrackKind::Master, TrackKind::Audio);
     }
 }

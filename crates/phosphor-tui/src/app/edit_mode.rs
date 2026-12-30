@@ -59,6 +59,15 @@ impl App {
         self.status_message = Some(("edit mode".into(), std::time::Instant::now()));
     }
 
+    /// Esc while selecting or moving: the selection put down, every move
+    /// kept and played, the cursor back to walking the notes.
+    pub(crate) fn put_down_edit_selection(&mut self) {
+        let pr = &mut self.nav.clip_view.piano_roll;
+        pr.edit_selected.clear();
+        pr.edit_sub = EditSubMode::Navigate;
+        self.send_clip_update();
+    }
+
     pub(crate) fn exit_edit_mode(&mut self) {
         let pr = &mut self.nav.clip_view.piano_roll;
         pr.edit_mode = false;
@@ -88,6 +97,15 @@ impl App {
             self.nav.clip_view.piano_roll.edit_cursor,
             self.nav.clip_view.piano_roll.edit_selected,
         ));
+
+        // The roll's zoom keys only change the view, so they work here as
+        // in browsing — about the note under the cursor.
+        match key.code {
+            KeyCode::Char('z') => return self.zoom_roll(true, self.edit_cursor_column()),
+            KeyCode::Char('Z') => return self.zoom_roll(false, self.edit_cursor_column()),
+            KeyCode::Char('w') => return self.roll_whole(),
+            _ => {}
+        }
 
         // Normalize direction from key code (works for both Char and arrow keys)
         let dir = match key.code {
@@ -119,6 +137,7 @@ impl App {
                     KeyCode::Char('<') => { self.nudge_velocity(-24); return; }
                     KeyCode::Char('>') => { self.nudge_velocity(24); return; }
                     KeyCode::Char('m') => { self.toggle_note_mute(); return; }
+                    KeyCode::Char('%') => { self.step_note_chance(); return; }
                     // Enter = toggle selection on cursor note (single-note select)
                     KeyCode::Enter => {
                         self.add_cursor_to_selection();
@@ -150,8 +169,7 @@ impl App {
             EditSubMode::Selecting => {
                 match key.code {
                     KeyCode::Esc => {
-                        self.nav.clip_view.piano_roll.edit_selected.clear();
-                        self.nav.clip_view.piano_roll.edit_sub = EditSubMode::Navigate;
+                        self.put_down_edit_selection();
                         dbg::user("edit: selection cleared");
                         return;
                     }
@@ -160,6 +178,7 @@ impl App {
                         return;
                     }
                     KeyCode::Char('m') => { self.toggle_note_mute(); return; }
+                    KeyCode::Char('%') => { self.step_note_chance(); return; }
                     _ => {}
                 }
                 if let Some(d) = dir {
@@ -183,9 +202,7 @@ impl App {
             EditSubMode::Moving => {
                 match key.code {
                     KeyCode::Esc => {
-                        self.nav.clip_view.piano_roll.edit_selected.clear();
-                        self.nav.clip_view.piano_roll.edit_sub = EditSubMode::Navigate;
-                        self.send_clip_update();
+                        self.put_down_edit_selection();
                         dbg::user("edit: notes locked");
                         return;
                     }
@@ -199,6 +216,7 @@ impl App {
                     KeyCode::Char('<') => { self.nudge_velocity(-24); return; }
                     KeyCode::Char('>') => { self.nudge_velocity(24); return; }
                     KeyCode::Char('m') => { self.toggle_note_mute(); return; }
+                    KeyCode::Char('%') => { self.step_note_chance(); return; }
                     _ => {}
                 }
                 let step = self
@@ -247,6 +265,17 @@ impl App {
         }
     }
 
+    /// The notes an edit acts on: the selection, and the cursor note with
+    /// it whether or not it was selected.
+    fn edit_targets(&self) -> Vec<usize> {
+        let pr = &self.nav.clip_view.piano_roll;
+        let mut indices = pr.edit_selected.clone();
+        if !indices.contains(&pr.edit_cursor) {
+            indices.push(pr.edit_cursor);
+        }
+        indices
+    }
+
     /// Navigate in the given direction using column-locked rules.
     fn edit_navigate_dir(&mut self, dir: Dir) {
         match dir {
@@ -287,11 +316,17 @@ impl App {
         ));
 
         if let Some((idx, note)) = best {
-            let pr = &mut self.nav.clip_view.piano_roll;
-            pr.edit_cursor = idx;
-            pr.cursor_note = note;
-            self.auto_scroll_edit_cursor();
+            self.put_edit_cursor(idx, note);
         }
+    }
+
+    /// The note cursor on note `idx` of the clip, whose pitch is `note`,
+    /// and the roll scrolled to show it.
+    pub(crate) fn put_edit_cursor(&mut self, idx: usize, note: u8) {
+        let pr = &mut self.nav.clip_view.piano_roll;
+        pr.edit_cursor = idx;
+        pr.cursor_note = note;
+        self.auto_scroll_edit_cursor();
     }
 
     /// Move cursor DOWN within the same column (lower pitch).
@@ -323,10 +358,7 @@ impl App {
         ));
 
         if let Some((idx, note)) = best {
-            let pr = &mut self.nav.clip_view.piano_roll;
-            pr.edit_cursor = idx;
-            pr.cursor_note = note;
-            self.auto_scroll_edit_cursor();
+            self.put_edit_cursor(idx, note);
         }
     }
 
@@ -339,7 +371,7 @@ impl App {
         let pr = &self.nav.clip_view.piano_roll;
         let cur_idx = pr.edit_cursor;
         if cur_idx >= notes.len() { return; }
-        let len = self.nav.active_clip().map_or(1, |c| c.length_ticks.max(1)) as f64;
+        let len = self.nav.active_clip().map_or(1, |c| c.content_ticks().max(1)) as f64;
         let cur_tick = notes[cur_idx].start_tick;
         let cur_note_val = notes[cur_idx].note;
         let col_ticks = self.edit_column_ticks();
@@ -359,10 +391,7 @@ impl App {
         }
 
         if let Some((idx, _)) = best {
-            let pr = &mut self.nav.clip_view.piano_roll;
-            pr.edit_cursor = idx;
-            pr.cursor_note = notes[idx].note;
-            self.auto_scroll_edit_cursor();
+            self.put_edit_cursor(idx, notes[idx].note);
         }
     }
 
@@ -375,7 +404,7 @@ impl App {
         let pr = &self.nav.clip_view.piano_roll;
         let cur_idx = pr.edit_cursor;
         if cur_idx >= notes.len() { return; }
-        let len = self.nav.active_clip().map_or(1, |c| c.length_ticks.max(1)) as f64;
+        let len = self.nav.active_clip().map_or(1, |c| c.content_ticks().max(1)) as f64;
         let cur_tick = notes[cur_idx].start_tick;
         let cur_note_val = notes[cur_idx].note;
         let col_ticks = self.edit_column_ticks();
@@ -392,10 +421,7 @@ impl App {
         }
 
         if let Some((idx, _)) = best {
-            let pr = &mut self.nav.clip_view.piano_roll;
-            pr.edit_cursor = idx;
-            pr.cursor_note = notes[idx].note;
-            self.auto_scroll_edit_cursor();
+            self.put_edit_cursor(idx, notes[idx].note);
         }
     }
 
@@ -426,13 +452,7 @@ impl App {
     }
 
     fn auto_scroll_edit_cursor(&mut self) {
-        let pr = &mut self.nav.clip_view.piano_roll;
-        let top = pr.view_bottom_note.saturating_add(pr.view_height);
-        if pr.cursor_note < pr.view_bottom_note {
-            pr.view_bottom_note = pr.cursor_note;
-        } else if pr.cursor_note >= top {
-            pr.view_bottom_note = pr.cursor_note - pr.view_height + 1;
-        }
+        self.nav.clip_view.piano_roll.keep_cursor_in_view();
     }
 
     /// Move all selected notes by grid steps horizontally and semitones vertically.
@@ -443,11 +463,7 @@ impl App {
         let total_beats = pr.total_beats;
         let grid = pr.grid;
         let snap = pr.snap_enabled;
-
-        let mut indices: Vec<usize> = pr.edit_selected.clone();
-        if !indices.contains(&pr.edit_cursor) {
-            indices.push(pr.edit_cursor);
-        }
+        let indices = self.edit_targets();
 
         let _ = total_beats;
         let ppq = phosphor_core::transport::Transport::PPQ;
@@ -457,7 +473,7 @@ impl App {
 
         // Apply the move (grid-step horizontal, snap-aware; semitone vertical)
         if let Some(clip) = self.nav.active_clip_mut() {
-            let len = clip.length_ticks;
+            let len = clip.content_ticks();
             for &idx in &indices {
                 if let Some(note) = clip.notes.get_mut(idx) {
                     if grid_steps != 0 {
@@ -494,19 +510,14 @@ impl App {
     /// Stretch selected notes' edges. Reuses apply_edge_delta from piano_roll.
     fn stretch_selected_edit_notes(&mut self, delta_ticks: i64, right_edge: bool) {
         use crate::debug_log as dbg;
-        let pr = &self.nav.clip_view.piano_roll;
-
-        let mut indices: Vec<usize> = pr.edit_selected.clone();
-        if !indices.contains(&pr.edit_cursor) {
-            indices.push(pr.edit_cursor);
-        }
+        let indices = self.edit_targets();
 
         let undo_before = self.checkpoint_viewed_track();
 
         // Apply stretch
         let mut touched = 0usize;
         if let Some(clip) = self.nav.active_clip_mut() {
-            let len = clip.length_ticks;
+            let len = clip.content_ticks();
             for &idx in &indices {
                 if let Some(note) = clip.notes.get_mut(idx) {
                     Self::apply_edge_delta(note, delta_ticks, right_edge, len);
@@ -528,44 +539,37 @@ impl App {
     /// on the wire and a note that silently stops existing is not a
     /// dynamic. A held ride folds into one undo step.
     pub(crate) fn nudge_velocity(&mut self, delta: i32) {
-        let pr = &self.nav.clip_view.piano_roll;
-        let mut indices: Vec<usize> = pr.edit_selected.clone();
-        if !indices.contains(&pr.edit_cursor) {
-            indices.push(pr.edit_cursor);
-        }
-        let track_idx = match self.nav.clip_view_target {
-            Some((ti, _)) => ti,
-            None => return,
-        };
+        let indices = self.edit_targets();
+        self.velocity_edit(&indices, None, |v| i32::from(v) + delta);
+    }
 
+    /// `%`: the cursor note one rung down the chance ladder, and the
+    /// selection with it, settled to the same value. A run of presses folds
+    /// into one undo step, as a velocity ride does.
+    pub(crate) fn step_note_chance(&mut self) {
+        let indices = self.edit_targets();
         let cursor = self.nav.clip_view.piano_roll.edit_cursor;
+        let Some((track_idx, _)) = self.nav.clip_view_target else { return };
         let undo_before = self.checkpoint_viewed_track();
-        let mut touched = 0usize;
-        let mut cursor_vel = 0u8;
-        if let Some(clip) = self.nav.active_clip_mut() {
-            for &i in &indices {
-                if let Some(n) = clip.notes.get_mut(i) {
-                    n.velocity = (n.velocity as i32 + delta).clamp(1, 127) as u8;
-                    touched += 1;
-                }
-            }
-            if let Some(n) = clip.notes.get(cursor) {
-                cursor_vel = n.velocity;
-            }
-        }
-        if touched == 0 {
+        let Some((chance, touched)) = self
+            .nav
+            .active_clip_mut()
+            .and_then(|clip| phosphor_app::chance::step_notes(&mut clip.notes, &indices, cursor))
+        else {
+            self.flash("no note here");
             return;
-        }
+        };
         self.commit_viewed_track_coalesced(
             undo_before,
-            "velocity",
-            crate::state::undo::UndoGesture::Velocity { track_idx },
+            "chance",
+            crate::state::undo::UndoGesture::Chance { track_idx },
         );
         self.send_clip_update();
+        let words = phosphor_app::chance::words(chance);
         if touched > 1 {
-            self.flash(format!("vel {cursor_vel} \u{00b7} {touched} notes"));
+            self.flash(format!("{words} \u{00b7} {touched} notes"));
         } else {
-            self.flash(format!("vel {cursor_vel}"));
+            self.flash(words);
         }
     }
 
@@ -574,12 +578,8 @@ impl App {
     /// The cursor note decides the direction for the whole group, so a mixed
     /// selection settles to one state instead of flapping half-and-half.
     pub(crate) fn toggle_note_mute(&mut self) {
-        let pr = &self.nav.clip_view.piano_roll;
-        let mut indices: Vec<usize> = pr.edit_selected.clone();
-        if !indices.contains(&pr.edit_cursor) {
-            indices.push(pr.edit_cursor);
-        }
-        let cursor = pr.edit_cursor;
+        let indices = self.edit_targets();
+        let cursor = self.nav.clip_view.piano_roll.edit_cursor;
         let undo_before = self.checkpoint_viewed_track();
         let mut touched = 0usize;
         let mut now_muted = false;
@@ -640,11 +640,7 @@ impl App {
     fn edit_delete_selected_notes(&mut self) {
         use crate::debug_log as dbg;
         let undo_before = self.checkpoint_viewed_track();
-        let pr = &self.nav.clip_view.piano_roll;
-        let mut indices: Vec<usize> = pr.edit_selected.clone();
-        if !indices.contains(&pr.edit_cursor) {
-            indices.push(pr.edit_cursor);
-        }
+        let mut indices = self.edit_targets();
         // Sort descending so removing by index doesn't shift later indices
         indices.sort_unstable();
         indices.dedup();

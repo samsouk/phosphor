@@ -40,6 +40,8 @@
 
 pub mod chords;
 pub mod compile;
+pub mod euclid;
+pub mod kit_rows;
 pub mod ops;
 
 use serde::{Deserialize, Serialize};
@@ -60,15 +62,14 @@ use crate::state::InstrumentType;
 /// controls live instead.
 pub const DEFAULT_CHILD: InstrumentType = InstrumentType::DrumRack;
 
-/// The kit voices a drum pattern's eight lanes start pinned to, in the order
-/// a drum machine's front panel puts them.
+/// The kit voices a new drum pattern's eight lanes start pinned to, in the
+/// order a drum machine's front panel puts them: bass drum, snare, closed
+/// hat, open hat, clap, and the three toms.
 ///
-/// General MIDI note numbers, which is what [`phosphor_dsp::drum_rack`] reads:
-/// bass drum, snare, closed hat, open hat, clap, and the three toms.
-pub const DEFAULT_DRUM_LANES: [u8; LANES] = [36, 38, 42, 46, 39, 41, 45, 48];
-
-/// The short names for [`DEFAULT_DRUM_LANES`], for a lane strip.
-pub const DEFAULT_DRUM_LABELS: [&str; LANES] = ["BD", "SD", "CH", "OH", "CP", "LT", "MT", "HT"];
+/// General MIDI notes, which is what the default kit plays them on. Any
+/// other kit's rows are [`kit_rows::drum_rows`], which agrees with this on
+/// every kit laid out on General MIDI.
+pub const DEFAULT_DRUM_LANES: [u8; LANES] = kit_rows::gm_rows();
 
 /// Whether a child instrument is played as a kit rather than as a keyboard.
 ///
@@ -231,6 +232,19 @@ impl SequencerState {
         &self.chain[..(self.chain_len as usize).min(MAX_CHAIN)]
     }
 
+    /// How long one time through takes as it plays: the whole chain with
+    /// its repeats when there is one, otherwise the live pattern once.
+    #[must_use]
+    pub fn pass_ticks(&self) -> i64 {
+        if !self.is_chained() {
+            return self.block(self.live as usize).length_ticks();
+        }
+        self.chain()
+            .iter()
+            .map(|entry| self.block(entry.slot as usize).length_ticks() * i64::from(entry.repeats.max(1)))
+            .sum()
+    }
+
     /// Whether a chain is running. A chain owns the slot outright, so
     /// queueing one by hand does nothing until the chain is cleared.
     #[must_use]
@@ -307,10 +321,10 @@ impl SequencerState {
     /// The same arithmetic the audio thread does, on the same inputs, so the
     /// countdown on screen is not a message that may not have arrived yet.
     #[must_use]
-    pub fn countdown(&self, position: i64) -> Option<(u8, i64)> {
+    pub fn countdown(&self, position: i64, bars: &phosphor_core::tempo_map::TempoMap) -> Option<(u8, i64)> {
         let slot = self.pending?;
         let live = self.pattern_at(self.live as usize);
-        let at = self.switch_quant.boundary(position, live.length_ticks());
+        let at = self.switch_quant.boundary(position, live.length_ticks(), bars);
         Some((slot, (at - position).div_euclid(live.ticks_per_step())))
     }
 
@@ -376,6 +390,16 @@ impl PatternSync {
     }
 }
 
+/// The blocks an effect asks to be sent, for a sequencer addressed as the
+/// mixer track `track_id`.
+pub fn pattern_syncs(
+    track_id: usize,
+    state: &SequencerState,
+    effect: ops::SeqEffect,
+) -> impl Iterator<Item = PatternSync> + '_ {
+    effect.slots().map(move |slot| PatternSync { track_id, slot, block: state.block(slot as usize) })
+}
+
 impl crate::state::NavState {
     /// Apply a sequencer op to the track under the cursor, and say what the
     /// audio thread now needs.
@@ -399,10 +423,7 @@ impl crate::state::NavState {
         let (Some(state), Some(track_id)) = (track.sequencer.as_ref(), track.mixer_id) else {
             return Vec::new();
         };
-        effect
-            .slots()
-            .map(|slot| PatternSync { track_id, slot, block: state.block(slot as usize) })
-            .collect()
+        pattern_syncs(track_id, state, effect).collect()
     }
 
     /// Paste a whole pattern block into a track's selected slot and hand
@@ -564,6 +585,9 @@ pub struct SessionStep {
     pub voicing: u8,
     pub accent: bool,
     pub gate: u8,
+    /// The percent chance the step fires; written only when below 100.
+    #[serde(default = "crate::chance::always", skip_serializing_if = "crate::chance::is_always")]
+    pub chance: u8,
 }
 
 impl SessionSequencer {
@@ -617,6 +641,7 @@ impl SessionSequencer {
                                     voicing: step.voicing,
                                     accent: step.accent,
                                     gate: step.gate,
+                                    chance: step.chance,
                                 })
                                 .collect(),
                         })
@@ -694,6 +719,7 @@ impl SessionSequencer {
                     step.voicing = stored_step.voicing;
                     step.accent = stored_step.accent;
                     step.gate = stored_step.gate;
+                    step.chance = stored_step.chance.clamp(phosphor_core::chance::MIN, phosphor_core::chance::ALWAYS);
                 }
             }
         }
@@ -702,13 +728,13 @@ impl SessionSequencer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::ops::{dispatch, SeqOp};
     use super::*;
     use crate::state::TrackState;
     use phosphor_core::project::TrackKind;
 
-    pub(super) fn drum_track() -> TrackState {
+    pub(crate) fn drum_track() -> TrackState {
         let mut track = TrackState::new("seq", 0, false, TrackKind::Instrument, vec![]);
         track.instrument_type = Some(InstrumentType::DrumRack);
         track.synth_params = phosphor_dsp::drum_rack::PARAM_DEFAULTS.to_vec();
@@ -789,13 +815,10 @@ mod tests {
         assert_eq!(before, after, "a sequencer changed shape across a session");
         assert_eq!(read.child_instrument(), InstrumentType::DrumRack);
 
-        // The child's panel comes back with its selectors resolved by
-        // position, which is what an ordinary track load does to them too: a
-        // stored fraction is only the patch it named while the bank is the
-        // size it was.
-        let mut expected = track.synth_params.clone();
-        crate::session::apply_selectors(InstrumentType::DrumRack, &mut expected, &stored.discrete);
-        assert_eq!(read.child_panel(expected.len()).unwrap(), expected);
+        // The child's panel comes back exactly as it was saved: its
+        // selectors are resolved by position, as an ordinary track's are,
+        // and a knob already at the stored position is left where it was.
+        assert_eq!(read.child_panel(track.synth_params.len()).unwrap(), track.synth_params);
     }
 
     /// The masked tail, specifically: a step past the end of a shortened
@@ -813,6 +836,36 @@ mod tests {
             SessionSequencer::from_state(&state, InstrumentType::DrumRack, &track.synth_params);
         let back = stored.to_state();
         assert!(back.pattern().lanes[0].steps[30].on, "the masked step was lost");
+    }
+
+    /// `%` walks a step's chance down the ladder and the knob turns it; a
+    /// step left to chance keeps it through a session, a sure one writes
+    /// no key at all, `n` writes a fresh step sure, and an empty step has
+    /// no chance to set.
+    #[test]
+    fn a_steps_chance_is_set_kept_and_reset() {
+        let mut track = drum_track();
+        dispatch(&mut track, SeqOp::SelectStep(2));
+        assert!(dispatch(&mut track, SeqOp::StepChanceDown).is_nothing(), "an empty step took a chance");
+        dispatch(&mut track, SeqOp::ToggleStep);
+        let sure = SessionSequencer::from_state(track.sequencer.as_ref().unwrap(), InstrumentType::DrumRack, &[]);
+        assert!(!serde_json::to_string(&sure).unwrap().contains("chance"), "a sure step wrote its chance");
+
+        dispatch(&mut track, SeqOp::StepChanceDown);
+        dispatch(&mut track, SeqOp::StepChanceDown);
+        assert_eq!(track.sequencer.as_ref().unwrap().step().chance, 75);
+        dispatch(&mut track, SeqOp::NudgeChance(-25));
+        assert_eq!(track.sequencer.as_ref().unwrap().step().chance, 50);
+        assert_eq!(SeqOp::NudgeChance(5).undo_label(), "chance");
+
+        let stored = SessionSequencer::from_state(track.sequencer.as_ref().unwrap(), InstrumentType::DrumRack, &[]);
+        let read: SessionSequencer = serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
+        assert_eq!(read.to_state().step().chance, 50, "the chance did not survive the session");
+
+        // Off and on again with `n`: a fresh step, sure to play.
+        dispatch(&mut track, SeqOp::ToggleStep);
+        dispatch(&mut track, SeqOp::ToggleStep);
+        assert_eq!(track.sequencer.as_ref().unwrap().step().chance, 100);
     }
 
     /// A saved child this build does not have leaves the patterns intact and
@@ -965,7 +1018,7 @@ mod tests {
         let state = track.sequencer.as_ref().unwrap();
         // A 16-step sixteenth pattern is 3840 ticks; from step 12 that is
         // four steps to the end of it.
-        assert_eq!(state.countdown(2880), Some((1, 4)));
-        assert_eq!(state.countdown(3600), Some((1, 1)));
+        assert_eq!(state.countdown(2880, &phosphor_core::tempo_map::TempoMap::default()), Some((1, 4)));
+        assert_eq!(state.countdown(3600, &phosphor_core::tempo_map::TempoMap::default()), Some((1, 1)));
     }
 }

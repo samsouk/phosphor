@@ -2,7 +2,7 @@
 
 use super::*;
 
-use phosphor_core::fx::{Effect, FxTarget, SendSlot};
+use phosphor_core::fx::{Effect, FxTarget, ReturnSlot};
 
 /// What came of asking for an effect.
 ///
@@ -24,9 +24,21 @@ pub enum FxAdd {
     NotBuilt(FxType),
     /// No strip under the cursor, or one the mixer has never been told about.
     Nothing,
+    /// The effect cannot work on this strip, and why, in a player's words.
+    Refused(&'static str),
 }
 
 impl NavState {
+
+    /// Every track's switches and fader into its handle, and its seat in
+    /// the song: the engine's list of tracks is in the order they were
+    /// made, and chance's dice follow the song's. Once a frame.
+    pub fn sync_tracks_to_audio(&self) {
+        for (seat, track) in self.tracks.iter().enumerate() {
+            track.sync_to_audio();
+            track.take_seat(seat);
+        }
+    }
 
     /// Mute is a document property — a muted track stays muted in the
     /// session — so it is undoable. One step per throw, never coalesced.
@@ -44,16 +56,34 @@ impl NavState {
     /// Solo is audition state — which track the player is listening to, not
     /// what the session says — so it stays off the undo stack, the way a
     /// selection does. Undoing an edit must never un-audition a track.
-    pub fn toggle_solo(&mut self) {
-        if let Some(t) = self.current_track_mut() {
-            t.soloed = !t.soloed;
-            t.sync_to_audio();
+    ///
+    /// A return and the master refuse, in words: they are always heard, so
+    /// soloing a track keeps its reverb, and a solo there would be a switch
+    /// that does nothing.
+    pub fn toggle_solo(&mut self) -> Option<&'static str> {
+        let t = self.current_track_mut()?;
+        if t.is_master() {
+            return Some("the master is always heard \u{00b7} solo a track instead");
         }
+        if t.is_bus() {
+            return Some("returns are always heard \u{00b7} solo a track, keep its reverb");
+        }
+        t.soloed = !t.soloed;
+        t.sync_to_audio();
+        None
     }
 
 
     pub fn toggle_arm(&mut self) {
-        if let Some(t) = self.current_track_mut() {
+        self.toggle_arm_at(self.track_cursor);
+    }
+
+    /// Arm or disarm the track at `track_idx`. A group records nothing: it
+    /// has nothing to play into.
+    pub fn toggle_arm_at(&mut self, track_idx: usize) {
+        // Only a track a take can land on arms: a group or a bus holds no
+        // clips, so a recording there would have nowhere to go.
+        if let Some(t) = self.tracks.get_mut(track_idx).filter(|t| t.is_live()) {
             t.armed = !t.armed;
             t.sync_to_audio();
         }
@@ -107,30 +137,61 @@ impl NavState {
     }
 
 
+    /// An audio track's input, on to the next of in 1, in 2 and the pair,
+    /// then in 3, in 4 and theirs, as far as the open input has them.
+    /// Part of the mix, so one undo step a press; answers the new choice.
+    pub fn cycle_input(&mut self) -> Option<phosphor_core::audio_input::InputChoice> {
+        let track_idx = self.track_cursor;
+        if !self.tracks.get(track_idx)?.is_audio() {
+            return None;
+        }
+        let inputs = self.audio_setup.input_channels();
+        let before = self.undo_checkpoint(undo::UndoScope::TrackMix { track_idx });
+        let track = self.tracks.get_mut(track_idx)?;
+        track.input = track.input.next_within(inputs);
+        track.sync_to_audio();
+        let input = track.input;
+        self.commit_undo(before, "input");
+        Some(input)
+    }
+
+    /// Whether an armed audio track lets its input through. Audition
+    /// state, like solo: saved with the song, never on the undo stack.
+    /// Answers the new setting.
+    pub fn toggle_monitor(&mut self) -> Option<bool> {
+        let track = self.current_track_mut().filter(|t| t.is_audio())?;
+        track.monitor = !track.monitor;
+        track.sync_to_audio();
+        Some(track.monitor)
+    }
+
     pub fn activate_element(&mut self) {
         match self.track_element {
             TrackElement::Mute => self.toggle_mute(),
-            TrackElement::Solo => self.toggle_solo(),
-            TrackElement::RecordArm => self.toggle_arm(),
-            TrackElement::Fx => {
-                self.fx_menu.open = true;
-                self.fx_menu.cursor = 0;
+            TrackElement::Solo => {
+                self.toggle_solo();
             }
+            TrackElement::RecordArm => self.toggle_arm(),
+            TrackElement::Input => {
+                self.cycle_input();
+            }
+            TrackElement::Fx => self.open_rack_here(),
             TrackElement::Volume => {
                 // Lock the fader so h/l adjusts it instead of stepping to the
                 // next element — the same Enter-to-lock, Esc-to-release shape
-                // as a clip and as the transport's BPM field. Only on tracks
-                // that have a fader: a bus track's header does not draw one,
-                // and locking a control that is not on screen is a dead end.
-                if self.current_track().is_some_and(super::TrackState::is_live) {
+                // as a clip and as the transport's BPM field. Every strip
+                // the engine has draws a fader — a send's return level and
+                // the master's volume among them — so every one holds.
+                if self.current_track().is_some_and(|t| t.handle.is_some()) {
                     self.element_locked = true;
                 }
             }
             // Pan and the two sends lock the same way the fader does. They
-            // are on every track that has a signal to route: a bus has no
-            // sends of its own, and the master has neither.
+            // are on every strip that has a signal to route, a group's
+            // among them: a bus has no sends of its own, and the master
+            // has neither.
             TrackElement::Pan | TrackElement::SendA | TrackElement::SendB => {
-                if self.current_track().is_some_and(super::TrackState::is_live) {
+                if self.current_track().is_some_and(|t| t.handle.is_some() && t.has_cell(self.track_element)) {
                     self.element_locked = true;
                 }
             }
@@ -159,44 +220,76 @@ impl NavState {
         mixer_id: usize,
         handle: std::sync::Arc<phosphor_core::project::TrackHandle>,
     ) {
-        let name = match instrument {
-            InstrumentType::Synth => "synth",
-            InstrumentType::DrumRack => "drums",
-            InstrumentType::DX7 => "dx7",
-            InstrumentType::Jupiter8 => "jup8",
-            InstrumentType::Odyssey => "odyss",
-            InstrumentType::Juno60 => "juno",
-            InstrumentType::Rhodes => "rhode",
-            InstrumentType::Sampler => "smplr",
-            InstrumentType::LittlePhatty => "phaty",
-            InstrumentType::Prophet6 => "p6",
-            InstrumentType::Teo5 => "teo5",
-            InstrumentType::Sequencer => "seq",
+        let name: std::borrow::Cow<'static, str> = match instrument {
+            // A plugin is called the first word of what it calls itself, cut
+            // to the length the built-ins' short names are: `Surge XT` is
+            // `surge`, `Diva` is `diva`.
+            InstrumentType::Plugin(id) => {
+                let name = crate::plugins::name(id).to_lowercase();
+                name.split_whitespace().next().unwrap_or("plug").chars().take(5).collect::<String>().into()
+            }
+            InstrumentType::Synth => "synth".into(),
+            InstrumentType::DrumRack => "drums".into(),
+            InstrumentType::DX7 => "dx7".into(),
+            InstrumentType::Jupiter8 => "jup8".into(),
+            InstrumentType::Odyssey => "odyss".into(),
+            InstrumentType::Juno60 => "juno".into(),
+            InstrumentType::Juno106 => "j106".into(),
+            InstrumentType::Rhodes => "rhode".into(),
+            InstrumentType::Sampler => "smplr".into(),
+            InstrumentType::LittlePhatty => "phaty".into(),
+            InstrumentType::Prophet6 => "p6".into(),
+            InstrumentType::Teo5 => "teo5".into(),
+            InstrumentType::B3 => "organ".into(),
+            InstrumentType::Cs80 => "cs80".into(),
+            InstrumentType::Wavetable => "wave".into(),
+            InstrumentType::Sequencer => "seq".into(),
+            // Named after its port once one is picked.
+            InstrumentType::External => crate::midi_out::UNNAMED.into(),
         };
 
-        // Find insert position: before sends/master
-        let insert_pos = self.tracks.iter().position(|t| {
-            matches!(t.kind, TrackKind::SendA | TrackKind::SendB | TrackKind::Master)
-        }).unwrap_or(self.tracks.len());
-
-        let color = insert_pos % 8;
-        let mut track = TrackState::new(name, color, true, TrackKind::Instrument, vec![]);
-        track.mixer_id = Some(mixer_id);
-        track.handle = Some(handle);
+        let mut track = TrackState::new(&name, 0, true, TrackKind::Instrument, vec![]);
         track.instrument_type = Some(instrument);
         track.synth_params = crate::preset::defaults(instrument);
         if instrument == InstrumentType::Sampler {
             track.sampler = Some(Box::new(crate::sampler::SamplerState::new()));
         }
+        if instrument == InstrumentType::External {
+            track.external = Some(crate::midi_out::External::default());
+        }
+        self.insert_new_track(track, mixer_id, handle);
+    }
+
+    /// Add a new audio track, armed, before the send/master tracks.
+    pub fn add_audio_track(
+        &mut self,
+        mixer_id: usize,
+        handle: std::sync::Arc<phosphor_core::project::TrackHandle>,
+    ) {
+        let track = TrackState::new("audio", 0, true, TrackKind::Audio, vec![]);
+        self.insert_new_track(track, mixer_id, handle);
+    }
+
+    /// Put a new live track in the list, before the buses, wired to its
+    /// handle — and select it, with its controls showing.
+    fn insert_new_track(
+        &mut self,
+        mut track: TrackState,
+        mixer_id: usize,
+        handle: std::sync::Arc<phosphor_core::project::TrackHandle>,
+    ) {
+        // Find insert position: before sends/master
+        let insert_pos = self.tracks.iter().position(TrackState::is_bus).unwrap_or(self.tracks.len());
+        track.color_index = TrackState::colour_at(insert_pos);
+        track.mixer_id = Some(mixer_id);
+        track.handle = Some(handle);
         // Sync the initial armed state to audio
         track.sync_to_audio();
         self.tracks.insert(insert_pos, track);
 
         // Move cursor to the new track and open clip view with synth controls
         self.track_cursor = insert_pos;
-        if self.track_cursor >= self.track_scroll + MAX_VISIBLE_TRACKS {
-            self.track_scroll = self.track_cursor + 1 - MAX_VISIBLE_TRACKS;
-        }
+        self.keep_cursor_in_view();
 
         // Select the track, show synth controls, and route MIDI to it
         self.track_selected = true;
@@ -233,31 +326,83 @@ impl NavState {
         self.add_fx(fx_type)
     }
 
+    /// Read every plugin in the song back into the state its slot carries —
+    /// see [`TrackState::refresh_plugins`]. Before a save or an export,
+    /// which write or rebuild the whole song from those slots.
+    pub fn refresh_plugins(&mut self) {
+        for track in &mut self.tracks {
+            track.refresh_plugins();
+        }
+    }
+
+    /// The plugins on the selected track: its instrument, when it is one,
+    /// and its inserts — what a knob taught a plugin's control can reach.
+    #[must_use]
+    pub fn plugins_here(&self) -> Vec<crate::plugins::PluginId> {
+        let Some(track) = self.current_track() else { return Vec::new() };
+        let instrument = track.instrument_type.and_then(InstrumentType::plugin);
+        instrument.into_iter().chain(track.fx_chain.iter().filter_map(|slot| slot.fx_type.plugin())).collect()
+    }
+
     /// Put an effect in the current strip's chain at its canonical position.
     pub fn add_fx(&mut self, fx_type: FxType) -> FxAdd {
         let Some(track) = self.current_track() else {
             return FxAdd::Nothing;
         };
+        if let Some(why) = crate::fx::refused_on(track, fx_type) {
+            return FxAdd::Refused(why);
+        }
         if track.fx_chain.len() >= phosphor_core::fx::MAX_FX_SLOTS {
             return FxAdd::ChainFull;
         }
-        let Some(effect) = crate::fx::build(fx_type) else {
-            return FxAdd::NotBuilt(fx_type);
-        };
         let Some(target) = track.fx_target() else {
             return FxAdd::Nothing;
         };
+        // A plugin is loaded here, at its defaults, and its live half is
+        // what the new slot's mirror reads its controls from.
+        let (effect, key) = match fx_type.plugin() {
+            Some(id) => {
+                let built = crate::plugins::build::effect(id, None);
+                match built.key {
+                    Some(key) => (built.engine, Some(key)),
+                    None => return FxAdd::NotBuilt(fx_type),
+                }
+            }
+            None => match crate::fx::build(fx_type) {
+                Some(effect) => (effect, None),
+                None => return FxAdd::NotBuilt(fx_type),
+            },
+        };
         let slot = crate::fx::insert_position(&track.fx_chain, fx_type);
-        let params = crate::fx::params_of(effect.as_ref());
-        // The meter is taken from the effect that is about to be sent, not
+        let mut effect = effect;
+        let mut params = crate::fx::params_of(effect.as_ref());
+        // On a return the dry signal arrives by the tracks' own road, so a
+        // time effect goes in all wet, as the return's defaults do.
+        if track.return_slot().is_some() && key.is_none() {
+            if let Some(index) = crate::fx::all_wet(fx_type, &mut params) {
+                effect.set_parameter(index, params[index]);
+            }
+        }
+        // A vocoder's voice is the key on a synth's track and the track
+        // itself on an audio track, where a carrier of its own talks at once.
+        if fx_type == FxType::Vocoder {
+            for (index, value) in crate::fx::vocoder::roles_for(track.kind) {
+                params[index] = value;
+                effect.set_parameter(index, value);
+            }
+        }
+        // The meters are taken from the effect that is about to be sent, not
         // from a fresh one: the panel has to be watching the compressor that
         // is in the signal path, not a twin of it.
-        let meter = effect.gr_meter();
+        let meters = crate::state::Meters::of(effect.as_ref());
 
         if let Some(track) = self.current_track_mut() {
-            track
-                .fx_chain
-                .insert(slot, FxInstance::new(fx_type, params).with_meter(meter));
+            let mut instance = FxInstance::new(fx_type, params);
+            instance.watch(meters);
+            // New: nothing has told it a panel, so its panel is what it holds.
+            crate::plugins::build::attach_effect(&mut instance, key, false);
+            track.fx_chain.insert(slot, instance);
+            track.follow_chain(crate::lfo::ChainEdit::Insert(slot));
         }
         FxAdd::Added { target, slot, fx_type, effect }
     }
@@ -272,27 +417,58 @@ impl NavState {
         }
     }
 
-    /// How long the combined rack is — MIDI slots plus audio inserts.
+    /// How long the combined rack is — MIDI slots, audio inserts, LFOs and,
+    /// on a strip that sends, its sends block (see [`Self::rack_slot_at`]).
     #[must_use]
     pub fn rack_len(&self) -> usize {
+        // A circle's rack is its chain alone.
+        if self.loop_fx().is_some() {
+            return self.fx_chain_here().len();
+        }
         self.current_track()
-            .map(|t| t.midi_fx.len() + t.fx_chain.len())
+            .map(|t| t.midi_fx.len() + t.fx_chain.len() + t.lfos.len() + self.sends_rows(t))
             .unwrap_or(0)
     }
 
+    /// How many rows the sends block takes on `track`'s rack: one a return
+    /// and `+ new return`, on a strip that sends — a track or a group, not
+    /// a return or the master.
+    #[must_use]
+    pub fn sends_rows(&self, track: &TrackState) -> usize {
+        if track.is_bus() { 0 } else { self.returns().count() + 1 }
+    }
+
     /// What the fx cursor points at in the combined rack: the MIDI slots
-    /// lead — they lead in the signal too — and the audio inserts follow.
+    /// lead — they lead in the signal too — the audio inserts follow, the
+    /// LFOs on the track's controls are listed after them, and the sends
+    /// block closes it, the way a console's sends sit under its inserts.
     #[must_use]
     pub fn rack_slot_at(&self, cursor: usize) -> Option<RackSlot> {
+        if self.loop_fx().is_some() {
+            return (cursor < self.fx_chain_here().len()).then_some(RackSlot::Audio(cursor));
+        }
         let track = self.current_track()?;
         let midi = track.midi_fx.len();
+        let audio = midi + track.fx_chain.len();
+        let lfos = audio + track.lfos.len();
         if cursor < midi {
             Some(RackSlot::Midi(cursor))
-        } else if cursor - midi < track.fx_chain.len() {
+        } else if cursor < audio {
             Some(RackSlot::Audio(cursor - midi))
+        } else if cursor < lfos {
+            track.lfos.iter().nth(cursor - audio).map(|(slot, _)| RackSlot::Lfo(slot))
+        } else if cursor < lfos + self.sends_rows(track) {
+            Some(self.return_at_place(cursor - lfos).map_or(RackSlot::NewReturn, RackSlot::Send))
         } else {
             None
         }
+    }
+
+    /// Where the sends block starts in the rack of the strip under the
+    /// cursor.
+    #[must_use]
+    pub fn sends_start(&self) -> usize {
+        self.current_track().map_or(0, |t| t.midi_fx.len() + t.fx_chain.len() + t.lfos.len())
     }
 
     /// Point the piano roll at a clip, framed on its notes.
@@ -305,7 +481,12 @@ impl NavState {
         self.clip_view_target = Some((track_idx, clip_idx));
         if let Some(clip) = self.tracks.get(track_idx).and_then(|t| t.clips.get(clip_idx)) {
             let pitches: Vec<u8> = clip.notes.iter().map(|n| n.note).collect();
-            self.clip_view.piano_roll.frame_notes(pitches.into_iter());
+            if pitches.is_empty() {
+                // An empty clip under a wingman opens on the keys it lights.
+                self.frame_on_wingman(track_idx);
+            } else {
+                self.clip_view.piano_roll.frame_notes(pitches.into_iter());
+            }
         }
     }
 
@@ -335,6 +516,9 @@ impl NavState {
 
         for track in &mut self.tracks {
             if track.clips.len() < 2 { continue; }
+            // Recordings are not notes to fold together: absorbing one audio
+            // clip into another would throw a take away.
+            if track.is_audio() { continue; }
 
             track.clips.sort_by(|a, b| {
                 a.start_tick.cmp(&b.start_tick)
@@ -349,9 +533,14 @@ impl NavState {
                     let longer_len = track.clips[i].length_ticks;
                     if longer_len > 0 {
                         // Ticks are ticks in either clip — the notes carry
-                        // straight over, no rescaling.
+                        // straight over, no rescaling — once a loop in
+                        // either is laid out as what it plays.
+                        track.clips[i].unroll();
+                        track.clips[i + 1].unroll();
                         let absorbed: Vec<_> = track.clips[i + 1].notes.clone();
                         track.clips[i].notes.extend(absorbed);
+                        // Music its copies do not have: its own now.
+                        track.clips[i].link = None;
                     }
                     tracing::debug!(
                         "dedup: absorbed clip #{} (len={}) into clip #{} (len={}) on '{}'",
@@ -382,6 +571,28 @@ impl NavState {
     /// an undone paste, a redone delete. One rule for every caller: point at
     /// the last clip when the pointed-at one is gone, and at nothing when
     /// they all are.
+    /// A track's clips put in song order and numbered by it — see
+    /// [`TrackState::order_clips`] — with the clip view and the cursor
+    /// following the clip they were on. Answers whether the order changed:
+    /// the engine's copy of the track is in the old order, and the caller
+    /// rebuilds it.
+    pub fn order_track_clips(&mut self, track_idx: usize) -> bool {
+        let Some(moved) = self.tracks.get_mut(track_idx).and_then(TrackState::order_clips) else { return false };
+        if let Some((ti, ci)) = self.clip_view_target.filter(|&(ti, _)| ti == track_idx) {
+            if let Some(&new) = moved.get(ci) {
+                self.clip_view_target = Some((ti, new));
+            }
+        }
+        if track_idx == self.track_cursor {
+            if let TrackElement::Clip(i) = self.track_element {
+                if let Some(&new) = moved.get(i) {
+                    self.track_element = TrackElement::Clip(new);
+                }
+            }
+        }
+        true
+    }
+
     pub fn clamp_clip_selection(&mut self, track_idx: usize) {
         let num_clips = self.tracks.get(track_idx).map(|t| t.clips.len()).unwrap_or(0);
 
@@ -409,176 +620,6 @@ impl NavState {
             }
         }
     }
-
-    /// Receive a clip snapshot from the audio thread and add it to the
-    /// corresponding TUI track's clip list.
-    /// `is_recording` = true when transport is actively recording (snapshots are fresh overdubs).
-    /// When NOT recording, snapshots matching the viewed clip are stale (from panic/reset) and ignored.
-    /// Returns (mixer_id, count_absorbed) so caller can send RemoveClip commands to audio.
-    pub fn receive_clip_snapshot(&mut self, snap: phosphor_core::clip::ClipSnapshot, is_recording: bool) -> Option<(usize, usize)> {
-        self.ghost_dirty = true;
-        tracing::debug!(
-            "clip received: track={} events={} notes={} ticks={}..{} recording={}",
-            snap.track_id, snap.event_count, snap.notes.len(),
-            snap.start_tick, snap.start_tick + snap.length_ticks, is_recording,
-        );
-
-        // When NOT recording AND no grace remaining, ignore snapshots.
-        // These are stale commits from panic/reset_all that would re-add
-        // deleted notes or create phantom clips.
-        // Accept if: (a) currently recording, OR (b) grace counter > 0
-        // (final commits from tracks that just stopped recording).
-        if !is_recording && self.recording_grace == 0 {
-            tracing::debug!("IGNORED: snapshot while not recording (stale from panic/reset)");
-            return None;
-        }
-        // Decrement grace after accepting a post-recording snapshot
-        if !is_recording && self.recording_grace > 0 {
-            self.recording_grace -= 1;
-        }
-
-        // Find the track index (we need it for clip_view_target fixup)
-        let track_idx = self.tracks.iter().position(|t| t.mixer_id == Some(snap.track_id))?;
-
-        // Record quantize: the take's notes snap to the chosen grid on the
-        // way in, before the player ever sees them — and two hits pulled
-        // onto the same line collapse to the harder one, the same rule the
-        // editor's quantize obeys.
-        let mut snap = snap;
-        if let Some(grid) = self.clip_view.piano_roll.record_quantize {
-            let ppq = phosphor_core::transport::Transport::PPQ;
-            for n in &mut snap.notes {
-                n.start_tick = grid
-                    .snap_ticks(n.start_tick, ppq)
-                    .clamp(0, (snap.length_ticks - n.duration_ticks).max(0));
-            }
-            snap.notes.sort_by(|a, b| {
-                a.note
-                    .cmp(&b.note)
-                    .then(a.start_tick.cmp(&b.start_tick))
-                    .then(b.velocity.cmp(&a.velocity))
-            });
-            snap.notes.dedup_by(|a, b| a.note == b.note && a.start_tick == b.start_tick);
-        }
-
-        // Every accepted commit is one take on the undo stack — the layer
-        // `u` peels while the transport is still recording, and the same
-        // layer it peels after the stop. One rule for both, so the habit a
-        // player learns while jamming does not change meaning when they
-        // stop. Committed below, after the merge.
-        let undo_before = self.undo_checkpoint(
-            crate::state::undo::UndoScope::TrackClips { track_idx },
-        );
-
-        let mut absorbed_count = 0usize;
-        {
-            let track = &mut self.tracks[track_idx];
-            let ppq = phosphor_core::transport::Transport::PPQ;
-            let snap_end = snap.start_tick + snap.length_ticks;
-
-            // The bars the take will occupy: its own range, widened by every
-            // clip it touches. *Overlap*, not containment — recording over
-            // half an older clip merges the whole clip, because two clips on
-            // the same bars is the one thing the timeline never holds; the
-            // move, stretch and paste operations all enforce the same law.
-            // A clip that starts within a beat of the take counts as touched
-            // even if it does not quite reach it, so a take and its own clip
-            // from the previous pass cannot drift apart over a rounding gap.
-            let touches = |c: &Clip| {
-                let c_end = c.start_tick + c.length_ticks;
-                let overlaps = c.start_tick < snap_end && snap.start_tick < c_end;
-                let close = (c.start_tick - snap.start_tick).abs() <= ppq;
-                overlaps || close
-            };
-            let mut union_start = snap.start_tick;
-            let mut union_end = snap_end;
-            for c in track.clips.iter().filter(|c| touches(c)) {
-                union_start = union_start.min(c.start_tick);
-                union_end = union_end.max(c.start_tick + c.length_ticks);
-            }
-            let union_len = (union_end - union_start).max(1);
-
-            // Absorb every touched clip, carrying its notes — and the notes
-            // it was hiding under a trim, and its recorded controllers —
-            // into the union's coordinates.
-            let mut all_notes = Vec::new();
-            let mut all_hidden = Vec::new();
-            let mut all_controls = Vec::new();
-            track.clips.retain(|c| {
-                if !touches(c) {
-                    return true;
-                }
-                tracing::debug!(
-                    "  absorbing clip #{}: tick {}..{} into union {}..{}",
-                    c.number, c.start_tick, c.start_tick + c.length_ticks,
-                    union_start, union_end
-                );
-                for mut n in c.notes.clone() {
-                    n.start_tick += c.start_tick - union_start;
-                    all_notes.push(n);
-                }
-                for &(tick, dur, note, vel) in &c.hidden_notes {
-                    all_hidden.push((tick + c.start_tick - union_start, dur, note, vel));
-                }
-                for mut e in c.controls.clone() {
-                    e.tick += c.start_tick - union_start;
-                    all_controls.push(e);
-                }
-                absorbed_count += 1;
-                false
-            });
-
-            // The take's own notes and controllers, into the same coordinates.
-            {
-                for mut n in snap.notes {
-                    n.start_tick += snap.start_tick - union_start;
-                    all_notes.push(n);
-                }
-                for mut e in snap.controls {
-                    e.tick += snap.start_tick - union_start;
-                    all_controls.push(e);
-                }
-            }
-
-            // One clip for the whole union.
-            let beats = (union_len as f64 / ppq as f64).ceil() as u16;
-            tracing::debug!(
-                "  take clip: tick {} len {} ({} notes, absorbed {})",
-                union_start, union_len, all_notes.len(), absorbed_count
-            );
-            track.clips.push(Clip {
-                number: track.clips.len() + 1,
-                width: beats.max(2),
-                has_content: true,
-                start_tick: union_start,
-                length_ticks: union_len,
-                notes: all_notes,
-                hidden_notes: all_hidden,
-                controls: all_controls,
-            });
-
-            // Renumber clips sequentially
-            for (i, c) in track.clips.iter_mut().enumerate() {
-                c.number = i + 1;
-            }
-        }
-
-        // Absorption may have shortened the clip list out from under the
-        // cursor and the clip view.
-        self.clamp_clip_selection(track_idx);
-
-        // The take goes on the stack. An empty pass never gets here — the
-        // recorder commits nothing when nothing was played — and if one
-        // somehow did, the checkpoint would see no change and push nothing.
-        self.commit_undo_take(undo_before);
-
-        // Return absorption info so caller can sync removed clips to audio
-        if absorbed_count > 0 {
-            Some((snap.track_id, absorbed_count))
-        } else {
-            None
-        }
-    }
 }
 
 // ── Initial Data ──
@@ -596,9 +637,11 @@ const BUS_IDS: [usize; 3] = [usize::MAX, usize::MAX - 1, usize::MAX - 2];
 /// sense the rest of the application uses the word: see
 /// [`TrackState::is_live`].
 pub fn initial_tracks() -> Vec<TrackState> {
+    // A return's name is empty until the player gives it one: until then
+    // it is called by what is in it (see `NavState::return_name`).
     let strips = [
-        ("snd a", 5, TrackKind::SendA),
-        ("snd b", 6, TrackKind::SendB),
+        ("", 5, TrackKind::Return(ReturnSlot::at(0))),
+        ("", 6, TrackKind::Return(ReturnSlot::at(1))),
         ("mstr", 7, TrackKind::Master),
     ];
     strips
@@ -616,8 +659,7 @@ pub fn initial_tracks() -> Vec<TrackState> {
             handle.config.set_volume(1.0);
             track.volume = 1.0;
             track.fx_chain = match kind {
-                TrackKind::SendA => crate::fx::bus_default_chain(SendSlot::A),
-                TrackKind::SendB => crate::fx::bus_default_chain(SendSlot::B),
+                TrackKind::Return(slot) => crate::fx::bus_default_chain(slot),
                 _ => Vec::new(),
             };
             track.handle = Some(handle);

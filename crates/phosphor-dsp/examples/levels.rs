@@ -9,14 +9,17 @@
 //! cargo run --release -p phosphor-dsp --example levels          # default presets
 //! cargo run --release -p phosphor-dsp --example levels -- loud  # loudest of each bank
 //! cargo run --release -p phosphor-dsp --example levels -- scan  # rank every preset
+//! cargo run --release -p phosphor-dsp --example levels -- scan juno106  # one bank
 //! cargo run --release -p phosphor-dsp --example levels -- stage # the gain structure
+//! cargo run --release -p phosphor-dsp --example levels -- median # each bank's median preset
 //! ```
 //!
 //! `tests/headroom.rs` asserts the same thing; this prints the numbers.
 
 use phosphor_dsp::level::saturation_input;
+use phosphor_dsp::juno::j106;
 use phosphor_dsp::{
-    drum_rack, dx7, juno, jupiter, odyssey, phatty, prophet6, rhodes, synth, teo5,
+    cs80, drum_rack, dx7, juno, jupiter, odyssey, organ, phatty, prophet6, rhodes, synth, teo5, wavetable,
 };
 use phosphor_plugin::{MidiEvent, Plugin};
 
@@ -92,11 +95,15 @@ const VOICINGS: [(&str, &[u8]); 5] = [
     ("8note", &[36, 43, 48, 55, 60, 64, 67, 72]),
 ];
 
-const INSTRUMENTS: [(&str, usize); 9] = [
+const INSTRUMENTS: [(&str, usize); 13] = [
+    ("b3", organ::PATCH_COUNT),
+    ("wavetable", wavetable::bank::PATCH_COUNT),
+    ("cs80", cs80::PATCH_COUNT),
     ("dx7", dx7::VOICE_COUNT),
     ("jupiter", jupiter::PATCH_COUNT),
     ("odyssey", odyssey::PATCH_COUNT),
     ("juno", juno::PATCH_COUNT),
+    ("juno106", j106::PATCH_COUNT),
     ("rhodes", rhodes::PATCH_COUNT),
     ("phatty", phatty::PATCH_COUNT),
     ("phosphor", synth::PATCH_COUNT),
@@ -106,11 +113,15 @@ const INSTRUMENTS: [(&str, usize); 9] = [
 
 /// The loudest preset of each bank, measured on an eight-note chord at
 /// velocity 127. Re-derive with the `scan` mode after editing a bank.
-const LOUDEST: [(&str, usize); 9] = [
+const LOUDEST: [(&str, usize); 13] = [
+    ("b3", 16), // Big Chords
+    ("wavetable", 9), // Hollow Pad
+    ("cs80", 10), // A11 FUNKY 3/4
     ("dx7", 147),
     ("jupiter", 40), // 61 STARTING UP, whose peak needs `BLOCKS` past 5.5 s
     ("odyssey", 1),
     ("juno", 27), // 44 TUBA
+    ("juno106", 58), // A83 DRM BOOM
     ("rhodes", 22), // Hard Bark
     ("phatty", 85), // Blip
     ("phosphor", 8), // SYNTH KIT
@@ -151,6 +162,11 @@ fn build(name: &str, patch: usize) -> Box<dyn Plugin> {
             s.set_parameter(juno::P_PATCH, juno::patch_knob(patch));
             Box::new(s)
         }
+        "juno106" => {
+            let mut s = j106::Juno106Synth::new();
+            s.set_parameter(j106::P_PATCH, j106::patch_knob(patch));
+            Box::new(s)
+        }
         "rhodes" => {
             let mut s = rhodes::RhodesPiano::new();
             s.set_parameter(rhodes::P_PATCH, rhodes::patch_knob(patch));
@@ -176,6 +192,22 @@ fn build(name: &str, patch: usize) -> Box<dyn Plugin> {
             s.set_parameter(teo5::P_PROGRAM, program);
             Box::new(s)
         }
+        "b3" => {
+            let mut s = organ::B3Organ::new();
+            s.set_parameter(organ::P_PATCH, organ::patch_knob(patch));
+            Box::new(s)
+        }
+        "cs80" => {
+            let mut s = cs80::Cs80::new();
+            s.set_parameter(cs80::P_PATCH, cs80::patch_knob(patch));
+            Box::new(s)
+        }
+        "wavetable" => {
+            let mut s = wavetable::WavetableSynth::new();
+            s.set_parameter(wavetable::panel::P_PATCH, wavetable::bank::patch_knob(patch));
+            s.deliver_factory_tables();
+            Box::new(s)
+        }
         _ => {
             let mut s = synth::PhosphorSynth::new();
             s.set_parameter(synth::P_PATCH, synth::patch_knob(patch));
@@ -190,11 +222,15 @@ fn patch_name(name: &str, index: usize) -> &'static str {
         "jupiter" => jupiter::PATCH_LABELS[index],
         "odyssey" => odyssey::PATCH_NAMES[index],
         "juno" => juno::PATCH_LABELS[index],
+        "juno106" => j106::PATCH_LABELS[index],
         "rhodes" => rhodes::PATCH_NAMES[index],
         "phatty" => phatty::PATCH_NAMES[index],
         "prophet6" => prophet6::program_name(index),
         "teo5" => teo5::program_name(index),
         "phosphor" => synth::PATCH_NAMES[index],
+        "b3" => organ::PATCH_NAMES[index],
+        "cs80" => cs80::PATCH_LABELS[index],
+        "wavetable" => wavetable::bank::PATCH_NAMES[index],
         _ => "-",
     }
 }
@@ -224,10 +260,10 @@ fn table(title: &str, pick: impl Fn(&str) -> usize) {
 /// effects hide their loudest patch behind a slow envelope: the Jupiter's 61
 /// STARTING UP measures 33 times more over the long window than the short
 /// one, and a ranking that cannot see it would name the wrong patch.
-fn scan() {
+fn scan(only: Option<&str>) {
     println!("== preset ranking (8-note chord @127, 9.3 s hold) ==");
     let chord: &[u8] = &[36, 43, 48, 55, 60, 64, 67, 72];
-    for (name, count) in INSTRUMENTS {
+    for (name, count) in INSTRUMENTS.into_iter().filter(|(name, _)| only.is_none_or(|o| o == *name)) {
         let mut ranked: Vec<(usize, f32, f32)> = (0..count)
             .map(|index| {
                 let mut plugin = build(name, index);
@@ -260,8 +296,11 @@ const ORDINARY: &[u8] = &[60, 64, 67];
 /// The median preset of each bank by triad RMS — the same indices
 /// `tests/headroom.rs` uses to check the instruments are level-matched, so
 /// the RMS column here and that assertion move together.
-const MEDIAN: [(&str, usize); 9] = [
-    ("dx7", 8), ("jupiter", 1), ("odyssey", 0), ("juno", 3), ("rhodes", 13),
+const MEDIAN: [(&str, usize); 13] = [
+    ("b3", 12),
+    ("wavetable", 1), // Reese
+    ("cs80", 13), // B03 RAIN STRINGS
+    ("dx7", 8), ("jupiter", 1), ("odyssey", 0), ("juno", 3), ("juno106", 56), ("rhodes", 13),
     ("phatty", 78), ("phosphor", 0), ("prophet6", 19), ("teo5", 107),
 ];
 
@@ -269,13 +308,17 @@ const MEDIAN: [(&str, usize); 9] = [
 /// duophonic Odyssey does not stack the way the polys do and its worst case
 /// is not reliably a chord — most of its bank peaks louder on a single note,
 /// and `tests/headroom.rs` sweeps it on both.
-const WORST: [(&str, usize, &str, &[u8]); 9] = [
+const WORST: [(&str, usize, &str, &[u8]); 13] = [
+    ("b3", 16, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]), // Big Chords
+    ("wavetable", 9, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]), // Hollow Pad
+    ("cs80", 10, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]), // A11 FUNKY 3/4
     ("dx7", 147, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]),
     // 61 STARTING UP. Its peak lands 5.5 s into a held chord, so it is the
     // one entry here that `BLOCKS` has to be long enough to see.
     ("jupiter", 40, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]),
     ("odyssey", 1, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]),
     ("juno", 27, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]),
+    ("juno106", 58, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]), // A83 DRM BOOM
     ("rhodes", 22, "8note", &[36, 43, 48, 55, 60, 64, 67, 72]), // Hard Bark
     // Monophonic, so a chord is one note: this bank's worst case is a single
     // note in the top of the keyboard rather than a stack.
@@ -395,9 +438,26 @@ fn stage() {
     }
 }
 
+/// Each bank's median preset by triad RMS: the preset `MEDIAN` names and
+/// `tests/headroom.rs` matches the instruments on. Re-derive it here after
+/// a bank or a trim changes.
+fn median() {
+    println!("== median preset by triad RMS (triad @100) ==");
+    for (name, count) in INSTRUMENTS {
+        let mut ranked: Vec<(usize, f32)> = (0..count)
+            .map(|index| (index, render(build(name, index).as_mut(), ORDINARY, 100).rms))
+            .collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (index, rms) = ranked[ranked.len() / 2];
+        println!("  {name:<9} {index:>3} {:<12} rms {rms:.5} ({:.1} dBFS)", patch_name(name, index), db(rms));
+    }
+}
+
 fn main() {
+    let only = std::env::args().nth(2);
     match std::env::args().nth(1).unwrap_or_default().as_str() {
-        "scan" => scan(),
+        "scan" => scan(only.as_deref()),
+        "median" => median(),
         "stage" => stage(),
         "loud" => table("loudest preset of each bank", |name| {
             LOUDEST.iter().find(|(n, _)| *n == name).map_or(0, |(_, i)| *i)

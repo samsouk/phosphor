@@ -19,17 +19,29 @@ struct Cli {
 
     /// Request a sample rate in Hz. Left alone, phosphor runs at whatever the
     /// device is already set to rather than changing it. If the device does
-    /// not offer the rate asked for, its own is adopted and reported.
+    /// not offer the rate asked for, its own is adopted and reported. With
+    /// --export, the rate the file is rendered at (8000 to 192000).
     #[arg(long)]
     sample_rate: Option<u32>,
 
-    /// Disable audio output (useful for UI development)
+    /// Disable audio output; time still runs, silently (useful for UI development)
     #[arg(long)]
     no_audio: bool,
 
     /// Disable MIDI input
     #[arg(long)]
     no_midi: bool,
+
+    /// Leave the mouse to the terminal for this run (Space M turns it off
+    /// for good)
+    #[arg(long)]
+    no_mouse: bool,
+
+    /// Print the sound devices this computer has — inputs and outputs, their
+    /// channels and rates — then exit. Opens none of them. Choose one in
+    /// Phosphor on the audio setup card (Space+G, then i or O).
+    #[arg(long)]
+    list_devices: bool,
 
     /// Print the Phosphor Deck's control layout as JSON — every control and
     /// the MIDI message it sends — for building the deck's firmware, then exit.
@@ -42,31 +54,49 @@ struct Cli {
     #[arg(long)]
     benchmark: bool,
 
-    /// Export a saved session's clips as a Standard MIDI File, one track per
-    /// instrument track, then exit. Writes `<session>.mid` beside the session
-    /// unless --output says where.
-    #[arg(long, value_name = "SESSION")]
-    export_midi: Option<std::path::PathBuf>,
+    /// Render a session to an audio file and exit: `--export song.phos
+    /// song.wav` (or `.mp3`, or `.mid` for the notes as a MIDI file).
+    /// Replaces OUT if it exists. Renders at the rate
+    /// saved with the song, else 48 kHz; --sample-rate overrides. .mp3 uses
+    /// the song's saved bitrate. Ctrl+C stops it and writes nothing.
+    #[arg(long, num_args = 2, value_names = ["SESSION", "OUT"])]
+    export: Option<Vec<std::path::PathBuf>>,
 
-    /// Where --export-midi writes its file.
-    #[arg(long, value_name = "FILE", requires = "export_midi")]
-    output: Option<std::path::PathBuf>,
+    /// With --export: `loop` exports the loop brace instead of the song.
+    #[arg(long, requires = "export", value_parser = ["song", "loop"])]
+    range: Option<String>,
+
+    /// Internal: list the plugins in one CLAP or VST3 file and exit. Phosphor
+    /// runs itself this way to scan, so a plugin that crashes while it is
+    /// being looked at takes down only the scan of that one file.
+    #[arg(long, hide = true, requires = "format")]
+    scan_plugin: Option<std::path::PathBuf>,
+
+    /// Internal: with --scan-plugin, `clap` or `vst3`.
+    #[arg(long, hide = true, requires = "scan_plugin")]
+    format: Option<String>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let (Some(path), Some(format)) = (&cli.scan_plugin, &cli.format) {
+        std::process::exit(phosphor_app::plugins::host::scan::child::run(format, path));
+    }
+
+    if cli.list_devices {
+        use phosphor_core::devices::AudioDevices;
+        print!("{}", phosphor_core::devices::SystemDevices.list().listing());
+        return Ok(());
+    }
 
     if cli.deck_layout {
         println!("{}", phosphor_app::surface::layout::layout_json());
         return Ok(());
     }
 
-    if let Some(session_path) = cli.export_midi {
-        let session = phosphor_app::session::load(&session_path)?;
-        let out = cli.output.unwrap_or_else(|| session_path.with_extension("mid"));
-        phosphor_app::midi_file::write(&out, &session)?;
-        println!("{}", out.display());
-        return Ok(());
+    if let Some(paths) = cli.export.as_deref() {
+        export(&paths[0], &paths[1], cli.range.as_deref() == Some("loop"), cli.sample_rate);
     }
 
     if cli.benchmark {
@@ -107,6 +137,46 @@ fn main() -> Result<()> {
             .with_env_filter(tracing_subscriber::EnvFilter::new("off"))
             .init();
 
-        phosphor_tui::run(request, !cli.no_audio, !cli.no_midi)
+        phosphor_tui::run(request, !cli.no_audio, !cli.no_midi, !cli.no_mouse)
+    }
+}
+
+/// `--export`: render, say how it went, and exit — 130 for Ctrl+C, the
+/// shell's own number for an interrupt, after the render has taken its
+/// `.part` file with it.
+fn export(session: &std::path::Path, out: &std::path::Path, brace: bool, rate: Option<u32>) -> ! {
+    use phosphor_app::export::headless::{self, Request, Stopped};
+    use std::io::{IsTerminal, Write};
+
+    let progress = std::sync::Arc::new(phosphor_app::render::Progress::default());
+    // The first Ctrl+C asks the render to stop, which takes its `.part`
+    // with it; a second one, while the flag is already up — a load that
+    // will not finish, say — ends the process outright. The order is what
+    // makes it so: the conditional exit is checked before the flag is set.
+    #[cfg(unix)]
+    {
+        use signal_hook::{consts::SIGINT, flag};
+        let _ = flag::register_conditional_shutdown(SIGINT, 130, progress.cancel.clone());
+        let _ = flag::register(SIGINT, progress.cancel.clone());
+    }
+    // `\r` and clear-to-end so each line replaces the last; the empty line
+    // the export ends with clears it, so the summary starts clean.
+    let show = |line: &str| {
+        let mut err = std::io::stderr();
+        let _ = write!(err, "\r{line}\x1b[K");
+        let _ = err.flush();
+    };
+    let shown: Option<&(dyn Fn(&str) + Sync)> = if std::io::stderr().is_terminal() { Some(&show) } else { None };
+    let request = Request { session, out, brace, rate };
+    match headless::export(&request, &progress, |line| println!("{line}"), shown) {
+        Ok(()) => std::process::exit(0),
+        Err(Stopped::Cancelled) => {
+            eprintln!("export cancelled \u{00b7} nothing written");
+            std::process::exit(130)
+        }
+        Err(Stopped::Refused(message)) => {
+            eprintln!("{message}");
+            std::process::exit(1)
+        }
     }
 }

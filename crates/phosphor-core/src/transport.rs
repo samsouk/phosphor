@@ -5,6 +5,16 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
+use crate::tempo_map::TempoMap;
+
+mod anchor;
+mod count_in;
+mod jump;
+mod punch;
+
+pub use anchor::Anchor;
+pub use punch::{punch_reaches, PUNCH_HANDLE_TICKS};
+
 /// Relaxed ordering — sufficient for single-producer (UI) single-consumer (audio)
 /// where we don't need happens-before guarantees across variables.
 const ORD: Ordering = Ordering::Relaxed;
@@ -16,6 +26,8 @@ pub struct Transport {
     recording: AtomicBool,
     looping: AtomicBool,
     metronome: AtomicBool,
+    /// Recording kept to the loop brace — see [`punch`].
+    punch: AtomicBool,
     /// Current position in ticks (960 PPQ).
     position_ticks: AtomicI64,
     /// Tempo in BPM × 100 (e.g., 12000 = 120.00 BPM). Integer atomics avoid f64 issues.
@@ -42,14 +54,34 @@ pub struct Transport {
     /// A preference like the metronome switch, and like it, never on the
     /// undo stack and written into every session.
     count_in_bars: AtomicU32,
+    /// The whole countdown in ticks, as it was begun: the bars counted times
+    /// the length of a bar in the signature the take starts in.
+    count_in_total: AtomicI64,
     /// Ticks of count-in still to run. Above zero the transport is counting:
     /// not playing, not recording, only the click sounding. Consumed on the
     /// audio thread by [`Transport::consume_count_in`]; zeroed by a cancel.
     count_in_remaining: AtomicI64,
+    /// The countdown's sub-tick carry, over `6000 × rate` as
+    /// `tick_residual` is, so the count runs at the song's tempo exactly
+    /// rather than a little slow from a fraction dropped every block.
+    count_in_residual: AtomicU64,
+    /// Frames of the current block the countdown used before it fired:
+    /// the next [`Transport::advance`] moves the playhead only by the
+    /// rest, so the take's first frame is the one after the last click.
+    count_in_lead: AtomicU32,
     /// What the countdown fires at zero — one of the `THEN_*` constants.
     /// Decided by the gesture that began the count: `R` wants the full
     /// loop-record start, an armed `play` wants plain playback.
     count_in_then: AtomicU32,
+    /// A jump waiting for the playhead to reach a bar line: where, and
+    /// where to. See [`Transport::queue_jump`].
+    jump_at: AtomicI64,
+    jump_to: AtomicI64,
+    /// Where the last jump landed, until the mixer has read it.
+    jump_landed: AtomicI64,
+    /// The block the mixer last drained live MIDI at: its first tick and
+    /// the clock then. See [`Anchor`].
+    pub anchor: Anchor,
 }
 
 /// Snapshot of transport state for the UI to display. Cheap to copy.
@@ -67,6 +99,11 @@ pub struct TransportSnapshot {
     pub count_in_bars: u32,
     /// Ticks of count-in still running; 0 when not counting.
     pub count_in_remaining: i64,
+    /// The whole of the running count, in ticks, as it was begun: what
+    /// a countdown on the screen is sized by, so it never changes width.
+    pub count_in_total: i64,
+    /// A section jump waiting for its bar line: where, and where to.
+    pub jump: Option<(i64, i64)>,
 }
 
 impl Transport {
@@ -79,14 +116,22 @@ impl Transport {
             recording: AtomicBool::new(false),
             looping: AtomicBool::new(false),
             metronome: AtomicBool::new(false),
+            punch: AtomicBool::new(false),
             position_ticks: AtomicI64::new(0),
-            tempo_centibpm: AtomicU32::new((bpm * 100.0) as u32),
+            tempo_centibpm: AtomicU32::new(crate::tempo_map::centibpm(bpm)),
             loop_start_ticks: AtomicI64::new(0),
             loop_end_ticks: AtomicI64::new(Self::PPQ * 4 * 4), // default 4 bars
             tick_residual: AtomicU64::new(0),
             count_in_bars: AtomicU32::new(0),
+            count_in_total: AtomicI64::new(0),
             count_in_remaining: AtomicI64::new(0),
-            count_in_then: AtomicU32::new(Self::THEN_NOTHING),
+            count_in_residual: AtomicU64::new(0),
+            count_in_lead: AtomicU32::new(0),
+            count_in_then: AtomicU32::new(count_in::THEN_NOTHING),
+            jump_at: AtomicI64::new(jump::NONE),
+            jump_to: AtomicI64::new(0),
+            jump_landed: AtomicI64::new(jump::NONE),
+            anchor: Anchor::default(),
         }
     }
 
@@ -115,10 +160,16 @@ impl Transport {
         self.playing.store(false, ORD);
         self.position_ticks.store(0, ORD);
         self.clear_residual();
+        self.cancel_jump();
     }
 
+    /// Arm or disarm recording. Arming forgets a section jump waiting for
+    /// its bar line: a take is laid down where the playhead goes, and one
+    /// that jumped mid-pass would land in the wrong bars.
     pub fn toggle_record(&self) {
-        self.recording.fetch_xor(true, ORD);
+        if !self.recording.fetch_xor(true, ORD) {
+            self.cancel_jump();
+        }
     }
 
     pub fn toggle_loop(&self) {
@@ -134,12 +185,36 @@ impl Transport {
     }
 
     pub fn set_tempo(&self, bpm: f64) {
-        self.tempo_centibpm.store((bpm * 100.0) as u32, ORD);
+        self.tempo_centibpm.store(crate::tempo_map::centibpm(bpm), ORD);
     }
 
+    /// The tempo in hundredths of a BPM, as the tempo map holds it. The
+    /// mixer keeps the transport's tempo on the map's value at the playhead
+    /// while the song's tempo changes, so everything that reads the one
+    /// number — the count-in, the effects, the screen — reads the tempo
+    /// where the music is.
+    pub fn set_tempo_centi(&self, centibpm: u32) {
+        self.tempo_centibpm.store(centibpm, ORD);
+    }
+
+    /// The tempo in hundredths of a BPM, as [`Transport::advance`] reads it.
+    pub fn tempo_centi(&self) -> u32 {
+        self.tempo_centibpm.load(ORD)
+    }
+
+    /// The fraction of a tick carried from block to block, over
+    /// `6000 × rate` — what a player that has to sit on the same frame as
+    /// the transport reads along with the position.
+    pub fn residual(&self) -> u64 {
+        self.tick_residual.load(ORD)
+    }
+
+    /// Put the playhead at `ticks`. A section jump that was waiting for a
+    /// bar line is forgotten: the playhead it was waiting on has moved.
     pub fn set_position(&self, ticks: i64) {
         self.position_ticks.store(ticks, ORD);
         self.clear_residual();
+        self.cancel_jump();
     }
 
     pub fn set_loop_range(&self, start_ticks: i64, end_ticks: i64) {
@@ -160,97 +235,7 @@ impl Transport {
     pub fn loop_start(&self) -> i64 { self.loop_start_ticks.load(ORD) }
     pub fn loop_end(&self) -> i64 { self.loop_end_ticks.load(ORD) }
 
-    // -- Count-in --
-
-    const THEN_NOTHING: u32 = 0;
-    const THEN_PLAY: u32 = 1;
-    const THEN_LOOP_RECORD: u32 = 2;
-
-    /// How many bars of click before recording rolls. 0 = off.
-    pub fn count_in_bars(&self) -> u32 {
-        self.count_in_bars.load(ORD)
-    }
-
-    pub fn set_count_in_bars(&self, bars: u32) {
-        self.count_in_bars.store(bars.min(2), ORD);
-    }
-
-    /// Step the setting through off → 1 → 2 → off, and say where it landed.
-    pub fn cycle_count_in(&self) -> u32 {
-        let next = (self.count_in_bars() + 1) % 3;
-        self.count_in_bars.store(next, ORD);
-        next
-    }
-
-    /// Begin the countdown. The transport stays stopped — no clips play, no
-    /// notes record — while the mixer clicks the bars down and then fires
-    /// [`Transport::start_loop_record`] or [`Transport::play`] on the audio
-    /// thread, which is what puts the first recorded downbeat exactly on
-    /// the bar. A no-op when the setting is off.
-    pub fn begin_count_in(&self, then_loop_record: bool) {
-        let bars = self.count_in_bars() as i64;
-        if bars == 0 {
-            return;
-        }
-        self.count_in_remaining.store(bars * Self::PPQ * 4, ORD);
-        self.count_in_then.store(
-            if then_loop_record { Self::THEN_LOOP_RECORD } else { Self::THEN_PLAY },
-            ORD,
-        );
-    }
-
-    pub fn is_counting_in(&self) -> bool {
-        self.count_in_remaining.load(ORD) > 0
-    }
-
-    pub fn count_in_remaining(&self) -> i64 {
-        self.count_in_remaining.load(ORD)
-    }
-
-    /// The whole countdown, in ticks, as it was begun.
-    pub fn count_in_total_ticks(&self) -> i64 {
-        self.count_in_bars() as i64 * Self::PPQ * 4
-    }
-
-    /// Abandon a running countdown. Nothing was playing or recording, so
-    /// there is nothing else to unwind.
-    pub fn cancel_count_in(&self) {
-        self.count_in_remaining.store(0, ORD);
-        self.count_in_then.store(Self::THEN_NOTHING, ORD);
-    }
-
-    /// Burn one audio block's worth of countdown. Audio thread only.
-    /// Returns true on the block the countdown ends — the transport has
-    /// already been fired by then, so the caller's next read of `playing`
-    /// and `recording` sees the take rolling.
-    ///
-    /// Sub-tick exactness deliberately does not matter here the way it does
-    /// in [`Transport::advance`]: a countdown a fraction of a tick short
-    /// moves the first click of the take by microseconds, and nothing
-    /// downstream measures against it.
-    pub fn consume_count_in(&self, num_samples: u32, sample_rate: u32) -> bool {
-        let remaining = self.count_in_remaining.load(ORD);
-        if remaining <= 0 || sample_rate == 0 {
-            return false;
-        }
-        let delta = (u128::from(num_samples)
-            * u128::from(self.tempo_centibpm.load(ORD))
-            * Self::PPQ as u128
-            / (6000u128 * u128::from(sample_rate)))
-        .min(i64::MAX as u128) as i64;
-        let left = remaining - delta.max(1);
-        if left > 0 {
-            self.count_in_remaining.store(left, ORD);
-            return false;
-        }
-        self.count_in_remaining.store(0, ORD);
-        match self.count_in_then.swap(Self::THEN_NOTHING, ORD) {
-            Self::THEN_LOOP_RECORD => self.start_loop_record(),
-            Self::THEN_PLAY => self.play(),
-            _ => {}
-        }
-        true
-    }
+    // The count-in's own methods are in `count_in`.
 
     /// Start recording within the loop range.
     /// Sets up loop, rewinds to loop start, enables record + play.
@@ -260,6 +245,7 @@ impl Transport {
         self.clear_residual(); // playhead jumps to the loop start
         self.recording.store(true, ORD);
         self.playing.store(true, ORD);
+        self.cancel_jump();
     }
 
     /// Stop loop recording. Disables record, stops playback.
@@ -284,6 +270,14 @@ impl Transport {
 
     pub fn position_ticks(&self) -> i64 {
         self.position_ticks.load(ORD)
+    }
+
+    /// The position with its carried fraction of a tick — what something
+    /// that moves smoothly from block to block reads, so the end of one
+    /// block meets the start of the next.
+    pub fn position_exact(&self, sample_rate: u32) -> f64 {
+        let fraction = self.residual() as f64 / (6000.0 * f64::from(sample_rate.max(1)));
+        self.position_ticks() as f64 + fraction
     }
 
     pub fn tempo_bpm(&self) -> f64 {
@@ -313,6 +307,7 @@ impl Transport {
     /// exact, not merely closer. Cost is one 128-bit divmod per *buffer*, and
     /// no allocation or locking.
     pub fn advance(&self, num_samples: u32, sample_rate: u32) {
+        let num_samples = self.rolled_frames(num_samples);
         if !self.is_playing() || sample_rate == 0 {
             return;
         }
@@ -331,19 +326,77 @@ impl Transport {
         let delta = (numer / den).min(i64::MAX as u128) as i64;
         self.tick_residual.store((numer % den) as u64, ORD);
 
-        let mut new_pos = self.position_ticks.load(ORD).saturating_add(delta);
+        let old_pos = self.position_ticks.load(ORD);
+        let mut new_pos = self.take_jump(old_pos, old_pos.saturating_add(delta));
 
-        // The wrap below is integer modulo on whole ticks and the residual is
+        // The wrap is integer modulo on whole ticks and the residual is
         // strictly sub-tick, so the carry survives a loop wrap untouched.
         if self.is_looping() {
-            let loop_end = self.loop_end_ticks.load(ORD);
-            let loop_start = self.loop_start_ticks.load(ORD);
-            if new_pos >= loop_end && loop_end > loop_start {
-                new_pos = loop_start + (new_pos - loop_end) % (loop_end - loop_start);
-            }
+            new_pos = self.wrapped(new_pos);
         }
 
         self.position_ticks.store(new_pos, ORD);
+    }
+
+    /// Advance through the song's tempo map: [`Transport::advance`] when the
+    /// tempo never changes — the same numbers it has always produced — and
+    /// the map's own exact arithmetic ([`TempoMap::advance`]) when it does.
+    /// Audio thread: no allocation, one binary search and a step or two of
+    /// integer arithmetic per block.
+    pub fn advance_on(&self, num_samples: u32, sample_rate: u32, map: &TempoMap) {
+        if map.is_constant() {
+            self.advance(num_samples, sample_rate);
+            return;
+        }
+        let num_samples = self.rolled_frames(num_samples);
+        if !self.is_playing() || sample_rate == 0 {
+            return;
+        }
+        // Round the loop inside the map's arithmetic, so a loop that ends
+        // on a tempo change goes back to its start's tempo exactly rather
+        // than overshooting at the tempo after it and being folded back.
+        let old_pos = self.position_ticks.load(ORD);
+        // A jump waiting at or before the loop's end is reached before the
+        // loop would wrap: this block is not rounded, so the jump sees its
+        // bar line go by (a playhead it leaves past the end is folded in
+        // below).
+        let jump_first = self.pending_jump().is_some_and(|(at, _)| at > old_pos && at <= self.loop_end());
+        let looped = (self.is_looping() && !jump_first).then(|| (self.loop_start(), self.loop_end()));
+        let (new_pos, residual) = map.advance_looping(
+            old_pos,
+            self.tick_residual.load(ORD),
+            u64::from(num_samples),
+            sample_rate,
+            looped,
+        );
+        let mut new_pos = self.take_jump(old_pos, new_pos);
+        self.tick_residual.store(residual, ORD);
+        if self.is_looping() {
+            // A playhead put past the loop's end is folded in, as ever.
+            new_pos = self.wrapped(new_pos);
+        }
+        self.position_ticks.store(new_pos, ORD);
+    }
+
+    /// A position past the loop's end folded back into it. Integer modulo
+    /// on whole ticks, so a carried fraction of a tick survives the wrap.
+    fn wrapped(&self, pos: i64) -> i64 {
+        let loop_end = self.loop_end_ticks.load(ORD);
+        let loop_start = self.loop_start_ticks.load(ORD);
+        if pos >= loop_end && loop_end > loop_start {
+            loop_start + (pos - loop_end) % (loop_end - loop_start)
+        } else {
+            pos
+        }
+    }
+
+    /// How many frames [`Transport::advance`] takes to move a playhead that
+    /// has just been placed (no carried fraction) on by at least `ticks`, at
+    /// the current tempo — the same exact arithmetic, so a render that plays
+    /// this many frames lands on the tick it was aiming at, not one short.
+    #[must_use]
+    pub fn frames_for_ticks(&self, ticks: i64, sample_rate: u32) -> u64 {
+        crate::tempo_map::frames_for(ticks, self.tempo_centibpm.load(ORD), sample_rate)
     }
 
     /// Take a snapshot for the UI to display.
@@ -359,6 +412,8 @@ impl Transport {
             loop_end_ticks: self.loop_end_ticks.load(ORD),
             count_in_bars: self.count_in_bars(),
             count_in_remaining: self.count_in_remaining.load(ORD),
+            count_in_total: self.count_in_total.load(ORD),
+            jump: self.pending_jump(),
         }
     }
 }
@@ -367,18 +422,6 @@ impl Default for Transport {
     fn default() -> Self {
         Self::new(120.0)
     }
-}
-
-/// Convert ticks to bar.beat.tick string (assumes 4/4 time).
-pub fn ticks_to_position_string(ticks: i64, ppq: i64) -> String {
-    let ticks_per_beat = ppq;
-    let ticks_per_bar = ppq * 4; // 4/4 time
-
-    let bar = ticks / ticks_per_bar + 1;
-    let beat = (ticks % ticks_per_bar) / ticks_per_beat + 1;
-    let tick = ticks % ticks_per_beat;
-
-    format!("{bar}.{beat}.{tick:03}")
 }
 
 /// Convert ticks to samples at a given tempo and sample rate.
@@ -471,14 +514,6 @@ mod tests {
     }
 
     #[test]
-    fn position_string_formatting() {
-        assert_eq!(ticks_to_position_string(0, 960), "1.1.000");
-        assert_eq!(ticks_to_position_string(960, 960), "1.2.000");
-        assert_eq!(ticks_to_position_string(3840, 960), "2.1.000");
-        assert_eq!(ticks_to_position_string(4000, 960), "2.1.160");
-    }
-
-    #[test]
     fn tick_sample_conversion_round_trip() {
         let bpm = 120.0;
         let sr = 44100.0;
@@ -490,66 +525,6 @@ mod tests {
                 "Round trip failed: {tick} → {samples} → {back}"
             );
         }
-    }
-
-    /// The countdown holds the transport still, then fires the full
-    /// loop-record start the moment it runs out — on the audio thread, so
-    /// the first recorded downbeat is on the bar, not a UI frame late.
-    #[test]
-    fn count_in_counts_down_and_then_fires_loop_record() {
-        let t = Transport::new(120.0);
-        t.set_loop_bars(1, 1);
-        t.set_count_in_bars(1);
-        t.begin_count_in(true);
-
-        assert!(t.is_counting_in());
-        assert!(!t.is_playing(), "the countdown started playback early");
-        assert!(!t.is_recording(), "the countdown started recording early");
-
-        let mut fired = false;
-        for _ in 0..2000 {
-            if t.consume_count_in(256, 44100) {
-                fired = true;
-                break;
-            }
-        }
-        assert!(fired, "the countdown never ran out");
-        assert!(!t.is_counting_in());
-        assert!(t.is_playing() && t.is_recording(), "the take did not roll at zero");
-        assert_eq!(t.position_ticks(), t.loop_start(), "the take did not start at the top");
-    }
-
-    /// An armed play (space+r then space+p) counts down into plain
-    /// playback: the record switch was already thrown by the player.
-    #[test]
-    fn count_in_can_end_in_plain_play() {
-        let t = Transport::new(120.0);
-        t.set_count_in_bars(1);
-        t.toggle_record(); // the player armed the switch themselves
-        t.begin_count_in(false);
-        while !t.consume_count_in(1024, 44100) {}
-        assert!(t.is_playing());
-        assert!(t.is_recording(), "the armed switch was lost in the countdown");
-    }
-
-    /// A cancelled countdown fires nothing, and a setting of zero never
-    /// starts one.
-    #[test]
-    fn count_in_cancel_and_off() {
-        let t = Transport::new(120.0);
-        t.set_count_in_bars(2);
-        t.begin_count_in(true);
-        assert!(t.is_counting_in());
-        t.cancel_count_in();
-        assert!(!t.is_counting_in());
-        for _ in 0..100 {
-            assert!(!t.consume_count_in(1024, 44100));
-        }
-        assert!(!t.is_playing(), "a cancelled countdown still fired");
-
-        t.set_count_in_bars(0);
-        t.begin_count_in(true);
-        assert!(!t.is_counting_in(), "a zero-bar countdown began");
     }
 
     #[test]
@@ -814,5 +789,65 @@ mod tests {
         t.play();
         t.advance(512, 0);
         assert_eq!(t.position_ticks(), 0);
+    }
+
+    // ---- Through a tempo map ----
+
+    fn jump_at_bar_two() -> TempoMap {
+        use crate::tempo_map::TempoPoint;
+        TempoMap::new(
+            vec![
+                TempoPoint { tick: 0, centibpm: 12_000, ramp: false },
+                TempoPoint { tick: 4 * Transport::PPQ, centibpm: 24_000, ramp: false },
+                TempoPoint { tick: 6 * Transport::PPQ, centibpm: 9_750, ramp: true },
+                TempoPoint { tick: 10 * Transport::PPQ, centibpm: 17_430, ramp: false },
+            ],
+            Vec::new(),
+        )
+    }
+
+    fn feed_on(t: &Transport, map: &TempoMap, total: u64, block: u32, sr: u32) {
+        let mut fed = 0u64;
+        while fed < total {
+            let n = block.min((total - fed) as u32);
+            t.advance_on(n, sr, map);
+            fed += u64::from(n);
+        }
+    }
+
+    /// The live engine plays in the device's blocks and an export in its
+    /// own: across jumps and a ramp the playhead lands on the same tick, with
+    /// the same fraction carried, whichever it was.
+    #[test]
+    fn mismatched_block_sizes_land_on_the_same_tick_through_changes() {
+        let map = jump_at_bar_two();
+        let total = 48_000u64 * 9 + 123;
+        let live = Transport::new(120.0);
+        let export = Transport::new(120.0);
+        live.play();
+        export.play();
+        feed_on(&live, &map, total, 256, 48_000);
+        feed_on(&export, &map, total, 512, 48_000);
+        assert!(live.position_ticks() > 12 * Transport::PPQ, "the run did not reach past the changes");
+        assert_eq!(live.position_ticks(), export.position_ticks());
+        assert_eq!(live.tick_residual.load(ORD), export.tick_residual.load(ORD));
+    }
+
+    /// A loop that ends where the tempo doubles goes round at its own
+    /// tempo: a bar at 120 is two seconds, every time, and the playhead is
+    /// where the clock says after any number of wraps, whatever the block.
+    #[test]
+    fn a_loop_ending_on_a_tempo_change_goes_round_at_its_own_tempo() {
+        let map = jump_at_bar_two();
+        let bar = 4 * Transport::PPQ;
+        for block in [47u32, 256, 470, 512, 4096] {
+            let t = Transport::new(120.0);
+            t.set_loop_range(0, bar);
+            t.toggle_loop();
+            t.play();
+            // Three and a half times round: 7 s at 48 kHz.
+            feed_on(&t, &map, 48_000 * 7, block, 48_000);
+            assert_eq!(t.position_ticks(), bar / 2, "{block}-frame blocks went round at the wrong tempo");
+        }
     }
 }

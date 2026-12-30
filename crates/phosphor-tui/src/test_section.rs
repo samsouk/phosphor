@@ -17,7 +17,7 @@ mod tests {
     }
 
     fn note(pitch: u8, start_tick: i64) -> NoteSnapshot {
-        NoteSnapshot { note: pitch, velocity: 100, start_tick, duration_ticks: 240, muted: false }
+        NoteSnapshot::new(pitch, 100, start_tick, 240)
     }
 
     fn give_clip(app: &mut App, ti: usize, start: i64, len: i64, notes: Vec<NoteSnapshot>) {
@@ -31,6 +31,9 @@ mod tests {
             notes,
             hidden_notes: Vec::new(),
             controls: Vec::new(),
+            audio: None,
+            loop_ticks: None,
+            link: None,
         });
     }
 
@@ -185,7 +188,7 @@ mod tests {
         assert_eq!(app.nav.loop_editor.start, BAR);
         assert_eq!(app.nav.loop_editor.end, 2 * BAR);
         app.slide_loop_brace(true, false, 1);
-        assert_eq!(app.nav.loop_editor.start, BAR + app.nav.loop_editor.step.ticks());
+        assert_eq!(app.nav.loop_editor.start, 2 * BAR, "one step of the bar grid is a bar");
     }
 
     /// The full undo contract, both directions: a cut undoes and REDOES
@@ -338,7 +341,11 @@ mod tests {
         app.nav.loop_editor.set_region(0, BAR);
         type_line(&mut app, "20J");
         assert_eq!(app.nav.loop_editor.start, 20 * BAR);
-        assert!(app.nav.timeline.shows(20 * BAR, 21 * BAR), "the lanes lost the brace: {:?}", app.nav.timeline);
+        assert!(
+            app.nav.timeline.window(&app.nav.tempo).shows(20 * BAR, 21 * BAR),
+            "the lanes lost the brace: {:?}",
+            app.nav.timeline
+        );
         type_line(&mut app, "z");
         assert_eq!(app.nav.timeline.bars, 1, "a one-bar brace fits one bar");
         assert_eq!(app.nav.timeline.first_bar, 20);

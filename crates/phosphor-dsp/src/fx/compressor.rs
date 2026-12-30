@@ -144,6 +144,10 @@ const PEAK_FLOOR: f64 = 1.0e-7;
 /// The same floor for the mean-square state, which is a squared level.
 const MS_FLOOR: f64 = 1.0e-14;
 
+/// What [`Compressor::block_level_db`] reads with nothing coming in: the
+/// peak floor, in decibels.
+pub const SILENT_LEVEL_DB: f32 = -140.0;
+
 /// The window the RMS front end averages over.
 ///
 /// Not exposed. Two controls that both mean "how long is a transient" is a
@@ -462,6 +466,39 @@ pub fn auto_release_of(params: &[f32]) -> AutoRelease {
 #[must_use]
 pub fn auto_makeup_on(params: &[f32]) -> bool {
     at(params, PARAM_AUTO_MAKEUP) >= 0.5
+}
+
+/// The makeup gain a parameter vector puts in force, in decibels: the
+/// automatic one when it is on, the knob otherwise — and none from the
+/// automatic while another track's signal is the key. The running
+/// compressor asks this too, so the panel's picture and the sound agree by
+/// construction.
+///
+/// The automatic estimates the reduction a track's own level asks for at
+/// this threshold and ratio. Keyed by another track the reduction follows
+/// that track — a kick ducking a bass — and the track's own level says
+/// nothing about it: the estimate turned a ducker into a +10 dB boost the
+/// moment a key was chosen. So keyed, the automatic adds nothing, and the
+/// knob is there for a player who wants makeup on a ducker.
+#[must_use]
+pub fn makeup_db_of(params: &[f32], keyed: bool) -> f64 {
+    match (auto_makeup_on(params), keyed) {
+        (true, true) => 0.0,
+        (true, false) => auto_makeup_for(f64::from(at(params, PARAM_THRESHOLD_DB)), f64::from(at(params, PARAM_RATIO)) / 100.0),
+        (false, _) => f64::from(at(params, PARAM_MAKEUP_DB)),
+    }
+}
+
+/// What the static curve puts out for an input level, makeup included,
+/// straight from a parameter vector — the transfer curve a panel draws,
+/// without building a compressor and running a block through it to settle
+/// its threshold. `keyed` as for [`makeup_db_of`].
+#[must_use]
+pub fn static_output_of(params: &[f32], input_db: f64, keyed: bool) -> f64 {
+    let slope = -f64::from(at(params, PARAM_RATIO)) / 100.0;
+    let knee = f64::from(at(params, PARAM_KNEE_DB)).max(0.0);
+    let threshold = f64::from(at(params, PARAM_THRESHOLD_DB));
+    input_db - static_reduction(input_db, threshold, slope, knee) + makeup_db_of(params, keyed)
 }
 
 // ── The ratio law ──
@@ -974,6 +1011,9 @@ pub struct Compressor {
     // ── Downstream of the detector, and therefore ramped ──
     makeup: Ramp,
     mix: Ramp,
+    /// Another track's signal was the key last block: the automatic makeup
+    /// stands down — see [`makeup_db_of`].
+    keyed: bool,
 
     // ── Resolved once per block ──
     threshold_db: f64,
@@ -992,6 +1032,9 @@ pub struct Compressor {
     /// The smallest linear gain the reduction stage applied anywhere in the
     /// last block — what a gain-reduction meter draws, before the makeup.
     block_min_gain: f32,
+    /// The loudest the detector heard anywhere in the last block, in dB:
+    /// where the input sits on the transfer curve a panel draws.
+    block_level_db: f32,
 }
 
 impl Compressor {
@@ -1009,6 +1052,7 @@ impl Compressor {
             y_s: 0.0,
             makeup: Ramp::default(),
             mix: Ramp::default(),
+            keyed: false,
             threshold_db: -18.0,
             slope: -2.0 / 3.0,
             knee_db: 6.0,
@@ -1021,6 +1065,7 @@ impl Compressor {
             sense: Sense::Peak,
             auto_release: AutoRelease::Off,
             block_min_gain: 1.0,
+            block_level_db: SILENT_LEVEL_DB,
         };
         comp.set_sample_rate(sample_rate);
         comp.snap();
@@ -1059,6 +1104,7 @@ impl Compressor {
             filter.clear();
         }
         self.block_min_gain = 1.0;
+        self.block_level_db = SILENT_LEVEL_DB;
     }
 
     /// Take the two ramped controls straight to their targets.
@@ -1117,11 +1163,7 @@ impl Compressor {
     /// non-reproducible.
     #[must_use]
     pub fn makeup_db(&self) -> f64 {
-        if auto_makeup_on(&self.params) {
-            self.auto_makeup_db()
-        } else {
-            f64::from(self.params[PARAM_MAKEUP_DB])
-        }
+        makeup_db_of(&self.params, self.keyed)
     }
 
     /// What the automatic would produce at these settings, whether or not it
@@ -1145,6 +1187,15 @@ impl Compressor {
     #[must_use]
     pub fn block_min_gain(&self) -> f32 {
         self.block_min_gain
+    }
+
+    /// The loudest level the detector measured anywhere in the last block,
+    /// in dB, after the key's high-pass and the peak or RMS sense — the level
+    /// the static curve was asked about, so a dot drawn there sits on the
+    /// curve where the compressor is working.
+    #[must_use]
+    pub fn block_level_db(&self) -> f32 {
+        self.block_level_db
     }
 
     fn push_targets(&mut self) {
@@ -1217,9 +1268,18 @@ impl Compressor {
         let frames = left.len().min(right.len());
         if frames == 0 {
             self.block_min_gain = 1.0;
+            self.block_level_db = SILENT_LEVEL_DB;
             return;
         }
         self.resolve();
+
+        // A key chosen or let go moves the automatic makeup, ramped across
+        // this block like any other change to it.
+        let external = key.filter(|(l, r)| l.len() >= frames && r.len() >= frames);
+        if external.is_some() != self.keyed {
+            self.keyed = external.is_some();
+            self.makeup.set(self.makeup_db());
+        }
 
         // ── The three hoisted decisions ──
         //
@@ -1246,13 +1306,13 @@ impl Compressor {
         }
         let (mut a1, mut a2, mut a3) = Svf::coefficients(self.hpf_g.current);
 
-        let external = key.filter(|(l, r)| l.len() >= frames && r.len() >= frames);
         let rms = self.sense == Sense::Rms;
         let half_ratio = self.knee_db * 0.5;
         let knee_scale = if soft_knee { 1.0 / (2.0 * self.knee_db) } else { 0.0 };
         let auto = self.auto_release != AutoRelease::Off;
 
         let mut worst_reduction_db = 0.0f64;
+        let mut loudest_db = f64::from(SILENT_LEVEL_DB);
 
         for i in 0..frames {
             let dry_l = left[i];
@@ -1301,6 +1361,7 @@ impl Compressor {
             } else {
                 key_l.abs().max(key_r.abs()).max(PEAK_FLOOR).ln() * LN_TO_DB
             };
+            loudest_db = loudest_db.max(x_g);
 
             // ── Gain computer, GMR Eq. (4) rearranged for the reduction ──
             let x_l = if !compressing {
@@ -1382,6 +1443,7 @@ impl Compressor {
         self.makeup.end();
         self.hpf_g.end();
         self.block_min_gain = (-worst_reduction_db * DB_TO_LN).exp() as f32;
+        self.block_level_db = loudest_db as f32;
     }
 
     /// The reduction the static curve asks for at an input level, in decibels
@@ -1455,6 +1517,7 @@ pub fn auto_makeup_for(threshold_db: f64, slope_magnitude: f64) -> f64 {
 #[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
+    use crate::level::db_to_gain;
     use std::f64::consts::TAU;
 
     const FS: f64 = 44_100.0;
@@ -1511,10 +1574,6 @@ mod tests {
             }
         }
         20.0 * peak.max(1.0e-12).log10()
-    }
-
-    fn db_to_gain(db: f64) -> f64 {
-        10f64.powf(db / 20.0)
     }
 
     /// Feed a level in dBFS as a sine for `frames` and answer the gain
@@ -3003,6 +3062,107 @@ mod tests {
         }
     }
 
+    /// The curve a panel draws from the parameters is the curve the running
+    /// compressor applies, makeup and knee included, automatic and manual.
+    #[test]
+    fn the_drawn_curve_is_the_running_curve() {
+        for (threshold, ratio, knee, auto) in [(-18.0, 4.0, 6.0, 1.0), (-30.0, 10.0, 0.0, 0.0), (-6.0, 1.5, 24.0, 0.0)] {
+            let mut params = default_natural_params();
+            params[PARAM_THRESHOLD_DB] = threshold;
+            params[PARAM_RATIO] = ratio_to_percent(ratio);
+            params[PARAM_KNEE_DB] = knee;
+            params[PARAM_AUTO_MAKEUP] = auto;
+            params[PARAM_MAKEUP_DB] = 3.0;
+            let mut c = comp();
+            c.set_params(&params);
+            // A block settles the threshold, the slope and the knee.
+            let (mut l, mut r) = ([0.0f32; 16], [0.0f32; 16]);
+            c.process(&mut l, &mut r, None);
+            for x in [-60.0, -30.0, -20.0, -18.0, -12.0, -3.0, 0.0, 6.0] {
+                let drawn = static_output_of(&params, x, false);
+                let running = c.static_output_db(x);
+                assert!((drawn - running).abs() < 1e-9, "{x} dB in: drawn {drawn}, running {running}");
+            }
+        }
+    }
+
+    /// Keyed by another track, the automatic makeup adds nothing: with the
+    /// key quiet the track passes at its own level — it used to come out
+    /// +10.8 dB at −24 dB and 10:1 — and its own level going in is all that
+    /// leaves. Let go of the key, the automatic comes back, ramped.
+    #[test]
+    fn a_keyed_compressor_makes_up_nothing_automatically() {
+        let mut params = default_natural_params();
+        params[PARAM_THRESHOLD_DB] = -24.0;
+        params[PARAM_RATIO] = ratio_to_percent(10.0);
+        let mut c = comp();
+        c.set_params(&params);
+        let quiet = [0.0f32; 256];
+        let level = |c: &mut Compressor, key: Option<(&[f32], &[f32])>| {
+            let mut out = 0.0f32;
+            for _ in 0..40 {
+                let (mut l, mut r) = ([0.01f32; 256], [0.01f32; 256]);
+                c.process(&mut l, &mut r, key);
+                out = l[255];
+            }
+            20.0 * f64::from(out / 0.01).log10()
+        };
+        let keyed = level(&mut c, Some((&quiet, &quiet)));
+        assert!(keyed.abs() < 0.01, "keyed and quiet, the track came out {keyed:+.2} dB");
+        assert_eq!(c.makeup_db(), 0.0);
+        assert_eq!(static_output_of(&params, -40.0, true), -40.0, "the drawn curve does not agree");
+        let own = level(&mut c, None);
+        assert!((own - 10.8).abs() < 0.01, "self-keyed, the automatic is {own:+.2} dB");
+    }
+
+    /// An old keyed song's automatic makeup, kept as the manual makeup the
+    /// old rule gave (`sidechain::keep_old_keyed_makeup` on loading), plays
+    /// as the old rule did — measured against a compressor made to run the
+    /// old rule exactly, its makeup the automatic's own `f64`. Not to the
+    /// bit: the manual makeup is kept as an `f32`, which moves the gain by
+    /// under half a part in ten million, so about a quarter of the samples
+    /// land one step of the last bit away — 138 dB under full scale.
+    #[test]
+    fn an_old_keyed_makeup_kept_as_manual_plays_as_it_did() {
+        let mut params = default_natural_params();
+        params[PARAM_THRESHOLD_DB] = -24.0;
+        params[PARAM_RATIO] = ratio_to_percent(10.0);
+        let old_db = makeup_db_of(&params, false);
+        let mut kept = params;
+        kept[PARAM_AUTO_MAKEUP] = 0.0;
+        kept[PARAM_MAKEUP_DB] = old_db as f32;
+
+        let (mut old, mut new) = (comp(), comp());
+        old.set_params(&params);
+        new.set_params(&kept);
+        let silence = [0.0f32; 64];
+        for c in [&mut old, &mut new] {
+            let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+            c.process(&mut l, &mut r, Some((&silence, &silence)));
+        }
+        // The old rule: keyed, and the automatic in force regardless.
+        old.makeup.set(old_db);
+        old.makeup.snap();
+        new.makeup.snap();
+
+        let (mut worst, mut differ) = (0.0f32, 0usize);
+        for block in 0..200 {
+            let input: Vec<f32> = (0..256).map(|i| 0.3 * ((block * 256 + i) as f32 * 0.031).sin()).collect();
+            let key: Vec<f32> = (0..256).map(|i| if (block * 256 + i) % 11_025 < 2_000 { 0.8 } else { 0.0 }).collect();
+            let (mut ol, mut or) = (input.clone(), input.clone());
+            let (mut nl, mut nr) = (input.clone(), input);
+            old.process(&mut ol, &mut or, Some((&key, &key)));
+            new.process(&mut nl, &mut nr, Some((&key, &key)));
+            for (a, b) in ol.iter().zip(&nl) {
+                worst = worst.max((a - b).abs());
+                differ += usize::from(a != b);
+            }
+        }
+        assert!(worst <= 1.2e-7, "the kept makeup plays {worst} away from the old rule ({differ} samples differ)");
+        // And it is the old sound, not the new rule's: that was 10.8 dB down.
+        assert!(old_db > 10.0);
+    }
+
     /// **The ratio law is linear in slope**, and both ends of it are exact.
     #[test]
     fn the_ratio_law_is_linear_in_slope() {
@@ -3200,6 +3360,27 @@ mod tests {
         let short = vec![1.0f32; 8];
         c.process(&mut l, &mut r, Some((&short, &short)));
         assert!(l.iter().all(|s| s.is_finite()));
+    }
+
+    /// The block's loudest detector level is the level the static curve was
+    /// asked about: a peak-sensed quarter-scale sine reads −12 dB, its key's
+    /// own level when keyed, and silence after a reset.
+    #[test]
+    fn the_block_level_is_what_the_detector_heard() {
+        let mut c = comp();
+        c.set_param_natural(PARAM_SENSE, 0.0);
+        let sine = |amp: f32| -> Vec<f32> {
+            (0..4_800).map(|i| amp * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin()).collect()
+        };
+        let (mut l, mut r) = (sine(0.25), sine(0.25));
+        c.process(&mut l, &mut r, None);
+        assert!((c.block_level_db() - (-12.04)).abs() < 0.1, "read {}", c.block_level_db());
+        let key = sine(0.5);
+        let (mut l, mut r) = (sine(0.25), sine(0.25));
+        c.process(&mut l, &mut r, Some((&key, &key)));
+        assert!((c.block_level_db() - (-6.02)).abs() < 0.1, "keyed read {}", c.block_level_db());
+        c.reset();
+        assert_eq!(c.block_level_db(), SILENT_LEVEL_DB);
     }
 
     /// Reset drops the tails and keeps the controls, which is what a bypass

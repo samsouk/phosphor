@@ -13,9 +13,29 @@ phosphor-midi.workspace = true
 crossbeam-channel.workspace = true
 phosphor-dsp.workspace = true
 phosphor-plugin.workspace = true
+phosphor-host.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hound.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+rusty_mp3.workspace = true
+midly.workspace = true
+
+[features]
+# The engine's test-only reads, for the front end's tests — see
+# `render::Engine::queued` and the core's own flag of the same name.
+test-introspection = ["phosphor-core/test-introspection"]
+# For the front end's tests: the player's folder is never touched, and
+# `paths::app_dir` answers a scratch folder instead — see there.
+test-home = []
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# Whether a crashed run is still running, and the player's time zone, for
+# the saved versions. Already in the tree through the audio and terminal
+# crates.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Time"] }

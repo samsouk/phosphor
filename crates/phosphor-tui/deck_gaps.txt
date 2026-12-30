@@ -1,16 +1,40 @@
 # Keys the app answers that the Phosphor Deck cannot send.
 # One per line: handler<TAB>key<TAB>reason. Kept true by test_deck_coverage.
 
+audio_clip_tempo_key	Char('0')	typing a tempo: needs the on-screen keyboard; < > and { } reach any tempo
+audio_clip_tempo_key	Char('9')	typing a tempo: needs the on-screen keyboard; < > and { } reach any tempo
+audio_clip_tempo_key	Char('W')	sync a step back: w goes round the same four
+computer_keys_event	Backspace	the computer keyboard's undo: a stand-in for a MIDI keyboard the deck already is; UNDO on the deck
+computer_keys_event	Char('=')	the computer keyboard lets the tempo key through: the deck has its own tempo
+computer_keys_event	Ctrl+Char('k')	the computer keyboard: a stand-in for a MIDI keyboard, which the deck's pads already are
+learn_computer_key	Backspace	learning the computer keyboard's layout: needs that keyboard
+arranger_key	Char('#')	snap on or off: a setting of the song, kept with it; needs a keyboard or the mouse (the ruler's snap off)
+arranger_key	Char('`')	the lanes' grid: a setting of the song, kept with it; needs a keyboard or the mouse (the menu's grid list)
+arranger_key	Char('?')	the right-click menu from the keys: every item in it is a key the deck already sends
+context_menu_key	Char('?')	putting the right-click menu away: BACK (Esc) does the same
+context_menu_key	Ctrl+Char('x')	cut from the right-click menu: the menu's own items are run by its cursor and ENTER
 dispatch_event	Backspace	typing: needs the on-screen keyboard
+dispatch_event	Char('M')	MIDI learn: teaches another controller's knob, which needs that controller and a keyboard; the deck's own controls are never learned
+dispatch_event	Char('~')	an LFO on the control under the cursor: needs a keyboard; on the deck, ENTER on an LFO's row in [trk fx] opens its panel
 dispatch_event	Char('G')	scroll shortcut: the arrows reach the same place
 dispatch_event	Char('N')	alias of n: a question's NO action button sends n
 dispatch_event	Char('q')	alias of Esc: BACK does the same
-dispatch_event	Ctrl+Char('c')	quit: deliberately not on the deck
+dispatch_event	Char('\')	section jump (' and a number): needs a keyboard; on the deck the ruler's sections row braces any section (Enter) for the transport to play
 dispatch_event	Delete	typing: needs the on-screen keyboard
 dispatch_event	End	scroll shortcut: the arrows reach the same place
 dispatch_event	Home	scroll shortcut: the arrows reach the same place
 dispatch_event	PageDown	scroll shortcut: the arrows reach the same place
 dispatch_event	PageUp	scroll shortcut: the arrows reach the same place
+handle_add_browser_key	Backspace	typing a search: needs the on-screen keyboard; the deck walks the families and lists without one
+handle_add_browser_key	Char('f')	a favourite: a preference, starred from a keyboard; the deck adds from the families as they are
+handle_add_browser_key	Ctrl+Char('j')	moving while typing a search: the deck's NAVIGATE moves anyway
+handle_add_browser_key	Ctrl+Char('k')	moving while typing a search: the deck's NAVIGATE moves anyway
+handle_add_browser_key	Ctrl+Char('n')	moving while typing a search: the deck's NAVIGATE moves anyway
+handle_add_browser_key	Ctrl+Char('p')	moving while typing a search: the deck's NAVIGATE moves anyway
+handle_audio_setup_keys	Char('q')	alias of Esc: BACK does the same
+handle_audio_setup_keys	Char('O')	shortcut: NAVIGATE to the output row and ENTER open the same list
+device_picker_key	Char('q')	alias of Esc: BACK does the same
+external_keys	Char('q')	alias of Esc: BACK does the same
 handle_chop_keys	Char('q')	alias of Esc: BACK does the same
 handle_clip_view_keys	Char('0')	jump shortcut: the arrows reach the same place
 handle_clip_view_keys	Char('5')	jump shortcut: the arrows reach the same place
@@ -19,28 +43,89 @@ handle_clip_view_keys	Char('7')	jump shortcut: the arrows reach the same place
 handle_clip_view_keys	Char('8')	jump shortcut: the arrows reach the same place
 handle_clip_view_keys	Char('9')	jump shortcut: the arrows reach the same place
 handle_clip_view_keys	Char('q')	alias of Esc: BACK does the same
+handle_clip_view_keys	Char('f')	piano roll fold to the song key: a view, the deck plays and edits without it
+handle_clip_view_keys	Char('#')	piano roll snap on or off: for edges dragged with the mouse, which needs the mouse anyway; also the snap row of [settings]
+only_moves_here	Char('(')	frozen-track check for the roll's previous clip: the deck steps clips on the lanes
+only_moves_here	Char('G')	frozen-track check for the roll's go-to-bar: typing a bar needs a keyboard
+only_moves_here	Char('Z')	frozen-track check for the roll's zoom out: z and w on the deck zoom in and show the whole clip
+only_moves_here	End	frozen-track check for the roll's End: the arrows reach the same place
+only_moves_here	Home	frozen-track check for the roll's Home: the arrows reach the same place
+only_moves_here	PageDown	frozen-track check for the roll's pages: the arrows reach the same place
+only_moves_here	PageUp	frozen-track check for the roll's pages: the arrows reach the same place
+roll_nav_key	Char('(')	the roll's previous clip: the deck steps clips on the lanes, and ) reaches the next
+roll_nav_key	Char('0')	a bar typed while zoomed out: needs a keyboard; the arrows reach the same place
+roll_nav_key	Char('5')	a bar typed while zoomed out: needs a keyboard; the arrows reach the same place
+roll_nav_key	Char('6')	a bar typed while zoomed out: needs a keyboard; the arrows reach the same place
+roll_nav_key	Char('7')	a bar typed while zoomed out: needs a keyboard; the arrows reach the same place
+roll_nav_key	Char('8')	a bar typed while zoomed out: needs a keyboard; the arrows reach the same place
+roll_nav_key	Char('9')	a bar typed while zoomed out: needs a keyboard; the arrows reach the same place
+roll_nav_key	Char('G')	going to a bar: typing a bar needs a keyboard; the arrows reach the same place
+roll_nav_key	Char('Z')	the roll's zoom out: w on the deck shows the whole clip, z zooms back in
+handle_edit_mode_keys	Char('Z')	the roll's zoom out in note editing: w on the deck shows the whole clip, z zooms back in
+roll_nav_key	End	the roll's last column: the arrows reach the same place
+roll_nav_key	Home	the roll's first column: the arrows reach the same place
+roll_nav_key	PageDown	a page along the roll: the arrows reach the same place
+roll_nav_key	PageUp	a page back along the roll: the arrows reach the same place
 handle_comp_panel_keys	Char('q')	alias of Esc: BACK does the same
-handle_delay_panel_keys	Char('q')	alias of Esc: BACK does the same
+handle_lfo_panel_keys	Char('~')	alias of Esc: BACK does the same
+handle_edit_mode_keys	Char('%')	a note's chance: needs a keyboard for now; the deck has no button for it yet
 handle_file_picker_keys	Backspace	typing: needs the on-screen keyboard
 handle_file_picker_keys	Ctrl+Char('n')	typing: needs the on-screen keyboard
 handle_file_picker_keys	Ctrl+Char('p')	typing: needs the on-screen keyboard
 handle_file_picker_keys	PageDown	scroll shortcut: the arrows reach the same place
 handle_file_picker_keys	PageUp	scroll shortcut: the arrows reach the same place
 handle_fx_chain_keys	Char('q')	alias of Esc: BACK does the same
-handle_fx_panel_keys	Char('5')	jump shortcut: the arrows reach the same place
-handle_fx_panel_keys	Char('6')	jump shortcut: the arrows reach the same place
-handle_fx_panel_keys	Char('7')	jump shortcut: the arrows reach the same place
-handle_fx_panel_keys	Char('8')	jump shortcut: the arrows reach the same place
-handle_fx_panel_keys	Char('q')	alias of Esc: BACK does the same
+handle_eq_panel_keys	Char('5')	jump shortcut: the arrows reach the same place
+handle_eq_panel_keys	Char('6')	jump shortcut: the arrows reach the same place
+handle_eq_panel_keys	Char('7')	jump shortcut: the arrows reach the same place
+handle_eq_panel_keys	Char('8')	jump shortcut: the arrows reach the same place
+handle_eq_panel_keys	Char('q')	alias of Esc: BACK does the same
+handle_face_keys	Char('q')	alias of Esc: BACK does the same
+handle_inst_panel_keys	Char('q')	alias of Esc: BACK does the same
+device_keys	Char('v')	face or panel: a way of looking, kept as a preference; the deck's eight knobs turn the face's page either way
+handle_group_key	Char('G')	ungroup: needs a keyboard; on the deck, UNDO takes back a group just made
+handle_group_key	Char('f')	fold: a view of the tracks pane; the arrows reach every track unfolded
+handle_history_key	Char('G')	scroll shortcut: the arrows reach the same place
+handle_history_key	End	scroll shortcut: the arrows reach the same place
+handle_history_key	Home	scroll shortcut: the arrows reach the same place
+handle_knob_panel_keys	Char('q')	alias of Esc: BACK does the same
 handle_held_cut_keys	Char('q')	alias of Esc: BACK does the same
 handle_midi_fx_panel_keys	Char('q')	alias of Esc: BACK does the same
+handle_wingman_panel_keys	Char('q')	alias of Esc: BACK does the same
+handle_midi_fx_panel_keys	Char('G')	the Tonnetz's start-here: the start knob, turned with the deck's encoder, sets the same chord
+handle_control_search_key	Backspace	typing: needs the on-screen keyboard
+handle_control_search_key	Ctrl+Char('n')	typing: needs the on-screen keyboard
+handle_control_search_key	Ctrl+Char('p')	typing: needs the on-screen keyboard
+handle_space_search_key	Backspace	typing: needs the on-screen keyboard
+handle_space_search_key	Ctrl+Char('j')	typing: needs the on-screen keyboard
+handle_space_search_key	Ctrl+Char('k')	typing: needs the on-screen keyboard
+handle_plugin_browser_key	Backspace	typing: needs the on-screen keyboard
+handle_plugin_browser_key	Ctrl+Char('n')	typing: needs the on-screen keyboard
+handle_plugin_browser_key	Ctrl+Char('p')	typing: needs the on-screen keyboard
+handle_plugin_fx_keys	Char('q')	alias of Esc: BACK does the same
+held_keys	Char('G')	beat one guessed again in grid mode: the deck has no playground screen yet
+held_keys	Char('v')	a carried circle put down, as Enter: the deck has no playground screen yet, and a circle is carried by the pointer
+plays_on	Char('Q')	the launch quantum let through a held edit: q goes round the same five, as handle_playground_keys's
+plays_on	Char('q')	the launch quantum let through a held edit: the deck has no playground screen yet
+held_keys	Char('E')	rehearsing a link in the headphones: the deck has no playground screen yet, and the cue is a keyboard's
+handle_playground_keys	Char('Q')	the launch quantum a step back: q goes round the same five
+handle_playground_keys	Char('\')	let through for the section jump (' and a number): needs a keyboard, as dispatch_event's
+handle_playground_keys	Char('q')	the launch quantum: the deck has no playground screen yet; its click on the top line steps it
+loop_fx_keys	Char('B')	a loop's whole chain bypassed: the deck has no playground screen yet
+loop_fx_keys	Char('q')	alias of Esc: BACK does the same
+loop_fx_keys	Char('~')	refused on a loop's knobs (LFOs are a track's), said in words: nothing to send
 handle_practice_keys	Char('q')	alias of Esc: BACK does the same
 handle_prog_editor_keys	Char('q')	alias of Esc: BACK does the same
-handle_reverb_panel_keys	Char('q')	alias of Esc: BACK does the same
+handle_ruler_key	Char('=')	alias of +: the function knob's TEMPO sends +
+handle_ruler_key	Char('f')	a shortcut on the chord row: the track's own follow cell, which the deck reaches with ENTER, does the same
+handle_razor_key	Char('Z')	zoom out: the razor's line keeps itself on the lanes without it
+handle_take_key	Char('Z')	zoom out: the take lanes' cursor keeps itself on the lanes without it
+handle_sampler_keys	Char('0')	typing a tempo: needs the on-screen keyboard; h/l and H/L reach any tempo
 handle_sampler_keys	Char('5')	jump shortcut: the arrows reach the same place
 handle_sampler_keys	Char('6')	jump shortcut: the arrows reach the same place
 handle_sampler_keys	Char('7')	jump shortcut: the arrows reach the same place
 handle_sampler_keys	Char('8')	jump shortcut: the arrows reach the same place
+handle_sampler_keys	Char('9')	typing a tempo: needs the on-screen keyboard; h/l and H/L reach any tempo
 handle_sampler_keys	Char('q')	alias of Esc: BACK does the same
 handle_sequencer_keys	Char('0')	jump shortcut: the arrows reach the same place
 handle_sequencer_keys	Char('5')	jump shortcut: the arrows reach the same place
@@ -50,7 +135,6 @@ handle_sequencer_keys	Char('8')	jump shortcut: the arrows reach the same place
 handle_sequencer_keys	Char('9')	jump shortcut: the arrows reach the same place
 handle_sequencer_keys	Char('q')	alias of Esc: BACK does the same
 handle_source_keys	Char('q')	alias of Esc: BACK does the same
-handle_tape_panel_keys	Char('q')	alias of Esc: BACK does the same
 handle_tracks_keys	Char('0')	jump shortcut: the arrows reach the same place
 handle_tracks_keys	Char('5')	jump shortcut: the arrows reach the same place
 handle_tracks_keys	Char('6')	jump shortcut: the arrows reach the same place
@@ -61,6 +145,13 @@ handle_tracks_keys	Char('Z')	zoom out: the lanes follow the cursor and the brace
 handle_tracks_keys	Char('q')	quit: deliberately not on the deck
 handle_tracks_keys	Ctrl+Left	alias of Ctrl+h: a held clip's TRIM ◀ action sends that
 handle_tracks_keys	Ctrl+Right	alias of Ctrl+l: a held clip's TRIM ▶ action sends that
+handle_tracks_keys	Char('F')	freeze: needs a keyboard; a frozen track plays and mixes the same from the deck
+handle_tracks_keys	Char('B')	bounce in place: needs a keyboard; the deck's b bounces beside, the right-click menu has it too
+handle_tracks_keys	Char('S')	split a clip at the playhead: needs a keyboard for now, as the razor's t does on the tracks screen
+handle_tracks_keys	Char('I')	import a file: the list it opens is walked and chosen with the keyboard (Space+I is the same)
+handle_tracks_keys	Char('f')	the fades mode on a held audio clip: needs a keyboard, or the mouse on a clip's fade handles
+fade_mode_key	Backspace	clearing a fade: the fades mode needs a keyboard; the mouse drags a fade back to nothing
+fade_mode_key	Delete	clearing a fade, as Backspace: the fades mode needs a keyboard
 handle_transport_keys	Char('q')	alias of Esc: BACK does the same
 handle_trim_keys	Char('q')	alias of Esc: BACK does the same
 sequencer_enter_key	Char('0')	jump shortcut: the arrows reach the same place
@@ -70,3 +161,51 @@ sequencer_enter_key	Char('7')	jump shortcut: the arrows reach the same place
 sequencer_enter_key	Char('8')	jump shortcut: the arrows reach the same place
 sequencer_enter_key	Char('9')	jump shortcut: the arrows reach the same place
 sequencer_enter_key	Char('q')	alias of Esc: BACK does the same
+sequencer_view_key	Char('%')	chance's ladder: the step panel's chance knob reaches every value from the deck
+drawbar_keys	Char('0')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+drawbar_keys	Char('5')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+drawbar_keys	Char('6')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+drawbar_keys	Char('7')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+drawbar_keys	Char('8')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+drawbar_keys	Char('9')	the refusal of a drawbar past 8: nothing to reach
+organ_face_keys	Char('0')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+organ_face_keys	Char('5')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+organ_face_keys	Char('6')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+organ_face_keys	Char('7')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+organ_face_keys	Char('8')	dialling a drawbar: the deck's column knobs turn every drawbar to every position
+organ_face_keys	Char('9')	the refusal of a drawbar past 8: nothing to reach
+organ_face_keys	Char('T')	the Leslie's brake: the speed switch on the SWITCHES page turns to stop from the deck's knobs
+wavetable_mod_keys	Char('q')	alias of Esc: BACK does the same
+curve_keys	Char('#')	snap on or off while drawing an LFO: needs a keyboard; drawing works either way, on the grid by default
+curve_keys	Char('`')	the drawing grid: needs a keyboard; the default 1/16 is what most shapes want
+curve_keys	Char('q')	alias of Esc: BACK does the same
+table_keys	Char('#')	snap on or off while drawing a table's frame: needs a keyboard; drawing works either way
+table_keys	Char('`')	the frame's column count: needs a keyboard; the default 64 is what most drawing wants
+table_keys	Char('f')	fill between frames: needs a keyboard; each frame can still be drawn on its own
+table_keys	Char('q')	alias of Esc: BACK does the same
+handle_mixer_keys	Backspace	a mixer control back to its default: needs a keyboard or a double-click; turning it back reaches the same place
+handle_mixer_keys	Delete	alias of Backspace in the mixer: as above
+handle_mixer_keys	Ctrl+Char(' ')	let through to the Space menu, as the playground lets it: not a key of the mixer's own
+handle_mixer_keys	Ctrl+Char('+')	let through to the tempo, as dispatch_event's: the deck has its own tempo
+handle_mixer_keys	Ctrl+Char('-')	let through to the tempo, as dispatch_event's: the deck has its own tempo
+handle_mixer_keys	Ctrl+Char('M')	let through to MIDI learn, as dispatch_event's: needs another controller and a keyboard
+handle_mixer_keys	Ctrl+Char('~')	let through to the LFO key, as dispatch_event's: needs a keyboard
+held_mix_key	Backspace	a held mixer control back to its default: needs a keyboard or a double-click; turning it back reaches the same place
+held_mix_key	Delete	alias of Backspace on a held mixer control: as above
+keys_of	Backspace	the mixer menu's back to default: the menu's items are run by its cursor and ENTER
+automation_key	Backspace	an overridden lane played again: needs a keyboard; the transport's auto cell re-enables every lane
+automation_key	Char('#')	let through to the lanes' snap: not a key of the lane's own
+automation_key	Char('?')	let through to the menu here: not a key of the lane's own
+automation_key	Char('`')	let through to the lanes' grid: not a key of the lane's own
+automation_key	Char('q')	let through to quit: not a key of the lane's own
+automation_key	Char('Z')	let through to the lanes' zoom out: not a key of the lane's own, as the tracks pane's Z
+lane_edit_key	Backspace	an overridden lane played again: needs a keyboard; the transport's auto cell re-enables every lane
+lane_edit_key	Char('#')	let through to the lanes' snap: not a key of the lane's own
+lane_edit_key	Char('?')	let through to the menu here: not a key of the lane's own
+lane_edit_key	Char('`')	let through to the lanes' grid: not a key of the lane's own
+lane_edit_key	Char('q')	let through to quit: not a key of the lane's own
+lane_edit_key	Char('|')	a segment made a step: needs a keyboard; a bend of the same segment draws the ramp
+lane_edit_key	Char('Z')	let through to the lanes' zoom out: not a key of the lane's own, as the tracks pane's Z
+lane_picker_key	Backspace	a letter of the picker's find taken back: needs a keyboard, as the find does
+lane_picker_key	Char('N')	the picker's find back a match: needs a keyboard, as the find does
+handle_vocoder_panel_keys	Char('f')	the vocoder's hold: its hold row on the panel turns it from the deck too

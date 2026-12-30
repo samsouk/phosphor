@@ -5,7 +5,7 @@
 //! flashes.
 
 use super::*;
-use phosphor_app::timeline::TICKS_PER_BAR;
+use phosphor_app::state::bar_count_words;
 
 impl App {
     /// A key while the loop editor has the keyboard.
@@ -25,10 +25,15 @@ impl App {
                 return;
             }
         }
+        // Shift and ↑/↓ are J and K, the brace's leap by its own length.
+        let key = capital(key, Arrows::UpDown);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let times = self.nav.loop_editor.take_count();
-        let repeat = |edit: fn(&mut crate::state::LoopEditor)| {
-            move |l: &mut crate::state::LoopEditor| (0..times).for_each(|_| edit(l))
+        type Edit = fn(&mut crate::state::LoopEditor, &phosphor_core::tempo_map::TempoMap);
+        let repeat = |edit: Edit| {
+            move |l: &mut crate::state::LoopEditor, map: &phosphor_core::tempo_map::TempoMap| {
+                (0..times).for_each(|_| edit(l, map))
+            }
         };
         match key.code {
             KeyCode::Esc => {
@@ -41,12 +46,12 @@ impl App {
                 self.sync_loop_to_transport();
                 self.log_transport_state();
             }
-            KeyCode::Char('h') | KeyCode::Left if shift => self.edit_loop_range(repeat(|l| l.move_end_left())),
-            KeyCode::Char('l') | KeyCode::Right if shift => self.edit_loop_range(repeat(|l| l.move_end_right())),
-            KeyCode::Char('h') | KeyCode::Left => self.edit_loop_range(repeat(|l| l.move_start_left())),
-            KeyCode::Char('l') | KeyCode::Right => self.edit_loop_range(repeat(|l| l.move_start_right())),
-            KeyCode::Char('H') => self.edit_loop_range(repeat(|l| l.move_end_left())),
-            KeyCode::Char('L') => self.edit_loop_range(repeat(|l| l.move_end_right())),
+            KeyCode::Char('h') | KeyCode::Left if shift => self.edit_loop_range(repeat(|l, m| l.move_end_left(m))),
+            KeyCode::Char('l') | KeyCode::Right if shift => self.edit_loop_range(repeat(|l, m| l.move_end_right(m))),
+            KeyCode::Char('h') | KeyCode::Left => self.edit_loop_range(repeat(|l, m| l.move_start_left(m))),
+            KeyCode::Char('l') | KeyCode::Right => self.edit_loop_range(repeat(|l, m| l.move_start_right(m))),
+            KeyCode::Char('H') => self.edit_loop_range(repeat(|l, m| l.move_end_left(m))),
+            KeyCode::Char('L') => self.edit_loop_range(repeat(|l, m| l.move_end_right(m))),
             // The brace is the cursor: j/k walk it along the song by one grid
             // step, J/K leap it by its own length.
             KeyCode::Char('j') | KeyCode::Down => self.slide_loop_brace(true, false, times),
@@ -61,8 +66,8 @@ impl App {
             KeyCode::Char('a') => self.brace_to_song(),
             KeyCode::Char('z') => {
                 let (start, end) = (self.nav.loop_editor.start, self.nav.loop_editor.end);
-                self.nav.timeline.fit(start, end);
-                self.flash(format!("lanes show {}", bars_words(self.nav.timeline.bars)));
+                self.nav.timeline.fit(start, end, &self.nav.tempo);
+                self.flash(format!("lanes show {}", bar_count_words(self.nav.timeline.bars)));
             }
             KeyCode::Char('g') => {
                 self.nav.loop_editor.cycle_step();
@@ -76,7 +81,7 @@ impl App {
                 return;
             }
         }
-        dbg::system(&format!("loop range: {}", self.nav.loop_editor.display()));
+        dbg::system(&format!("loop range: {}", self.nav.loop_editor.display(&self.nav.tempo)));
     }
 
     /// `z`/`Z` in the tracks pane: the lanes one zoom level closer or
@@ -84,11 +89,11 @@ impl App {
     pub(crate) fn zoom_lanes(&mut self, closer: bool) {
         let anchor = self.nav.zoom_anchor();
         if closer {
-            self.nav.timeline.zoom_in(anchor);
+            self.nav.timeline.zoom_in(anchor, &self.nav.tempo);
         } else {
-            self.nav.timeline.zoom_out(anchor);
+            self.nav.timeline.zoom_out(anchor, &self.nav.tempo);
         }
-        self.flash(format!("lanes show {}", bars_words(self.nav.timeline.bars)));
+        self.flash(format!("lanes show {}", bar_count_words(self.nav.timeline.bars)));
     }
 
     /// `c`: the brace around a clip on the track under the cursor — the one
@@ -110,27 +115,21 @@ impl App {
             self.flash("no clip on this track \u{00b7} j/k in the tracks pane picks one");
             return;
         };
-        self.edit_loop_range(|l| l.set_region(start, end));
-        self.flash(format!("brace on the clip \u{00b7} {}", self.nav.loop_editor.length_words()));
+        self.edit_loop_range(|l, _| l.set_region(start, end));
+        self.flash(format!("brace on the clip \u{00b7} {}", self.nav.loop_editor.length_words(&self.nav.tempo)));
     }
 
-    /// `a`: the brace around the whole song, from the top to the end of the
-    /// last clip on any track, out to its bar line.
+    /// `a`: the brace around the whole song, from the top to where it ends
+    /// — the end mark, else the end of its music — out to its bar line.
     fn brace_to_song(&mut self) {
-        let end = self
-            .nav
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter())
-            .map(|c| c.start_tick + c.length_ticks)
-            .max();
+        let end = phosphor_app::timeline::arranged_end(&self.nav.tracks, &self.nav.tempo);
         let Some(end) = end.filter(|&e| e > 0) else {
-            self.flash("no clips yet \u{00b7} nothing to brace");
+            self.flash("no music yet \u{00b7} nothing to brace");
             return;
         };
-        let end = (end + TICKS_PER_BAR - 1) / TICKS_PER_BAR * TICKS_PER_BAR;
-        self.edit_loop_range(|l| l.set_region(0, end));
-        self.flash(format!("brace on the whole song \u{00b7} {}", self.nav.loop_editor.length_words()));
+        let end = self.nav.tempo.bar_at_or_after(end);
+        self.edit_loop_range(|l, _| l.set_region(0, end));
+        self.flash(format!("brace on the whole song \u{00b7} {}", self.nav.loop_editor.length_words(&self.nav.tempo)));
     }
 
     /// `y` in the loop editor: lift what is between the markers.
@@ -141,21 +140,24 @@ impl App {
             self.flash("nothing between the markers");
             return;
         }
-        let notes = section.note_count();
         let tracks = section.tracks.len();
+        let cargo = cargo_words(&section);
         self.nav.section_clip = Some(section);
         self.flash(format!(
-            "{} lifted \u{00b7} {notes} note{} on {tracks} track{} \u{00b7} p drops it at the brace",
-            self.nav.loop_editor.length_words(),
-            if notes == 1 { "" } else { "s" },
+            "{} lifted \u{00b7} {cargo} on {tracks} track{} \u{00b7} p drops it at the brace",
+            self.nav.loop_editor.length_words(&self.nav.tempo),
             if tracks == 1 { "" } else { "s" },
         ));
+        self.copied(Cut::Key('x'));
     }
 
     /// `x` in the loop editor: lift and remove — one undo step across
     /// every track it touches.
     pub(crate) fn cut_loop_section(&mut self) {
         let (start, end) = (self.nav.loop_editor.start, self.nav.loop_editor.end);
+        if self.refuse_if_frozen_music((start, end), None) {
+            return;
+        }
         let section = self.nav.yank_section(start, end);
         if section.is_empty() {
             self.flash("nothing between the markers");
@@ -163,15 +165,14 @@ impl App {
         }
         let before = self.nav.undo_checkpoint(crate::state::undo::UndoScope::Song);
         let counts = self.clip_counts();
+        let chords = self.nav.chords.clone();
         let touched = self.nav.remove_section(start, end);
         self.resync_touched(&touched, &counts);
-        let notes = section.note_count();
+        self.resync_chords(&chords);
+        let cargo = cargo_words(&section);
         self.nav.section_clip = Some(section);
         self.nav.commit_undo(before, "cut section");
-        self.flash(format!(
-            "section cut \u{00b7} {notes} note{} lifted \u{00b7} u puts them back",
-            if notes == 1 { "" } else { "s" },
-        ));
+        self.flash(format!("section cut \u{00b7} {cargo} lifted \u{00b7} u puts them back"));
     }
 
     /// `p` in the loop editor: drop the lifted section at the brace —
@@ -184,13 +185,18 @@ impl App {
             self.flash("nothing lifted \u{00b7} y or x between the markers first");
             return;
         };
+        let at = self.nav.loop_editor.start;
+        if self.refuse_if_frozen_music((at, at + section.len_ticks * i64::from(times)), Some(&section)) {
+            return;
+        }
         let before = self.nav.undo_checkpoint(crate::state::undo::UndoScope::Song);
         let counts = self.clip_counts();
+        let chords = self.nav.chords.clone();
         let mut touched: Vec<usize> = Vec::new();
         for _ in 0..times {
             let at = self.nav.loop_editor.start;
             let landed = self.nav.paste_section(&section, at, replace);
-            if landed.is_empty() {
+            if landed.is_empty() && section.chords.is_empty() && section.lanes.is_empty() {
                 break;
             }
             for track_idx in landed {
@@ -203,11 +209,12 @@ impl App {
             let (s, e) = (self.nav.loop_editor.start, self.nav.loop_editor.end);
             self.nav.loop_editor.set_region(s + len, e + len);
         }
-        if touched.is_empty() {
+        if touched.is_empty() && self.nav.chords == chords && section.lanes.is_empty() {
             self.flash("the lifted tracks are gone");
             return;
         }
         self.resync_touched(&touched, &counts);
+        self.resync_chords(&chords);
         self.nav.commit_undo(before, "paste section");
         self.sync_loop_to_transport();
         let copies = if times == 1 { String::new() } else { format!("{times} copies ") };
@@ -221,13 +228,18 @@ impl App {
     /// by its own length (J/K) — the brace is the cursor, this is how it
     /// walks the song.
     pub(crate) fn slide_loop_brace(&mut self, forward: bool, whole_region: bool, times: u32) {
-        let step = if whole_region {
-            self.nav.loop_editor.len_ticks()
-        } else {
-            self.nav.loop_editor.step.ticks()
-        };
-        let delta = if forward { step } else { -step } * i64::from(times);
         let (s, e) = (self.nav.loop_editor.start, self.nav.loop_editor.end);
+        let delta = if whole_region {
+            let len = self.nav.loop_editor.len_ticks();
+            (if forward { len } else { -len }) * i64::from(times)
+        } else {
+            // Grid steps are walked one at a time: a bar in 7/8 and a bar
+            // in 4/4 are not the same distance.
+            let step = self.nav.loop_editor.step;
+            let map = &self.nav.tempo;
+            let to = (0..times).fold(s, |at, _| if forward { step.after(map, at) } else { step.before(map, at) });
+            to - s
+        };
         // Backwards past the top stops at the top rather than refusing.
         let delta = delta.max(-s);
         if delta == 0 {
@@ -245,19 +257,36 @@ impl App {
 
     /// How many clips each track holds now — what the audio side has, for
     /// [`App::resync_track_clips_to_audio`] after an edit.
-    fn clip_counts(&self) -> Vec<usize> {
+    pub(crate) fn clip_counts(&self) -> Vec<usize> {
         self.nav.tracks.iter().map(|t| t.clips.len()).collect()
     }
 
-    fn resync_touched(&mut self, touched: &[usize], counts: &[usize]) {
+    /// Send each touched track's clips to the audio side again, and keep
+    /// the selection on a clip that still exists — an arranging move can
+    /// take emptied clips away.
+    pub(crate) fn resync_touched(&mut self, touched: &[usize], counts: &[usize]) {
         for &track_idx in touched {
             let audio_count = counts.get(track_idx).copied().unwrap_or(0);
+            self.nav.clamp_clip_selection(track_idx);
             self.resync_track_clips_to_audio(track_idx, audio_count);
         }
+        self.nav.sync_clip_view_target();
     }
 }
 
-/// "1 bar", "16 bars".
-fn bars_words(bars: i64) -> String {
-    format!("{bars} bar{}", if bars == 1 { "" } else { "s" })
+/// What a lifted section holds, in words: its notes, and its recordings
+/// when it has any.
+fn cargo_words(section: &crate::state::SectionClipboard) -> String {
+    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let mut words = match section.recording_count() {
+        0 => plural(section.note_count(), "note"),
+        r => format!("{}, {}", plural(section.note_count(), "note"), plural(r, "recording")),
+    };
+    if !section.chords.is_empty() {
+        words = format!("{words}, {}", plural(section.chords.len(), "chord"));
+    }
+    if section.moving_lanes() > 0 {
+        words = format!("{words}, {}", plural(section.moving_lanes(), "lane"));
+    }
+    words
 }

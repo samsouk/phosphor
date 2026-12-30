@@ -36,6 +36,8 @@
 //! * Directories first, then files, each half alphabetical and
 //!   case-insensitive — `Drums` and `drums` sit together where a player
 //!   looks for them rather than in two blocks either side of `Zither`.
+//!   On the project pickers a song's own `<song>.versions` folder comes
+//!   last of all, labelled — see [`Entry::older_saves`].
 //! * Dot-prefixed names are skipped. They are the platform's business.
 //! * Files are filtered by what the picker is *for* — see
 //!   [`PickerPurpose::shows`] — but **directories are always shown**, so
@@ -61,144 +63,7 @@
 
 use std::path::{Path, PathBuf};
 
-// ── What the picker is for ──
-
-/// What the picker's answer is for.
-///
-/// One picker, two jobs, and the difference is in the type rather than in a
-/// second modal that would drift out of step with the first — the same
-/// shape [`InstrumentPick`](super::InstrumentPick) uses for the instrument
-/// menu's two answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PickerPurpose {
-    /// Space+O: the answer is a session to open.
-    #[default]
-    OpenSession,
-    /// `a` on the sampler: the answer is a sound for the pad under the
-    /// caret.
-    LoadSample,
-    /// `C` on the sampler: the answer is a recording to chop across the
-    /// keys. Same files, same folder as a sound for a pad — only what the
-    /// answer is for differs.
-    ChopSample,
-    /// Space+S, and Ctrl+S on a session that has never been saved: the
-    /// answer is a folder and a name to write into it.
-    SaveSession,
-}
-
-impl PickerPurpose {
-    /// The extension a file has to carry to be worth showing.
-    #[must_use]
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::OpenSession | Self::SaveSession => crate::paths::SESSION_EXT,
-            Self::LoadSample | Self::ChopSample => "wav",
-        }
-    }
-
-    /// Whether this purpose is about a session rather than a sound.
-    ///
-    /// Which of the two folders the picker is remembered in hangs off this:
-    /// opening and saving share a folder — that is the point of them — and
-    /// the sampler keeps its own.
-    #[must_use]
-    pub const fn is_session(self) -> bool {
-        matches!(self, Self::OpenSession | Self::SaveSession)
-    }
-
-    /// Whether typing goes into a name rather than into the filter.
-    #[must_use]
-    pub const fn names_a_file(self) -> bool {
-        matches!(self, Self::SaveSession)
-    }
-
-    /// Whether a file of this name is one of ours.
-    ///
-    /// Case-insensitive, because a WAV exported by another application is
-    /// as likely to be `KICK.WAV` as `kick.wav`, and a kit that is invisible
-    /// for that reason reads as a picker that cannot see the folder.
-    #[must_use]
-    pub fn shows(self, name: &str) -> bool {
-        Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(self.extension()))
-    }
-
-    /// What the title bar of the picker says it is for.
-    #[must_use]
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::OpenSession => "open project",
-            Self::LoadSample => "load sample",
-            Self::ChopSample => "chop a recording",
-            Self::SaveSession => "save project",
-        }
-    }
-
-    /// What an empty folder says. Not "no files": a player who has arrived
-    /// here has a next move, and this is the line that names it.
-    #[must_use]
-    pub const fn empty_words(self) -> &'static str {
-        match self {
-            Self::OpenSession => "no projects yet \u{00b7} ctrl+s saves your first one here",
-            Self::LoadSample | Self::ChopSample => {
-                "drop .wav files in this folder, or press / to type a path"
-            }
-            // An empty folder is a perfectly good place to save into, so
-            // this says that rather than reading as a dead end.
-            Self::SaveSession => "nothing here yet \u{00b7} a name still saves into this folder",
-        }
-    }
-
-    /// The footer of the box, for a picker with something typed into it or
-    /// nothing.
-    ///
-    /// Two states and two lines, because the keys genuinely change: on the
-    /// open pickers the letters stop walking the list once a filter exists,
-    /// and on the save picker Enter stops meaning "go in" once a name does.
-    /// Here rather than in the renderer because these are the same facts the
-    /// key handler branches on — see [`FilePicker::list_owns_letters`] — and
-    /// a footer that says one thing while the keys do another is worse than
-    /// no footer at all.
-    #[must_use]
-    pub const fn footer(self, typed: bool) -> &'static [(&'static str, &'static str)] {
-        match (self, typed) {
-            // `\u{2190}` rather than `bksp` for the walk upwards: both do it,
-            // and this line has sixty columns to say six things in. The
-            // arrow is the one that costs three characters instead of six.
-            (Self::SaveSession, false) => &[
-                ("\u{2191}\u{2193}", " move  "),
-                ("enter", " go in  "),
-                ("\u{2190}", " up  "),
-                ("type", " name  "),
-                ("/", " path  "),
-                ("esc", " cancel"),
-            ],
-            (Self::SaveSession, true) => &[
-                ("\u{2191}\u{2193}", " move  "),
-                ("enter", " save  "),
-                ("bksp", " edit  "),
-                ("/", " path  "),
-                ("esc", " cancel"),
-            ],
-            (_, false) => &[
-                ("j/k", " move  "),
-                ("enter", " open  "),
-                ("h", " up  "),
-                ("type", " find  "),
-                ("/", " path  "),
-                ("esc", " close"),
-            ],
-            (_, true) => &[
-                ("\u{2191}\u{2193}", " move  "),
-                ("enter", " open  "),
-                ("bksp", " widen  "),
-                ("/", " path  "),
-                ("esc", " close"),
-            ],
-        }
-    }
-}
+use super::PickerPurpose;
 
 // ── One row ──
 
@@ -215,6 +80,11 @@ pub struct Entry {
     /// folder — the session's own takes directory. Drawn with a word beside
     /// it, because a row that is not where it appears to be needs one.
     pub pinned: bool,
+    /// A song's own saved versions — `neon.versions` beside `neon.phos` —
+    /// listed to open a project: sorted after the songs and drawn with
+    /// words, because opening one goes back to an older save, and a folder
+    /// that sorted first put a habitual Enter, Enter, `y` there.
+    pub older_saves: bool,
 }
 
 impl Entry {
@@ -224,7 +94,7 @@ impl Entry {
         let name = path
             .file_name()
             .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        Self { name, path, is_dir: true, pinned }
+        Self { name, path, is_dir: true, pinned, older_saves: false }
     }
 }
 
@@ -259,24 +129,29 @@ pub fn read_dir_sorted(dir: &Path, purpose: PickerPurpose) -> std::io::Result<Ve
         // session came to be saved inside another session's samples folder.
         // It stays visible in the sample picker, which is how a player
         // reaches the takes it holds.
-        if is_dir && purpose.is_session() && is_sidecar_dir(dir, &name) {
+        if is_dir && purpose.is_session() && is_sidecar_dir(dir, &name, ".samples") {
             continue;
         }
-        entries.push(Entry { name, path, is_dir, pinned: false });
+        let older_saves = is_dir && purpose.is_session() && is_sidecar_dir(dir, &name, crate::versions::SUFFIX);
+        entries.push(Entry { name, path, is_dir, pinned: false, older_saves });
     }
     // Cached keys: a sort calls its comparator many times per element, and
     // lower-casing a name inside one would build the same string over and
-    // over. `!is_dir` sorts false before true, which puts folders first.
-    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+    // over. Folders first, then files, then a song's saved versions — the
+    // song before its older saves, always.
+    entries.sort_by_cached_key(|entry| {
+        let rank = if entry.older_saves { 2 } else { u8::from(!entry.is_dir) };
+        (rank, entry.name.to_lowercase())
+    });
     Ok(entries)
 }
 
-/// Whether `name` is a session's own `.samples` sidecar living beside it —
-/// `918.samples` next to `918.phos`. Precise on purpose: a folder a player
-/// happened to call `drum.samples` with no `drum.phos` beside it is theirs,
-/// and stays listed.
-fn is_sidecar_dir(parent: &Path, name: &str) -> bool {
-    name.strip_suffix(".samples").is_some_and(|stem| {
+/// Whether `name` is one of a session's own folders living beside it —
+/// `918.samples` or `918.versions` next to `918.phos`, by `suffix`. Precise
+/// on purpose: a folder a player happened to call `drum.samples` with no
+/// `drum.phos` beside it is theirs, and stays listed as any folder is.
+fn is_sidecar_dir(parent: &Path, name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix).is_some_and(|stem| {
         parent.join(stem).with_extension(crate::paths::SESSION_EXT).exists()
     })
 }
@@ -371,6 +246,15 @@ pub struct FilePicker {
     pub unreadable: bool,
     /// How many rows of the list fit, set from the terminal each frame.
     page_rows: usize,
+    /// The list starts with a row of its own, ahead of the folder's
+    /// entries: the export picker's "▶ export here as …", which is not a
+    /// file or a folder but the answer itself — this folder, the name in
+    /// the line. Row 0 is that row; entry `n` is row `n + 1`.
+    pub here_row: bool,
+    /// An export of stems, and how many files it writes: the name is then
+    /// a folder's, `jam stems/`, and the line says so rather than
+    /// `jam.wav`. Set by the export panel after [`Self::show`].
+    pub stems: Option<usize>,
 }
 
 impl Default for FilePicker {
@@ -394,6 +278,8 @@ impl FilePicker {
             name_suggested: false,
             unreadable: false,
             page_rows: 12,
+            here_row: false,
+            stems: None,
         }
     }
 
@@ -413,6 +299,7 @@ impl FilePicker {
         // starts from nothing rather than from a name somebody abandoned.
         self.name.clear();
         self.name_suggested = false;
+        self.stems = None;
         self.read();
         if let Some(pinned) = pinned.filter(|p| p.is_dir()) {
             self.entries.insert(0, Entry::dir(tidy(pinned), true));
@@ -474,6 +361,11 @@ impl FilePicker {
                 self.unreadable = true;
             }
         }
+        // The export picker's answer is a folder and a name, and the name is
+        // already in the line: the cursor opens on the row that takes it, so
+        // Enter is "here" and a folder is one move down. See
+        // [`FilePicker::here_row`].
+        self.here_row = matches!(self.purpose, PickerPurpose::Export(_));
     }
 
     // ── The list ──
@@ -492,15 +384,42 @@ impl FilePicker {
         self.matching().collect()
     }
 
+    /// The folder's entries the filter leaves — not counting the here row,
+    /// so an empty or unreadable folder still says so.
     #[must_use]
     pub fn visible_count(&self) -> usize {
         self.matching().count()
     }
 
-    /// The row the cursor is standing on.
+    /// Rows ahead of the entries: the here row, when there is one.
+    fn head(&self) -> usize {
+        usize::from(self.here_row)
+    }
+
+    /// Every row the cursor can stand on, the here row included.
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        self.head() + self.visible_count()
+    }
+
+    /// The entry the cursor is standing on; `None` on the here row.
     #[must_use]
     pub fn selected(&self) -> Option<&Entry> {
-        self.matching().nth(self.cursor)
+        let index = self.cursor.checked_sub(self.head())?;
+        self.matching().nth(index)
+    }
+
+    /// Whether the cursor is on the here row.
+    #[must_use]
+    pub fn on_here(&self) -> bool {
+        self.here_row && self.cursor == 0
+    }
+
+    /// Put the cursor back on the here row.
+    pub fn to_here(&mut self) {
+        if self.here_row {
+            self.to_end(false);
+        }
     }
 
     /// Put the cursor on the visible row whose file name is `name`, if it is
@@ -510,14 +429,14 @@ impl FilePicker {
     pub fn focus_named(&mut self, name: &str) {
         let row = self.matching().position(|e| e.name == name);
         if let Some(row) = row {
-            self.cursor = row;
+            self.cursor = row + self.head();
         }
     }
 
     /// Walk the list, stopping at both ends: a cursor that wraps round is a
     /// cursor that opens the wrong file on a long list.
     pub fn move_cursor(&mut self, delta: i32) {
-        let count = self.visible_count();
+        let count = self.row_count();
         if count == 0 {
             self.cursor = 0;
             self.scroll = 0;
@@ -529,7 +448,7 @@ impl FilePicker {
 
     /// `g` and `G`: the ends of the list.
     pub fn to_end(&mut self, bottom: bool) {
-        self.cursor = if bottom { self.visible_count().saturating_sub(1) } else { 0 };
+        self.cursor = if bottom { self.row_count().saturating_sub(1) } else { 0 };
         self.follow_cursor();
     }
 
@@ -678,6 +597,9 @@ impl FilePicker {
             .file_stem()
             .map_or_else(|| entry.name.clone(), |s| s.to_string_lossy().into_owned());
         self.name = stem;
+        // Taken on purpose, so typed: the first key edits it rather than
+        // clearing it as an offer would be.
+        self.name_suggested = false;
         true
     }
 
@@ -693,23 +615,41 @@ impl FilePicker {
         if name.is_empty() {
             return None;
         }
-        Some(crate::paths::with_session_extension(self.dir.join(name)))
+        Some(self.purpose.file_named(self.dir.join(name)))
     }
 
-    /// The `.phos` drawn dim after the cursor on the name line, or nothing
-    /// when what has been typed already carries it — so the line never reads
-    /// `jam.phos.phos` while saving `jam.phos`.
+    /// What Enter would add to the name on the line, drawn dim after the
+    /// cursor: the `.phos` it will get, nothing when it already has it — so
+    /// the line never reads `jam.phos.phos` while saving `jam.phos` — and,
+    /// when the name's own ending is swapped (`song.mp3` exported as a WAV),
+    /// the whole name that will be written, so the line never promises one
+    /// file and writes another. The same rule the write uses:
+    /// [`PickerPurpose::file_named`].
     #[must_use]
-    pub fn name_suffix(&self) -> &'static str {
-        if crate::paths::is_session_file(Path::new(self.name.trim())) {
-            return "";
+    pub fn name_suffix(&self) -> String {
+        let typed = self.name.trim();
+        // Stems: the folder the export makes of the name — the next free
+        // one when that is taken — and how many files go in it.
+        if let Some(files) = self.stems {
+            let folder = crate::export::stems::folder_for(&self.dir, typed);
+            let folder = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let sep = std::path::MAIN_SEPARATOR;
+            return match folder.strip_prefix(typed) {
+                Some(rest) => format!("{rest}{sep} ({files} files)"),
+                None => format!(" \u{2192} {folder}{sep} ({files} files)"),
+            };
         }
-        crate::paths::SESSION_DOT_EXT
+        let written = self.purpose.file_named(PathBuf::from(typed));
+        let written = written.to_string_lossy();
+        match written.strip_prefix(typed) {
+            Some(rest) => rest.to_string(),
+            None => format!(" \u{2192} {written}"),
+        }
     }
 
     /// The cursor after the list under it changed length.
     fn after_filter(&mut self) {
-        self.cursor = self.cursor.min(self.visible_count().saturating_sub(1));
+        self.cursor = self.cursor.min(self.row_count().saturating_sub(1));
         self.follow_cursor();
     }
 
@@ -734,7 +674,7 @@ impl FilePicker {
         } else if self.cursor >= self.scroll + rows {
             self.scroll = self.cursor + 1 - rows;
         }
-        self.scroll = self.scroll.min(self.visible_count().saturating_sub(rows));
+        self.scroll = self.scroll.min(self.row_count().saturating_sub(rows));
     }
 
     // ── What the box says ──
@@ -779,6 +719,17 @@ pub fn elide_left(text: &str, width: usize) -> String {
     }
     let skip = length - (width - 1).max(1);
     format!("\u{2026}{}", text.chars().skip(skip).collect::<String>())
+}
+
+/// `text` cut from the *right* to `width` characters, marked where it was:
+/// a name or a sentence reads from its start, where [`elide_left`]'s path
+/// reads from its end.
+#[must_use]
+pub fn elide_right(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    text.chars().take(width.saturating_sub(1)).chain(['\u{2026}']).collect()
 }
 
 /// An absolute path with no trailing separator and no `.` in the middle of

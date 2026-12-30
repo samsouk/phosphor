@@ -28,7 +28,7 @@
 //!
 //! Everything that changes a pad still goes through
 //! [`super::sampler_ops`]'s rule: state, then the undo step, then
-//! [`App::sync_sampler_pad`]. A landed take is one step, and the step
+//! [`App::sync_sampler_pads`]. A landed take is one step, and the step
 //! holds the only other reference to the audio, which is what the buffer
 //! lifetime contract requires of anything that can be undone.
 
@@ -69,9 +69,10 @@ impl App {
         self.nav.instrument_modal.open_for_pad(track_idx, pad, current);
     }
 
-    /// Enter on that picker: the track starts playing the instrument, and
-    /// every key played is a performance waiting to be recorded.
-    pub(crate) fn enter_sampler_source(&mut self, pick: InstrumentPick, instrument: InstrumentType) {
+    /// Enter on that picker: the track starts playing the instrument — on
+    /// the factory sound at `patch` when one was chosen, a kit or a patch —
+    /// and every key played is a performance waiting to be recorded.
+    pub(crate) fn enter_sampler_source(&mut self, pick: InstrumentPick, instrument: InstrumentType, patch: Option<usize>) {
         let InstrumentPick::PadSource { track_idx, pad } = pick else { return };
         if self.nav.tracks.get(track_idx).and_then(|t| t.sampler.as_ref()).is_none() {
             return;
@@ -116,12 +117,16 @@ impl App {
                 self.flash(phosphor_app::sampler::SamplerState::no_zone_message());
                 return;
             };
+            // A sound chosen by name is that sound — unless the pad's panel
+            // is already that sound, tweaked, which it keeps.
             let keep = state
                 .source
                 .as_ref()
                 .filter(|s| s.instrument == instrument)
+                .filter(|s| patch.is_none() || phosphor_app::factory::index_of(instrument, &s.params) == patch)
                 .map(|s| s.params.clone());
-            let params = keep.unwrap_or_else(|| phosphor_app::preset::defaults(instrument));
+            let chosen = || patch.and_then(|p| phosphor_app::factory::sound(instrument, p)).map(|s| s.params);
+            let params = keep.or_else(chosen).unwrap_or_else(|| phosphor_app::preset::defaults(instrument));
             state.source = Some(PadSource { instrument, params: params.clone() });
             (params, state.take)
         };
@@ -403,7 +408,7 @@ impl App {
             TakeCapture::bars(
                 phosphor_midi::clock::now_micros(),
                 self.engine.transport.position_ticks(),
-                tempo,
+                &self.nav.tempo,
                 rate,
             )
         } else {
@@ -441,14 +446,17 @@ impl App {
         // A take is rendered through the track's own MIDI devices, because
         // that is what the player was listening to while they played it —
         // and a phrase is baked through the same rack for the same reason.
-        let Some(rack) = self.nav.tracks.get(track_idx).map(|t| t.midi_fx.clone()) else {
+        let Some((rack, follow)) = self.nav.tracks.get(track_idx).map(|t| (t.midi_fx.clone(), t.engine_follow())) else {
             return;
         };
+        let chords = Arc::clone(&self.nav.chord_map);
+        let at = self.engine.transport.position_ticks();
+        let rack = render::Rack { fx: &rack, follow, chords: &chords, at };
         if kind == TakeKind::Phrase {
-            self.land_phrase(track_idx, &plan, &rack, PadSource { instrument, params });
+            self.land_phrase(track_idx, &plan, rack, PadSource { instrument, params });
             return;
         }
-        let take = render::render_take(&plan, &rack, instrument, &params);
+        let take = render::render_take(&plan, rack, instrument, &params);
 
         let before = self.nav.undo_checkpoint(UndoScope::Sampler { track_idx });
         let Some(sampler) =
@@ -508,7 +516,7 @@ impl App {
         &mut self,
         track_idx: usize,
         plan: &TakePlan,
-        rack: &[phosphor_app::state::MidiFxInstance],
+        rack: render::Rack<'_>,
         source: PadSource,
     ) {
         let phrase = render::render_phrase(plan, rack);

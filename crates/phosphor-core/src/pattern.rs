@@ -254,14 +254,17 @@ impl SwitchQuant {
     /// quantization may happen.
     ///
     /// `pattern_ticks` is the length of the pattern that is playing — the
-    /// grid `PatternEnd` counts in. A tick that is already on the grid is
-    /// itself the answer, so a switch queued exactly on a bar line takes
-    /// effect on that bar line rather than the next.
+    /// grid `PatternEnd` counts in. `bars` is the song's tempo map: a switch
+    /// queued for the next bar lands on the song's next bar line, a bar of
+    /// 7/8 in a 7/8 section, as a clip launched on the bar would. A tick
+    /// that is already on the grid is itself the answer, so a switch queued
+    /// exactly on a bar line takes effect on that bar line rather than the
+    /// next.
     #[must_use]
-    pub fn boundary(self, now: i64, pattern_ticks: i64) -> i64 {
+    pub fn boundary(self, now: i64, pattern_ticks: i64, bars: &crate::tempo_map::TempoMap) -> i64 {
         let grid = match self {
             Self::PatternEnd => pattern_ticks,
-            Self::Bar => crate::transport::Transport::PPQ * 4,
+            Self::Bar => return bars.bar_at_or_after(now),
             Self::Beat => crate::transport::Transport::PPQ,
             Self::Immediate => return now,
         };
@@ -295,8 +298,9 @@ pub enum Mode {
     Locrian,
 }
 
-/// The major scale, which every mode here is a rotation of.
-const IONIAN: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+// The major scale, which every mode here is a rotation of — from the
+// application's one scale table.
+use crate::chord_vocab::scales::IONIAN;
 
 /// Triad quality on each degree of the major scale. Every other mode reads
 /// this table at an offset — that is what a mode *is*.
@@ -400,10 +404,10 @@ impl Mode {
     #[must_use]
     pub fn scale(self) -> Option<[i32; 7]> {
         let rot = self.rotation()?;
-        let base = IONIAN[rot];
+        let base = i32::from(IONIAN[rot]);
         let mut out = [0; 7];
         for (i, slot) in out.iter_mut().enumerate() {
-            *slot = (IONIAN[(i + rot) % 7] - base).rem_euclid(12);
+            *slot = (i32::from(IONIAN[(i + rot) % 7]) - base).rem_euclid(12);
         }
         Some(out)
     }
@@ -724,10 +728,10 @@ pub fn chord_notes(
 /// One cell of the grid.
 ///
 /// Nine bytes, laid out so that the whole pattern is a plain block of memory
-/// that can be memcpy'd to the audio thread. `reserved` is room for the two
-/// per-step features that are already designed and not yet built —
-/// probability and ratchets — so that adding them later is not a change to
-/// the size of anything.
+/// that can be memcpy'd to the audio thread. `reserved` is room for the
+/// per-step feature that is designed and not yet built — ratchets — so that
+/// adding it later is not a change to the size of anything; chance took the
+/// other byte that was set aside for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     /// Whether this step fires.
@@ -748,8 +752,11 @@ pub struct Step {
     pub accent: bool,
     /// Gate length as a percentage of the step, or [`Step::TIE`].
     pub gate: u8,
-    /// Probability and ratchets, when they arrive.
-    pub reserved: [u8; 2],
+    /// The percent chance the step fires each time it comes round — see
+    /// [`crate::chance`]. A chord step throws once for all its notes.
+    pub chance: u8,
+    /// Ratchets, when they arrive.
+    pub reserved: [u8; 1],
 }
 
 impl Step {
@@ -773,7 +780,7 @@ impl Step {
     /// because it composes with all of them.
     pub const ROOT_BELOW: u8 = 0b0000_0100;
 
-    /// A step that is off, at middle C, one note, half gate.
+    /// A step that is off, at middle C, one note, half gate, sure to play.
     #[must_use]
     pub const fn silent() -> Self {
         Self {
@@ -784,7 +791,8 @@ impl Step {
             voicing: 0,
             accent: false,
             gate: 50,
-            reserved: [0; 2],
+            chance: crate::chance::ALWAYS,
+            reserved: [0; 1],
         }
     }
 
@@ -1087,17 +1095,27 @@ pub struct PatternEvent {
     pub status: u8,
     pub data1: u8,
     pub data2: u8,
+    /// The chance of the step a note-on came from, for a bounce to write
+    /// onto the clip's notes. Playback has already thrown the dice by the
+    /// time an event exists — see [`generate`].
+    pub chance: u8,
 }
 
 impl PatternEvent {
     #[must_use]
     pub const fn note_on(tick: i64, note: u8, velocity: u8) -> Self {
-        Self { tick, status: 0x90, data1: note, data2: velocity }
+        Self { tick, status: 0x90, data1: note, data2: velocity, chance: crate::chance::ALWAYS }
     }
 
     #[must_use]
     pub const fn note_off(tick: i64, note: u8) -> Self {
-        Self { tick, status: 0x80, data1: note, data2: 0 }
+        Self { tick, status: 0x80, data1: note, data2: 0, chance: crate::chance::ALWAYS }
+    }
+
+    /// This event as a clip holds it, chance and all.
+    #[must_use]
+    pub const fn to_clip_event(self) -> crate::clip::ClipEvent {
+        crate::clip::ClipEvent { tick: self.tick, status: self.status, data1: self.data1, data2: self.data2, chance: self.chance }
     }
 
     #[must_use]
@@ -1237,9 +1255,23 @@ impl PlaybackWindow {
         Self { from, to: to.max(from), ..*self }
     }
 
+    /// This window starting from `tick`, where a section jump has just put
+    /// the playhead: the downbeat it landed on plays, and whatever was
+    /// sounding before the jump is turned off, as after a loop's wrap.
+    #[must_use]
+    pub fn landed(&self, tick: i64) -> Self {
+        Self { from: tick, to: self.to.max(tick), continuous: false, ..*self }
+    }
+
     #[must_use]
     pub const fn from(&self) -> i64 {
         self.from
+    }
+
+    /// Where the transport was when this block began — see the field.
+    #[must_use]
+    pub const fn position(&self) -> i64 {
+        self.position
     }
 
     #[must_use]
@@ -1282,6 +1314,24 @@ impl PlaybackWindow {
         let samples = (offset as f64 / self.ticks_per_sample) as i64;
         u32::try_from(samples).unwrap_or(last).min(last)
     }
+
+    /// The song tick a sample in this block stands for: [`Self::sample_offset`]
+    /// turned round. Rounded up, less a hair for the float, so an event put
+    /// on a tick reads back as that same tick rather than the one before —
+    /// which matters exactly on a chord change, where one tick early is the
+    /// previous chord.
+    #[must_use]
+    pub fn tick_at(&self, offset: u32) -> i64 {
+        tick_at_offset(self.from, self.ticks_per_sample, offset)
+    }
+}
+
+/// The song tick sample `offset` of a block stands for, the block's first
+/// sample being `from`: [`PlaybackWindow::sample_offset`] turned round, for
+/// everything that asks it — the follow stage, the chord device, a print.
+#[must_use]
+pub fn tick_at_offset(from: i64, ticks_per_sample: f64, offset: u32) -> i64 {
+    from + (f64::from(offset) * ticks_per_sample - 1e-6).ceil().max(0.0) as i64
 }
 
 // ── Pending note-offs ──
@@ -1424,11 +1474,18 @@ impl Default for PendingOffs {
 /// playing on its own, and the start of the chain entry when a chain is
 /// running. Nothing here keeps a cursor: which step fires is derived from the
 /// tick, every time.
+///
+/// `dice` throws each step's chance as it fires — once for the whole step,
+/// so a chord comes or goes as a chord — and a step that does not play
+/// produces nothing at all: no strike, no held note, no off. `None` throws
+/// nothing and writes every step's chance onto its notes instead, for a
+/// bounce to carry into the clip.
 pub fn generate(
     block: &PatternBlock,
     origin: i64,
     from: i64,
     to: i64,
+    dice: Option<crate::chance::Dice>,
     pending: &mut PendingOffs,
     out: &mut impl EventSink,
 ) {
@@ -1466,6 +1523,13 @@ pub fn generate(
             if !step.on {
                 continue;
             }
+            // A drum lane's key is its sound; a keyboard lane's is the lane
+            // itself, past the top of the MIDI range, so it collides with no
+            // pitch and every note of a chord shares the one throw.
+            let key = if lane.is_pitched() { 0x80 | lane_index as u8 } else { lane.note };
+            if dice.is_some_and(|d| !crate::chance::plays(step.chance, d, onset, key)) {
+                continue;
+            }
 
             // The lane's previous note ends here, before the new one starts.
             // Insertion order is what carries that through the sort.
@@ -1491,7 +1555,8 @@ pub fn generate(
             };
 
             for &note in &chord[..count] {
-                if !out.accept(PatternEvent::note_on(onset, note, velocity)) {
+                let strike = PatternEvent { chance: step.chance, ..PatternEvent::note_on(onset, note, velocity) };
+                if !out.accept(strike) {
                     return;
                 }
                 pending.hold(lane_index, note, due, onset, out);
@@ -1510,10 +1575,19 @@ pub fn generate(
 /// sink. Notes still sounding at the end of the cycle are turned off at the
 /// cycle's last tick, which is where the pattern would have ended them had it
 /// stopped there.
-pub fn compile_cycle(block: &PatternBlock, origin: i64, out: &mut Vec<PatternEvent>) {
+///
+/// `dice` as [`generate`] takes it: thrown for a file of what the song
+/// plays, `None` for a bounce that carries each step's chance into its
+/// clip.
+pub fn compile_cycle(
+    block: &PatternBlock,
+    origin: i64,
+    dice: Option<crate::chance::Dice>,
+    out: &mut Vec<PatternEvent>,
+) {
     let length = block.length_ticks();
     let mut pending = PendingOffs::new();
-    generate(block, origin, origin, origin + length, &mut pending, out);
+    generate(block, origin, origin, origin + length, dice, &mut pending, out);
     pending.flush(origin + length, out);
     out.sort_by_key(|e| e.tick);
 }
@@ -1634,10 +1708,10 @@ impl PatternPlayer {
     /// countdown on screen is arithmetic, not a message from the audio
     /// thread that may or may not have arrived yet.
     #[must_use]
-    pub fn countdown(&self, now: i64) -> Option<(u8, i64)> {
+    pub fn countdown(&self, now: i64, bars: &crate::tempo_map::TempoMap) -> Option<(u8, i64)> {
         let slot = self.pending_slot?;
         let block = &self.slots[self.live as usize];
-        let at = self.switch_quant.boundary(now, block.length_ticks());
+        let at = self.switch_quant.boundary(now, block.length_ticks(), bars);
         Some((slot, (at - now).div_euclid(block.ticks_per_step())))
     }
 
@@ -1649,14 +1723,14 @@ impl PatternPlayer {
     /// something advances, so dropping the playhead into bar 40 lands in the
     /// entry that belongs there. Without a chain the live slot is whatever
     /// was last selected, and the boundary is the queued switch, if any.
-    fn locate(&self, tick: i64) -> (u8, i64, i64) {
+    fn locate(&self, tick: i64, bars: &crate::tempo_map::TempoMap) -> (u8, i64, i64) {
         if let Some(found) = self.chain_at(tick) {
             return found;
         }
         let boundary = match self.pending_slot {
             Some(_) => {
                 let block = &self.slots[self.live as usize];
-                self.switch_quant.boundary(tick, block.length_ticks())
+                self.switch_quant.boundary(tick, block.length_ticks(), bars)
             }
             None => i64::MAX,
         };
@@ -1697,11 +1771,15 @@ impl PatternPlayer {
     ///
     /// `transport_playing` is the DAW transport; the pattern also has to be
     /// running on its own account. Everything else — which step, which slot,
-    /// where the switch lands — comes out of the window's ticks.
+    /// where the switch lands — comes out of the window's ticks, and the
+    /// song's bar lines out of `bars` for a switch queued for the next bar.
+    /// `dice` throws each step's chance (see [`generate`]).
     pub fn render(
         &mut self,
         window: &PlaybackWindow,
         transport_playing: bool,
+        bars: &crate::tempo_map::TempoMap,
+        dice: crate::chance::Dice,
         out: &mut impl EventSink,
     ) {
         if !transport_playing || !self.playing {
@@ -1724,7 +1802,7 @@ impl PatternPlayer {
             if cursor >= window.to() {
                 break;
             }
-            let (slot, origin, boundary) = self.locate(cursor);
+            let (slot, origin, boundary) = self.locate(cursor, bars);
 
             // A switch that is due at the cursor itself — an immediate one,
             // or a pattern end that this callback happens to start on — takes
@@ -1739,7 +1817,7 @@ impl PatternPlayer {
             self.live = slot;
             let end = boundary.min(window.to());
             let block = self.slots[slot as usize];
-            generate(&block, origin, cursor, end, &mut self.pending, out);
+            generate(&block, origin, cursor, end, Some(dice), &mut self.pending, out);
 
             // A boundary exactly at the end of the window belongs to the next
             // callback, which starts there: taking it here would put its
@@ -1779,6 +1857,12 @@ impl Default for PatternPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chance::Dice;
+
+    /// One tempo in 4/4.
+    fn plain() -> crate::tempo_map::TempoMap {
+        crate::tempo_map::TempoMap::default()
+    }
 
     // ── Fixtures ──
 
@@ -1811,7 +1895,7 @@ mod tests {
     fn run(block: &PatternBlock, from: i64, to: i64) -> Vec<PatternEvent> {
         let mut out = Vec::new();
         let mut pending = PendingOffs::new();
-        generate(block, 0, from, to, &mut pending, &mut out);
+        generate(block, 0, from, to, None, &mut pending, &mut out);
         out
     }
 
@@ -1977,7 +2061,7 @@ mod tests {
             let mut from = 0;
             while from < cycle {
                 let to = (from + span).min(cycle);
-                generate(&block, 0, from, to, &mut pending, &mut all);
+                generate(&block, 0, from, to, None, &mut pending, &mut all);
                 from = to;
             }
             assert_eq!(
@@ -2373,11 +2457,11 @@ mod tests {
     #[test]
     fn switch_boundaries_are_the_next_grid_line() {
         let pattern = 3840;
-        assert_eq!(SwitchQuant::Immediate.boundary(1234, pattern), 1234);
-        assert_eq!(SwitchQuant::Beat.boundary(1234, pattern), 1920);
-        assert_eq!(SwitchQuant::Bar.boundary(1234, pattern), 3840);
-        assert_eq!(SwitchQuant::PatternEnd.boundary(1234, pattern), 3840);
-        assert_eq!(SwitchQuant::PatternEnd.boundary(4000, 2880), 5760);
+        assert_eq!(SwitchQuant::Immediate.boundary(1234, pattern, &plain()), 1234);
+        assert_eq!(SwitchQuant::Beat.boundary(1234, pattern, &plain()), 1920);
+        assert_eq!(SwitchQuant::Bar.boundary(1234, pattern, &plain()), 3840);
+        assert_eq!(SwitchQuant::PatternEnd.boundary(1234, pattern, &plain()), 3840);
+        assert_eq!(SwitchQuant::PatternEnd.boundary(4000, 2880, &plain()), 5760);
     }
 
     /// A queue made exactly on the boundary takes that boundary, not the
@@ -2385,9 +2469,18 @@ mod tests {
     /// extra bar.
     #[test]
     fn a_boundary_already_reached_is_the_answer() {
-        assert_eq!(SwitchQuant::Bar.boundary(3840, 3840), 3840);
-        assert_eq!(SwitchQuant::Beat.boundary(960, 3840), 960);
-        assert_eq!(SwitchQuant::PatternEnd.boundary(0, 3840), 0);
+        assert_eq!(SwitchQuant::Bar.boundary(3840, 3840, &plain()), 3840);
+        assert_eq!(SwitchQuant::Beat.boundary(960, 3840, &plain()), 960);
+        assert_eq!(SwitchQuant::PatternEnd.boundary(0, 3840, &plain()), 0);
+
+        // The next bar is the song's: in 7/8 it is seven eighths away.
+        use crate::tempo_map::{MeterPoint, Signature, TempoMap, TempoPoint};
+        let seven = TempoMap::new(
+            vec![TempoPoint { tick: 0, centibpm: 12_000, ramp: false }],
+            vec![MeterPoint { tick: 0, sig: Signature::new(7, 8).unwrap() }],
+        );
+        assert_eq!(SwitchQuant::Bar.boundary(100, 3840, &seven), 3360);
+        assert_eq!(SwitchQuant::Bar.boundary(3360, 3840, &seven), 3360);
     }
 
     // ── The window ──
@@ -2490,7 +2583,7 @@ mod tests {
         let mut previous = None;
         while position < until {
             let w = window(position, frames, previous);
-            player.render(&w, true, &mut out);
+            player.render(&w, true, &plain(), Dice::default(), &mut out);
             position = w.to();
             previous = Some(w);
         }
@@ -2506,7 +2599,7 @@ mod tests {
     ) -> (PlaybackWindow, Vec<PatternEvent>) {
         let w = window(position, frames, previous);
         let mut out = Vec::new();
-        player.render(&w, true, &mut out);
+        player.render(&w, true, &plain(), Dice::default(), &mut out);
         (w, out)
     }
 
@@ -2518,13 +2611,13 @@ mod tests {
         assert!(player.held_notes() > 0);
 
         let mut out = Vec::new();
-        player.render(&w, false, &mut out);
+        player.render(&w, false, &plain(), Dice::default(), &mut out);
         assert_eq!(out.len(), 1, "the sounding note was not turned off");
         assert_eq!(out[0].status, 0x80);
         assert_eq!(player.held_notes(), 0);
 
         let mut again = Vec::new();
-        player.render(&w, false, &mut again);
+        player.render(&w, false, &plain(), Dice::default(), &mut again);
         assert!(again.is_empty(), "the flush repeated");
     }
 
@@ -2545,7 +2638,7 @@ mod tests {
         let mut queue = a;
         queue.pending_slot = Some(1);
         player.apply(0, queue);
-        assert_eq!(player.countdown(3600), Some((1, 1)), "one step to go");
+        assert_eq!(player.countdown(3600, &plain()), Some((1, 1)), "one step to go");
 
         // Run into the boundary from before the tied step, so that the note
         // the switch has to end is actually sounding when it arrives.
@@ -2587,7 +2680,7 @@ mod tests {
         // on the same tick.
         let w = window(480, 512, None);
         let mut out = Vec::new();
-        player.render(&w, true, &mut out);
+        player.render(&w, true, &plain(), Dice::default(), &mut out);
         assert_eq!(player.live_slot(), 1);
         let first = out.iter().find(|e| e.is_note_on()).expect("a note");
         assert_eq!(first.data1, 42, "the old pattern played after an immediate switch");
@@ -2634,7 +2727,7 @@ mod tests {
         block.pending_slot = Some(0);
         let player = player_with(block, PatternBlock::empty());
         assert_eq!(player.queued_slot(), None);
-        assert_eq!(player.countdown(0), None);
+        assert_eq!(player.countdown(0, &plain()), None);
     }
 
     /// A chain is a program the position indexes into, not a cursor: dropping
@@ -2669,7 +2762,7 @@ mod tests {
         ] {
             let mut out = Vec::new();
             let w = window(position, 512, None);
-            player.render(&w, true, &mut out);
+            player.render(&w, true, &plain(), Dice::default(), &mut out);
             let first = out.iter().find(|e| e.is_note_on()).expect("a note");
             assert_eq!(first.data1, expected, "wrong chain entry at tick {position}");
         }
@@ -2720,7 +2813,7 @@ mod tests {
                 block.lanes[0].steps[9].accent = true;
 
                 let mut bounced = Vec::new();
-                compile_cycle(&block, 0, &mut bounced);
+                compile_cycle(&block, 0, None, &mut bounced);
 
                 // ...and the same pattern played a block at a time.
                 let cycle = block.length_ticks();
@@ -2729,7 +2822,7 @@ mod tests {
                 let mut from = 0;
                 while from < cycle {
                     let to = (from + 97).min(cycle);
-                    generate(&block, 0, from, to, &mut pending, &mut live);
+                    generate(&block, 0, from, to, None, &mut pending, &mut live);
                     from = to;
                 }
                 pending.flush(cycle, &mut live);
@@ -2760,16 +2853,18 @@ mod tests {
         let mut queued = a;
         queued.pending_slot = Some(1);
 
-        // One warm-up callback outside the measurement.
+        // One warm-up callback outside the measurement, and the map built
+        // before it too: the audio thread is handed one, never makes one.
+        let bars = plain();
         let mut w = window(0, 512, None);
-        player.render(&w, true, &mut sink);
+        player.render(&w, true, &bars, Dice::default(), &mut sink);
 
         let allocations = crate::alloc_count::allocations_during(|| {
             let mut position = 0;
             for block in 0..64 {
                 w = window(position, 512, Some(w));
                 sink.clear();
-                player.render(&w, true, &mut sink);
+                player.render(&w, true, &bars, Dice::default(), &mut sink);
                 if block == 8 {
                     player.apply(0, queued);
                 }
@@ -2798,8 +2893,52 @@ mod tests {
         let block = drum_pattern(16);
         let mut sink = Capped(Vec::new(), 3);
         let mut pending = PendingOffs::new();
-        generate(&block, 0, 0, block.length_ticks(), &mut pending, &mut sink);
+        generate(&block, 0, 0, block.length_ticks(), None, &mut pending, &mut sink);
         assert_eq!(sink.0.len(), 3, "the sink was written past its cap");
+    }
+
+    // ── Chance ──
+
+    /// A chord step left to chance comes or goes whole, every note of it
+    /// with its release; a step that does not play leaves nothing held.
+    #[test]
+    fn a_chord_step_throws_once_for_the_chord() {
+        let mut block = melodic_pattern(&(0..16).collect::<Vec<_>>());
+        for step in &mut block.lanes[0].steps {
+            step.chord = Chord::Min7.index();
+            step.chance = 50;
+        }
+        let mut out = Vec::new();
+        let mut pending = PendingOffs::new();
+        let length = block.length_ticks();
+        // Eight times through, each its own ticks and so its own dice.
+        generate(&block, 0, 0, length * 8, Some(Dice { seat: 1, pass: 0 }), &mut pending, &mut out);
+        pending.flush(length * 8, &mut out);
+        let mut per_onset = std::collections::BTreeMap::<i64, usize>::new();
+        for e in out.iter().filter(|e| e.is_note_on()) {
+            *per_onset.entry(e.tick).or_default() += 1;
+        }
+        assert!(per_onset.values().all(|&n| n == 4), "a chord came apart: {per_onset:?}");
+        let fired = per_onset.len();
+        assert!(fired > 16 && fired < 112, "a 50% step fired {fired} of 128 times");
+        let offs = out.iter().filter(|e| e.status == 0x80).count();
+        assert_eq!(offs, fired * 4, "a note that played was never let go");
+    }
+
+    /// With no dice the generator throws nothing and writes each step's
+    /// chance onto its notes — what a bounce carries into its clip.
+    #[test]
+    fn without_dice_every_step_carries_its_chance() {
+        let mut block = drum_pattern(16);
+        block.lanes[0].steps[3].chance = 25;
+        let mut out = Vec::new();
+        compile_cycle(&block, 0, None, &mut out);
+        let ons: Vec<&PatternEvent> = out.iter().filter(|e| e.is_note_on()).collect();
+        assert_eq!(ons.len(), 16, "a step was thrown out without dice");
+        let carried: Vec<u8> = ons.iter().map(|e| e.chance).collect();
+        assert_eq!(carried[3], 25);
+        assert!(carried.iter().enumerate().all(|(i, &c)| i == 3 || c == crate::chance::ALWAYS));
+        assert_eq!(ons[3].to_clip_event().chance, 25, "the clip lost the step's chance");
     }
 }
 

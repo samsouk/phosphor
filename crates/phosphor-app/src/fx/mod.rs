@@ -5,23 +5,48 @@
 //! new session's send buses have to be built with one already in them. Three
 //! lists of effects is one list that eventually forgets an effect.
 //!
-//! **All five are registered**, and the rule that got them here stays:
-//! [`build`] answers `None` for anything this build cannot actually make, and
-//! the caller says so out loud rather than adding a slot that does nothing.
-//! That is the whole of what "the menu does not lie" costs, and the day a
-//! sixth effect is added it is what will keep the menu honest again.
+//! **Every one in the menu is registered**, and the rule that got them here
+//! stays: [`build`] answers `None` for anything this build cannot actually
+//! make, and the caller says so out loud rather than adding a slot that does
+//! nothing. That is the whole of what "the menu does not lie" costs, and the
+//! day another effect is added it is what will keep the menu honest again.
 
+pub mod channel_eq;
 pub mod compressor;
 pub mod delay;
 pub mod eq;
+pub mod filter;
+pub mod gate;
+pub mod limiter;
+pub mod limiter_aim;
+#[cfg(test)]
+mod limiter_aim_tests;
+pub mod pitch;
+#[cfg(test)]
+mod pitch_retime_tests;
 pub mod reverb;
+pub mod saturator;
 pub mod tape;
+pub mod time_processor;
+pub mod trail;
+pub mod utility;
+pub mod vintage_sampler;
+pub mod vocoder;
 
 pub use compressor::Compressor;
 pub use delay::Delay;
 pub use eq::Eq;
+pub use filter::Filter;
+pub use gate::Gate;
+pub use limiter::Limiter;
+pub use pitch::PitchShifter;
 pub use reverb::Reverb;
+pub use saturator::Saturator;
 pub use tape::Tape;
+pub use time_processor::TimeProcessor;
+pub use utility::Utility;
+pub use vintage_sampler::VintageSampler;
+pub use vocoder::Vocoder;
 /// The closed-form curve, for a UI that has an effect's parameters and needs
 /// to draw what they mean.
 ///
@@ -31,13 +56,26 @@ pub use tape::Tape;
 /// insert layer's parameters are in.
 pub use phosphor_dsp::fx::eq::{eq_from_natural_params, eq_response_db};
 
-use phosphor_core::fx::{Effect, Gain, SendSlot};
+use phosphor_core::fx::{Effect, Gain, ReturnSlot};
 
 use crate::state::{FxInstance, FxType};
 
+/// Why `fx_type` cannot go on `track`, in words — or `None` when it can.
+/// Asked by every road an effect reaches a strip by: the menu, a paste of
+/// one, a paste of a chain. A hardware synth's track takes no audio
+/// effect, its sound never coming in; a vocoder goes only where a voice
+/// can reach it.
+#[must_use]
+pub fn refused_on(track: &crate::state::TrackState, fx_type: FxType) -> Option<&'static str> {
+    if track.external_out().is_some() {
+        return Some(crate::midi_out::NO_AUDIO);
+    }
+    vocoder::refused_on(track, fx_type)
+}
+
 /// The effect behind a menu entry, or `None` if this build cannot make one.
 ///
-/// The landing point for each of the five, and all five are here. The
+/// The landing point for each built-in, and every one is here. The
 /// `Option` stays because it is what the menu, the session loader and the bus
 /// bootstrap all check before they promise a player something: an effect that
 /// is registered here works everywhere, and one that is not is refused
@@ -50,6 +88,18 @@ pub fn build(fx_type: FxType) -> Option<Box<dyn Effect>> {
         FxType::Reverb => Some(Box::new(Reverb::new())),
         FxType::Delay => Some(Box::new(Delay::new())),
         FxType::Tape => Some(Box::new(Tape::new())),
+        FxType::VintageSampler => Some(Box::new(VintageSampler::new())),
+        FxType::TimeProcessor => Some(Box::new(TimeProcessor::new())),
+        FxType::PitchShifter => Some(Box::new(PitchShifter::new())),
+        FxType::Limiter => Some(Box::new(Limiter::new())),
+        FxType::Vocoder => Some(Box::new(Vocoder::new())),
+        FxType::Filter => Some(Box::new(Filter::new())),
+        FxType::Saturator => Some(Box::new(Saturator::new())),
+        FxType::Gate => Some(Box::new(Gate::new())),
+        FxType::Utility => Some(Box::new(Utility::new())),
+        // Not one of this build's: a plugin is made from its saved state by
+        // `crate::plugins::build`, never from its type alone.
+        FxType::Plugin(_) => None,
     }
 }
 
@@ -88,6 +138,110 @@ pub fn build_by_name(name: &str) -> Option<Box<dyn Effect>> {
     FxType::from_key(name).and_then(build)
 }
 
+/// What control `index` of a built-in effect is — its name, its unit, its
+/// travel — read from the effect's own table, without building one. `None`
+/// past the end, and for a plugin, whose controls are its layout's.
+///
+/// The one copy of the table-to-info mapping: each effect's own
+/// `parameter_info` answers through here.
+#[must_use]
+pub fn param_info(fx_type: FxType, index: usize) -> Option<phosphor_core::fx::FxParamInfo> {
+    macro_rules! info {
+        ($table:path) => {
+            $table(index).map(|p| phosphor_core::fx::FxParamInfo {
+                name: p.name,
+                unit: p.unit,
+                min: p.min,
+                max: p.max,
+                default: p.default,
+            })
+        };
+    }
+    match fx_type {
+        FxType::Eq => info!(phosphor_dsp::fx::eq::natural_param),
+        FxType::Compressor => info!(phosphor_dsp::fx::compressor::natural_param),
+        FxType::Reverb => info!(phosphor_dsp::fx::reverb::natural_param),
+        FxType::Delay => info!(phosphor_dsp::fx::delay::natural_param),
+        FxType::Tape => info!(phosphor_dsp::fx::tape::natural_param),
+        FxType::VintageSampler => info!(phosphor_dsp::fx::vintage_sampler::natural_param),
+        FxType::TimeProcessor => info!(phosphor_dsp::fx::time_processor::natural_param),
+        FxType::PitchShifter => info!(phosphor_dsp::fx::pitch::natural_param),
+        FxType::Limiter => info!(phosphor_dsp::fx::limiter::natural_param),
+        FxType::Vocoder => info!(phosphor_dsp::fx::vocoder::natural_param),
+        FxType::Filter => info!(phosphor_dsp::fx::filter::natural_param),
+        FxType::Saturator => info!(phosphor_dsp::fx::saturator::natural_param),
+        FxType::Gate => info!(phosphor_dsp::fx::gate::natural_param),
+        FxType::Utility => info!(phosphor_dsp::fx::utility::natural_param),
+        FxType::Plugin(_) => None,
+    }
+}
+
+/// Samples of delay a built-in effect at `params` adds at `sample_rate`,
+/// worked out from its settings without building one — so the mixer's
+/// delay compensation can be planned on the screen's thread, from the
+/// mirror, as a plugin's is from its own report. Zero for every built-in
+/// but the pitch shifter, the limiter, a gate looking ahead and the two
+/// whose oversampling holds the sound back a fraction of a millisecond —
+/// the saturator and the vintage sampler — and for a plugin, whose delay is
+/// its own report (see [`crate::plugins::latency`]). Each pins this to
+/// what the effect reports in its own test.
+#[must_use]
+pub fn latency_of(fx_type: FxType, params: &[f32], sample_rate: u32) -> usize {
+    match fx_type {
+        FxType::PitchShifter => phosphor_dsp::fx::pitch::latency(params, f64::from(sample_rate)),
+        FxType::Gate => phosphor_dsp::fx::gate::latency(params, f64::from(sample_rate)),
+        fixed => reach_of(fixed, sample_rate),
+    }
+}
+
+/// The most delay a built-in effect can take on by turning its controls,
+/// at `sample_rate`: for the pitch shifter, its slowest mode's; for the
+/// gate, its longest lookahead; for the rest, the one delay each always
+/// has, which is none for most.
+#[must_use]
+pub fn reach_of(fx_type: FxType, sample_rate: u32) -> usize {
+    match fx_type {
+        FxType::PitchShifter => phosphor_dsp::fx::pitch::most_latency(f64::from(sample_rate)),
+        FxType::Limiter => phosphor_dsp::fx::limiter::latency(f64::from(sample_rate)),
+        FxType::Gate => phosphor_dsp::fx::gate::most_latency(f64::from(sample_rate)),
+        FxType::Saturator => phosphor_dsp::fx::saturator::LATENCY,
+        FxType::VintageSampler => phosphor_dsp::fx::vintage_sampler::LATENCY,
+        _ => 0,
+    }
+}
+
+/// The most delay a loop takes an effect with: a circle has nothing to
+/// hold the rest back by, and under a millisecond is closer than any ear
+/// places a sound against the beat.
+const LOOP_SLACK_SECONDS: f64 = 0.001;
+
+/// Whether a loop refuses `fx_type` for its delay: one that can hold the
+/// sound back past [`LOOP_SLACK_SECONDS`] would make the loop land late.
+#[must_use]
+pub fn too_late_for_a_loop(fx_type: FxType) -> bool {
+    // At the lowest rate a song plays at, where a sample is longest.
+    const RATE: u32 = 44_100;
+    reach_of(fx_type, RATE) as f64 > LOOP_SLACK_SECONDS * f64::from(RATE)
+}
+
+/// Frames a built-in effect, its controls just turned to `params`, waits
+/// before it crosses to its new delay — and so the frames the mix's lines
+/// wait with it: a pitch shifter priming its clean mode.
+#[must_use]
+pub fn change_wait(fx_type: FxType, params: &[f32], sample_rate: u32) -> usize {
+    match fx_type {
+        FxType::PitchShifter => phosphor_dsp::fx::pitch::change_wait(params, f64::from(sample_rate)),
+        _ => 0,
+    }
+}
+
+/// Whether a built-in effect delays its sound at any setting — the ones
+/// [`latency_of`] can answer more than zero for.
+#[must_use]
+pub fn delays(fx_type: FxType) -> bool {
+    matches!(fx_type, FxType::PitchShifter | FxType::Limiter | FxType::Gate | FxType::Saturator | FxType::VintageSampler)
+}
+
 /// Whether this build can actually make one of these.
 #[must_use]
 pub fn is_built(fx_type: FxType) -> bool {
@@ -116,8 +270,10 @@ pub fn params_of(effect: &dyn Effect) -> Vec<f32> {
 
 /// Where a newly added effect goes in a chain that already has slots in it.
 ///
-/// The canonical order is `EQ → comp → tape → delay → reverb`, and an effect
-/// is *inserted at* its place in it rather than appended. What is already in
+/// The canonical order is `EQ → comp → vintage sampler → tape → time
+/// processor → pitch shifter → delay → reverb → plugins → limiter`, and an
+/// effect is *inserted at* its place in it rather than
+/// appended. What is already in
 /// the chain never moves: a player who put the delay before the compressor
 /// meant it, and an editor that quietly re-sorts their chain is an editor
 /// they cannot trust with the next one.
@@ -150,21 +306,32 @@ pub fn insert_position(chain: &[FxInstance], fx_type: FxType) -> usize {
 /// anything less than 100% wet is the send-made-it-phasey trap: the same
 /// signal, twice, a few milliseconds apart.
 #[must_use]
-pub fn bus_default_chain(slot: SendSlot) -> Vec<FxInstance> {
-    let wanted = match slot {
-        SendSlot::A => FxType::Reverb,
-        SendSlot::B => FxType::Delay,
+pub fn bus_default_chain(slot: ReturnSlot) -> Vec<FxInstance> {
+    let wanted = match slot.index() {
+        0 => FxType::Reverb,
+        1 => FxType::Delay,
+        // A return the player adds opens empty: they choose what is in it.
+        _ => return Vec::new(),
     };
     if !is_built(wanted) {
         return Vec::new();
     }
     let mut params = default_params(wanted);
-    if let Some(index) = wet_dry_index(wanted) {
-        if let Some(mix) = params.get_mut(index) {
-            *mix = 100.0;
-        }
-    }
+    all_wet(wanted, &mut params);
     vec![FxInstance::new(wanted, params)]
+}
+
+/// An effect's controls set 100% wet, for a place the dry signal reaches
+/// by another road: a return. Answers the control it set, if the effect
+/// has a wet/dry at all, so the caller can set the live effect's too.
+///
+/// One rule for a return's defaults and for every effect added to a return
+/// later: a reverb added at its 25% insert default is the send-made-it-
+/// phasey trap, the same signal twice a few milliseconds apart.
+pub fn all_wet(fx_type: FxType, params: &mut [f32]) -> Option<usize> {
+    let index = wet_dry_index(fx_type)?;
+    *params.get_mut(index)? = 100.0;
+    Some(index)
 }
 
 /// Which of an effect's controls is its wet/dry, when it has one.
@@ -180,23 +347,28 @@ pub fn wet_dry_index(fx_type: FxType) -> Option<usize> {
         FxType::Reverb => Some(phosphor_dsp::fx::reverb::PARAM_MIX),
         FxType::Delay => Some(phosphor_dsp::fx::delay::PARAM_MIX),
         FxType::Tape => Some(phosphor_dsp::fx::tape::PARAM_MIX),
-        FxType::Eq | FxType::Compressor => None,
+        FxType::VintageSampler => Some(phosphor_dsp::fx::vintage_sampler::PARAM_MIX),
+        FxType::TimeProcessor => Some(phosphor_dsp::fx::time_processor::PARAM_MIX),
+        FxType::PitchShifter => Some(phosphor_dsp::fx::pitch::PARAM_MIX),
+        FxType::Vocoder => Some(phosphor_dsp::fx::vocoder::PARAM_MIX),
+        FxType::Filter => Some(phosphor_dsp::fx::filter::PARAM_MIX),
+        FxType::Saturator => Some(phosphor_dsp::fx::saturator::PARAM_MIX),
+        FxType::Eq | FxType::Compressor | FxType::Limiter | FxType::Gate | FxType::Utility | FxType::Plugin(_) => None,
     }
 }
 
-/// What a bus is called on the track strip.
+/// What a return is called on the track strip, `letter` the one it wears.
 ///
 /// The first effect in it, when it has one — `rvb`, `dly` — because "the
-/// reverb" is what the player calls that bus, and `snd a` is what a routing
-/// matrix calls it. An empty bus keeps its letter.
+/// reverb" is what the player calls that return, and `snd a` is what a
+/// routing matrix calls it. An empty return is `ret` and its letter, worked
+/// out as it is drawn: the letter is the return's place, and moves when one
+/// before it is deleted.
 #[must_use]
-pub fn bus_label(chain: &[FxInstance], slot: SendSlot) -> &'static str {
+pub fn bus_label(chain: &[FxInstance], letter: char) -> std::borrow::Cow<'static, str> {
     match chain.first() {
         Some(first) => first.fx_type.short(),
-        None => match slot {
-            SendSlot::A => "snd a",
-            SendSlot::B => "snd b",
-        },
+        None => format!("ret {}", letter.to_ascii_lowercase()).into(),
     }
 }
 
@@ -211,22 +383,39 @@ mod tests {
             let effect = build(fx_type).expect("built");
             assert_eq!(effect.name(), fx_type.key());
             assert_eq!(params_of(effect.as_ref()), default_params(fx_type));
-            assert_eq!(build_by_name(fx_type.key()).map(|e| e.name()), Some(fx_type.key()));
+            assert_eq!(build_by_name(&fx_type.key()).map(|e| e.name()), Some(&*fx_type.key()));
         }
     }
 
-    /// The menu offers five effects and no more. The gate and the limiter
-    /// that used to be in it were never built.
+    /// The menu offers the real effects and no more: the gate and the
+    /// limiter that once sat in it unbuilt are both real ones now. The
+    /// newest are last, so the ones a hand already knows stay where they
+    /// were.
     #[test]
-    fn the_menu_is_the_five_real_effects() {
-        assert_eq!(FxType::ALL.len(), 5);
-        let labels: Vec<&str> = FxType::ALL.iter().map(|f| f.label()).collect();
-        assert_eq!(labels, ["eq", "comp", "tape", "delay", "reverb"]);
-        assert!(!labels.contains(&"gate"), "the gate is not built");
-        assert!(!labels.contains(&"limiter"), "the limiter is not a slot");
+    fn the_menu_is_the_real_effects() {
+        let labels: Vec<String> = FxType::ALL.iter().map(|f| f.label().into_owned()).collect();
+        assert_eq!(
+            labels,
+            [
+                "eq",
+                "comp",
+                "tape",
+                "delay",
+                "reverb",
+                "vintage sampler 1",
+                "time processor 1",
+                "pitch shifter 1",
+                "limiter",
+                "vocoder",
+                "filter",
+                "saturator",
+                "gate",
+                "utility",
+            ]
+        );
         // The trim is real, and deliberately not in the menu.
         assert!(build_by_name(Gain::NAME).is_some());
-        assert!(!labels.contains(&Gain::NAME));
+        assert!(!labels.iter().any(|l| l == Gain::NAME));
     }
 
     /// Every menu entry has a stable on-disk name, and every name comes back
@@ -235,10 +424,10 @@ mod tests {
     fn names_round_trip() {
         for &fx_type in FxType::ALL {
             let key = fx_type.key();
-            assert_eq!(FxType::from_key(key), Some(fx_type), "key {key}");
+            assert_eq!(FxType::from_key(&key), Some(fx_type), "key {key}");
             assert!(!fx_type.short().is_empty());
         }
-        assert_eq!(FxType::from_key("gate"), None);
+        assert_eq!(FxType::from_key("noise-gate-9"), None);
     }
 
     /// An effect this build cannot make answers `None` rather than a slot
@@ -264,6 +453,51 @@ mod tests {
         assert_eq!(insert_position(&chain, FxType::Delay), 1, "delay before the reverb");
         assert_eq!(insert_position(&chain, FxType::Reverb), 2, "a second reverb goes last");
         assert_eq!(insert_position(&[], FxType::Delay), 0);
+        // The sampler colours the source: after the dynamics, before the tape.
+        let taped = vec![
+            FxInstance::new(FxType::Compressor, vec![]),
+            FxInstance::new(FxType::Tape, vec![]),
+        ];
+        assert_eq!(insert_position(&taped, FxType::VintageSampler), 1, "between comp and tape");
+        // Modulation after the colour, before time and space.
+        let spaced = vec![
+            FxInstance::new(FxType::Tape, vec![]),
+            FxInstance::new(FxType::Delay, vec![]),
+        ];
+        assert_eq!(insert_position(&spaced, FxType::TimeProcessor), 1, "between tape and delay");
+        // Pitch after the modulation, before the echoes.
+        let modulated = vec![
+            FxInstance::new(FxType::TimeProcessor, vec![]),
+            FxInstance::new(FxType::Delay, vec![]),
+        ];
+        assert_eq!(insert_position(&modulated, FxType::PitchShifter), 1, "between time processor and delay");
+        // The limiter is the last thing on a chain, after any plugin.
+        let finished = vec![
+            FxInstance::new(FxType::Reverb, vec![]),
+            FxInstance::new(FxType::Plugin(crate::plugins::intern(crate::plugins::Origin::Unknown("test-chain-kazoo".into()))), vec![]),
+        ];
+        assert_eq!(insert_position(&finished, FxType::Limiter), 2, "the limiter goes last");
+        assert_eq!(insert_position(&[FxInstance::new(FxType::Limiter, vec![])], FxType::Reverb), 0, "before a limiter");
+    }
+
+    /// Only the pitch shifter, the limiter, the gate, the saturator and the
+    /// vintage sampler can delay their sound; every other built-in plans as
+    /// zero, whatever its settings. The gate's lookahead starts off, so a
+    /// new gate plans none. A loop refuses the three that can be late by
+    /// more than a millisecond and takes the two that never are.
+    #[test]
+    fn only_the_effects_that_delay_have_a_latency() {
+        let delaying = |t: FxType| matches!(t, FxType::PitchShifter | FxType::Limiter | FxType::Gate | FxType::Saturator | FxType::VintageSampler);
+        for &fx_type in FxType::ALL {
+            let late = latency_of(fx_type, &default_params(fx_type), 48_000);
+            assert_eq!(late > 0, delays(fx_type) && fx_type != FxType::Gate, "{fx_type:?} plans {late}");
+            assert_eq!(delays(fx_type), delaying(fx_type));
+            assert_eq!(reach_of(fx_type, 48_000) > 0, delays(fx_type));
+            assert_eq!(too_late_for_a_loop(fx_type), matches!(fx_type, FxType::PitchShifter | FxType::Limiter | FxType::Gate), "{fx_type:?}");
+            if !delays(fx_type) {
+                assert_eq!(build(fx_type).unwrap().latency(), 0, "{fx_type:?} reports a delay");
+            }
+        }
     }
 
     /// A chain the player arranged out of canonical order stays that way: the
@@ -289,19 +523,21 @@ mod tests {
     /// something in them.
     #[test]
     fn the_buses_are_labelled_by_what_is_in_them() {
-        let send_a = bus_default_chain(SendSlot::A);
+        let send_a = bus_default_chain(ReturnSlot::at(0));
         assert_eq!(send_a.len(), 1);
         assert_eq!(send_a[0].fx_type, FxType::Reverb);
-        assert_eq!(bus_label(&send_a, SendSlot::A), "rvb");
+        assert_eq!(bus_label(&send_a, 'A'), "rvb");
 
-        let send_b = bus_default_chain(SendSlot::B);
+        let send_b = bus_default_chain(ReturnSlot::at(1));
         assert_eq!(send_b.len(), 1);
         assert_eq!(send_b[0].fx_type, FxType::Delay);
-        assert_eq!(bus_label(&send_b, SendSlot::B), "dly");
+        assert_eq!(bus_label(&send_b, 'B'), "dly");
 
-        // An emptied bus goes back to its letter.
-        assert_eq!(bus_label(&[], SendSlot::A), "snd a");
-        assert_eq!(bus_label(&[], SendSlot::B), "snd b");
+        // An emptied return goes back to its letter; one the player adds
+        // opens empty.
+        assert_eq!(bus_label(&[], 'A'), "ret a");
+        assert_eq!(bus_label(&[], 'B'), "ret b");
+        assert!(bus_default_chain(ReturnSlot::at(2)).is_empty());
     }
 
     /// **Send B opens with the delay, synced, fully wet.**
@@ -316,7 +552,7 @@ mod tests {
             PARAM_LOW_CUT_HZ, PARAM_MIX, PARAM_ROUTING, PARAM_SYNC,
         };
 
-        let bus = bus_default_chain(SendSlot::B);
+        let bus = bus_default_chain(ReturnSlot::at(1));
         let params = &bus[0].params;
         assert_eq!(params.len(), phosphor_dsp::fx::delay::PARAM_COUNT);
         assert!(!bus[0].bypass, "the shipped delay arrived bypassed");
@@ -351,7 +587,7 @@ mod tests {
         let insert = default_params(FxType::Reverb);
         assert_eq!(insert[mix], 25.0, "an insert reverb ships at 25% wet");
 
-        let bus = bus_default_chain(SendSlot::A);
+        let bus = bus_default_chain(ReturnSlot::at(0));
         assert_eq!(bus[0].params[mix], 100.0, "a bus reverb ships fully wet");
         // ...and nothing else about it moved.
         for (index, (a, b)) in insert.iter().zip(&bus[0].params).enumerate() {

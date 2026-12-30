@@ -1,0 +1,196 @@
+//! The BBD chorus, which each instrument sweeps by its own table: both
+//! Junos, and the CS-80's chorus and tremolo.
+//!
+//! Moved here out of the Junos' folder unchanged, so both render bit for bit
+//! as they did.
+
+use std::f64::consts::TAU as TWO_PI;
+
+use crate::level::tanh_approx;
+
+// ── BBD chorus ──
+//
+// Two bucket-brigade lines swept in antiphase, which is where the stereo comes
+// from. What each chorus button does — how fast, how deep, round which delay,
+// how much of the dry signal is kept — differs between the instruments, so
+// each brings its own `ChorusTable` and the lines here are the same for all.
+
+/// The shape the chorus clock is swept with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sweep {
+    Triangle,
+    Sine,
+}
+
+/// One chorus button's sweep and mix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChorusTable {
+    /// The sweep rate, Hz.
+    pub(crate) rate: f64,
+    /// The delay the sweep is centred on, seconds.
+    pub(crate) centre: f64,
+    /// How far either side of the centre it swings, seconds.
+    pub(crate) swing: f64,
+    pub(crate) shape: Sweep,
+    /// Whether the right line swings against the left.
+    pub(crate) invert_r: bool,
+    /// How much of the dry signal and of the delayed one reach each output.
+    pub(crate) dry: f32,
+    pub(crate) wet: f32,
+    /// The lines' own hiss, as a peak level on the delayed signal. Zero for
+    /// none, which skips it. The lines hiss while they carry sound and fall
+    /// silent a line's length after it, so an idle track is silent: a DAW
+    /// renders, freezes and meters on that.
+    pub(crate) hiss: f32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BbdChorus {
+    delay_l: Vec<f32>,
+    delay_r: Vec<f32>,
+    write_pos: usize,
+    pub(crate) lfo_phase: f64,
+    /// Counts samples for the hiss, so the same render hisses the same.
+    hiss_seed: u64,
+    /// Samples until the lines have emptied of the last sound in them.
+    hiss_left: usize,
+    /// How many of the most recent samples in the lines were written since
+    /// they were last emptied; anything older reads as silence.
+    fresh: usize,
+}
+
+impl BbdChorus {
+    pub(crate) fn new(sr: f64) -> Self {
+        let max_samples = (sr * 0.01) as usize + 2; // ~10ms max
+        Self {
+            delay_l: vec![0.0; max_samples],
+            delay_r: vec![0.0; max_samples],
+            write_pos: 0,
+            lfo_phase: 0.0,
+            hiss_seed: 0,
+            hiss_left: 0,
+            fresh: max_samples,
+        }
+    }
+
+    /// Empty both lines, in constant time: nothing is overwritten, but what
+    /// was written before now reads as silence, exactly as a line filled
+    /// with zeros would, until fresh sound has taken its place. An
+    /// all-sound-off on the audio thread costs a store, not a fill.
+    pub(crate) fn clear(&mut self) {
+        self.fresh = 0;
+        self.hiss_left = 0;
+    }
+
+    /// One mono sample through the chorus with its buttons at `mode`: 0 off
+    /// (the dry signal on both sides), then I, II and both, by the
+    /// instrument's own three tables. Anything past both is both.
+    pub(crate) fn play(&mut self, input: f32, mode: usize, modes: &[ChorusTable; 3], sr: f64) -> (f32, f32) {
+        match mode {
+            0 => (input, input),
+            mode => self.run(input, &modes[mode.min(3) - 1], sr),
+        }
+    }
+
+    /// One mono sample through the lines swept as `table` says: (left, right).
+    pub(crate) fn run(&mut self, input: f32, table: &ChorusTable, sr: f64) -> (f32, f32) {
+        // LFO
+        self.lfo_phase += table.rate / sr;
+        if self.lfo_phase >= 1.0 { self.lfo_phase -= 1.0; }
+        let lfo = match table.shape {
+            Sweep::Triangle => {
+                if self.lfo_phase < 0.5 { 4.0 * self.lfo_phase - 1.0 } else { 3.0 - 4.0 * self.lfo_phase }
+            }
+            Sweep::Sine => (self.lfo_phase * TWO_PI).sin(),
+        };
+
+        let center = table.centre;
+        let sweep = table.swing;
+
+        let delay_l_time = center + lfo * sweep;
+        let delay_r_time = if table.invert_r { center - lfo * sweep } else { center + lfo * sweep };
+
+        // Write input (with subtle BBD saturation)
+        let saturated = tanh_approx(input as f64 * 0.8) as f32;
+        let len = self.delay_l.len();
+        self.delay_l[self.write_pos] = saturated;
+        self.delay_r[self.write_pos] = saturated;
+        self.write_pos = (self.write_pos + 1) % len;
+        self.fresh = (self.fresh + 1).min(len);
+
+        // Read with linear interpolation
+        let mut read_l = self.read_delay(&self.delay_l, delay_l_time, sr);
+        let mut read_r = self.read_delay(&self.delay_r, delay_r_time, sr);
+
+        if table.hiss > 0.0 {
+            self.hiss_left = if input != 0.0 { len } else { self.hiss_left.saturating_sub(1) };
+            if self.hiss_left > 0 {
+                // Each line hisses on its own, so the two sides are uncorrelated.
+                self.hiss_seed = self.hiss_seed.wrapping_add(2);
+                read_l += table.hiss * crate::noise::white_noise(self.hiss_seed) as f32;
+                read_r += table.hiss * crate::noise::white_noise(self.hiss_seed + 1) as f32;
+            }
+        }
+
+        let out_l = input * table.dry + read_l * table.wet;
+        let out_r = input * table.dry + read_r * table.wet;
+
+        (out_l, out_r)
+    }
+
+    fn read_delay(&self, buf: &[f32], delay_secs: f64, sr: f64) -> f32 {
+        let delay_samples = delay_secs * sr;
+        let len = buf.len() as f64;
+        let read_pos = self.write_pos as f64 - delay_samples - 1.0;
+        let read_pos = ((read_pos % len) + len) % len;
+        let idx0 = read_pos as usize % buf.len();
+        let idx1 = (idx0 + 1) % buf.len();
+        let frac = (read_pos - read_pos.floor()) as f32;
+        self.sample(buf, idx0) * (1.0 - frac) + self.sample(buf, idx1) * frac
+    }
+
+    /// The line at `index`, or silence where that sample was written before
+    /// the line was last emptied. Its age is how far behind the write head
+    /// it sits, 1 for the newest.
+    #[inline]
+    fn sample(&self, buf: &[f32], index: usize) -> f32 {
+        let age = (self.write_pos + buf.len() - index - 1) % buf.len() + 1;
+        if age <= self.fresh { buf[index] } else { 0.0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TABLE: ChorusTable = ChorusTable {
+        rate: 0.513,
+        centre: 0.0035,
+        swing: 0.0018,
+        shape: Sweep::Triangle,
+        invert_r: true,
+        dry: 0.5,
+        wet: 0.5,
+        hiss: 0.0,
+    };
+
+    /// Emptying the lines by forgetting what is in them sounds, to the bit,
+    /// like filling them with zeros, from the next sample on.
+    #[test]
+    fn clearing_sounds_like_zeroed_lines() {
+        let sr = 48_000.0;
+        let signal = |n: usize| ((n as f32) * 0.013).sin() * 0.5;
+        let mut forgot = BbdChorus::new(sr);
+        for n in 0..1_000 {
+            forgot.run(signal(n), &TABLE, sr);
+        }
+        let mut zeroed = forgot.clone();
+        forgot.clear();
+        zeroed.delay_l.fill(0.0);
+        zeroed.delay_r.fill(0.0);
+        for n in 0..2_000 {
+            let input = if n % 300 < 150 { signal(n) } else { 0.0 };
+            assert_eq!(forgot.run(input, &TABLE, sr), zeroed.run(input, &TABLE, sr), "sample {n}");
+        }
+    }
+}

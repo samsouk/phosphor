@@ -4,7 +4,7 @@ use crate::project::TrackConfig;
 use phosphor_dsp::synth::PhosphorSynth;
 use phosphor_midi::message::{MidiMessage, MidiMessageType};
 
-fn make_note_on(note: u8, vel: u8) -> MidiMessage {
+pub(super) fn make_note_on(note: u8, vel: u8) -> MidiMessage {
     MidiMessage {
         received_micros: None,
         message_type: MidiMessageType::NoteOn { channel: 0, note, velocity: vel },
@@ -14,9 +14,10 @@ fn make_note_on(note: u8, vel: u8) -> MidiMessage {
 }
 
 /// Aftertouch has to reach a plugin, or an instrument with an aftertouch
-/// section has one that never does anything.
+/// section has one that never does anything — a key's own pressure as
+/// much as the channel's.
 #[test]
-fn channel_pressure_reaches_the_plugin_and_key_pressure_does_not() {
+fn channel_and_key_pressure_reach_the_plugin() {
     let pressure = MidiMessage {
         received_micros: None,
         message_type: MidiMessageType::ChannelPressure { channel: 0, pressure: 96 },
@@ -27,13 +28,9 @@ fn channel_pressure_reaches_the_plugin_and_key_pressure_does_not() {
     assert_eq!(event.status, 0xD0);
     assert_eq!(event.data1, 96);
 
-    // Polyphonic key pressure parses as `Other` and stays there: nothing
-    // in the rack has a per-key pressure destination.
     let key = MidiMessage::from_bytes(&[0xA0, 60, 96]).expect("parsed");
-    assert!(
-        midi_to_plugin_event(&key).is_none(),
-        "polyphonic key pressure has no destination in the rack"
-    );
+    let event = midi_to_plugin_event(&key).expect("key pressure is dropped");
+    assert_eq!((event.status, event.data1, event.data2), (0xA0, 60, 96));
 }
 
 fn make_note_off(note: u8) -> MidiMessage {
@@ -45,7 +42,7 @@ fn make_note_off(note: u8) -> MidiMessage {
     }
 }
 
-fn setup_mixer() -> (Mixer, Sender<MixerCommand>, Receiver<ClipSnapshot>, Arc<Transport>) {
+pub(super) fn setup_mixer() -> (Mixer, Sender<MixerCommand>, Takes, Arc<Transport>) {
     let (tx, rx) = mixer_command_channel();
     let (clip_tx, clip_rx) = clip_snapshot_channel();
     let master_vu = Arc::new(VuLevels::new());
@@ -54,7 +51,7 @@ fn setup_mixer() -> (Mixer, Sender<MixerCommand>, Receiver<ClipSnapshot>, Arc<Tr
     (mixer, tx, clip_rx, transport)
 }
 
-fn add_armed_synth(tx: &Sender<MixerCommand>, id: usize) -> Arc<TrackHandle> {
+pub(super) fn add_armed_synth(tx: &Sender<MixerCommand>, id: usize) -> Arc<TrackHandle> {
     let handle = Arc::new(TrackHandle::new(id, TrackKind::Instrument));
     handle.config.midi_active.store(true, std::sync::atomic::Ordering::Relaxed);
     handle.config.armed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -506,8 +503,8 @@ fn a_one_beat_loop_keeps_striking() {
         track_id: 0,
         clip_index: 0,
         events: vec![
-            ClipEvent { tick: 0, status: 0x90, data1: 60, data2: 110 },
-            ClipEvent { tick: Transport::PPQ / 2, status: 0x80, data1: 60, data2: 0 },
+            ClipEvent::new(0, 0x90, 60, 110),
+            ClipEvent::new(Transport::PPQ / 2, 0x80, 60, 0),
         ],
     })
     .unwrap();
@@ -573,13 +570,8 @@ fn clip_notes_land_on_the_beat_at_both_device_rates() {
         let mut events = Vec::new();
         for beat in 0..4i64 {
             let on = beat * Transport::PPQ;
-            events.push(ClipEvent { tick: on, status: 0x90, data1: 60, data2: 110 });
-            events.push(ClipEvent {
-                tick: on + Transport::PPQ / 4,
-                status: 0x80,
-                data1: 60,
-                data2: 0,
-            });
+            events.push(ClipEvent::new(on, 0x90, 60, 110));
+            events.push(ClipEvent::new(on + Transport::PPQ / 4, 0x80, 60, 0));
         }
         tx.send(MixerCommand::UpdateClip { track_id: 0, clip_index: 0, events }).unwrap();
         transport.play();
@@ -1272,7 +1264,7 @@ fn the_count_in_clicks_and_then_the_take_rolls() {
 
     transport.set_loop_bars(1, 1);
     transport.set_count_in_bars(1);
-    transport.begin_count_in(true);
+    transport.begin_count_in(true, Transport::PPQ * 4, 0);
 
     // First blocks of the countdown: the click sounds, nothing rolls.
     let mut click_peak = 0.0f32;
@@ -1561,7 +1553,7 @@ fn adding_tracks_does_not_grow_the_track_list() {
 
 /// A plugin that writes whatever it is told to, so the limiter can be
 /// driven with signals no real instrument would produce.
-struct FixedOutput(f32);
+pub(super) struct FixedOutput(pub(super) f32);
 
 impl Plugin for FixedOutput {
     fn info(&self) -> phosphor_plugin::PluginInfo {
@@ -1585,7 +1577,7 @@ impl Plugin for FixedOutput {
     fn reset(&mut self) {}
 }
 
-fn add_fixed_track(tx: &Sender<MixerCommand>, id: usize, value: f32) -> Arc<TrackHandle> {
+pub(super) fn add_fixed_track(tx: &Sender<MixerCommand>, id: usize, value: f32) -> Arc<TrackHandle> {
     let handle = Arc::new(TrackHandle::new(id, TrackKind::Instrument));
     handle.config.set_volume(1.0);
     tx.send(MixerCommand::AddTrack { kind: TrackKind::Instrument, handle: handle.clone() }).unwrap();
@@ -2327,7 +2319,7 @@ fn add_track(tx: &Sender<MixerCommand>, id: usize) -> Arc<TrackHandle> {
     handle
 }
 
-fn apply_all(mixer: &mut Mixer) {
+pub(super) fn apply_all(mixer: &mut Mixer) {
     while !mixer.command_rx.is_empty() {
         mixer.drain_commands();
     }
@@ -2362,7 +2354,7 @@ fn a_pattern_step_and_a_clip_note_land_on_the_same_sample() {
             tx.send(MixerCommand::UpdateClip {
                 track_id: 0,
                 clip_index: 0,
-                events: vec![ClipEvent { tick: 960, status: 0x90, data1: 60, data2: 100 }],
+                events: vec![ClipEvent::new(960, 0x90, 60, 100)],
             })
             .unwrap();
 
@@ -2643,16 +2635,11 @@ fn a_bounced_pattern_renders_identically_to_the_live_one() {
     // Bounced: the same cycle compiled to a clip, played as a clip.
     let bounced = {
         let mut events = Vec::new();
-        crate::pattern::compile_cycle(&block, 0, &mut events);
+        crate::pattern::compile_cycle(&block, 0, None, &mut events);
         assert!(!events.is_empty());
         let clip_events: Vec<ClipEvent> = events
             .iter()
-            .map(|e: &PatternEvent| ClipEvent {
-                tick: e.tick,
-                status: e.status,
-                data1: e.data1,
-                data2: e.data2,
-            })
+            .map(|e: &PatternEvent| e.to_clip_event())
             .collect();
 
         let (mut mixer, tx, transport) = bare_mixer(44_100, 512);
@@ -2739,8 +2726,8 @@ fn pattern_playback_does_not_allocate() {
         events: (0..16)
             .flat_map(|i| {
                 [
-                    ClipEvent { tick: i * 240, status: 0x90, data1: 40, data2: 90 },
-                    ClipEvent { tick: i * 240 + 120, status: 0x80, data1: 40, data2: 0 },
+                    ClipEvent::new(i * 240, 0x90, 40, 90),
+                    ClipEvent::new(i * 240 + 120, 0x80, 40, 0),
                 ]
             })
             .collect(),
@@ -2866,7 +2853,7 @@ use crate::fx::{db_to_gain, FxParamInfo, Gain, MAX_FX_SLOTS};
 
 /// Attach a handle to one of the bus strips, the way the front end does
 /// at start-up: an `AddTrack` carrying a bus kind.
-fn attach_bus(tx: &Sender<MixerCommand>, kind: TrackKind) -> Arc<TrackHandle> {
+pub(super) fn attach_bus(tx: &Sender<MixerCommand>, kind: TrackKind) -> Arc<TrackHandle> {
     let handle = Arc::new(TrackHandle::new(usize::MAX, kind));
     handle.config.set_volume(1.0);
     tx.send(MixerCommand::AddTrack { kind, handle: handle.clone() }).unwrap();
@@ -2895,15 +2882,18 @@ fn render(mixer: &mut Mixer, transport: &Transport, frames: usize, blocks: usize
 ///
 /// It used to be wrong for a second reason as well: the decay fired on
 /// equality, so a steady signal alternated between the true peak and 85%
-/// of it. `publish_vu` holds on equality now, and this still takes the
+/// of it. `VuLevels::publish` holds on equality now, and this still takes the
 /// maximum because settling is the thing it is really waiting for.
+///
+/// The meter falls 20 dB a second (see `engine::vu_release`), so settling
+/// is waited out in time: three seconds covers any drop these tests make.
 fn settled_vu(
     mixer: &mut Mixer,
     transport: &Transport,
     frames: usize,
     handle: &TrackHandle,
 ) -> (f32, f32) {
-    let _ = render(mixer, transport, frames, 40);
+    let _ = render(mixer, transport, frames, 3 * 44_100 / frames);
     let first = handle.vu.get();
     let _ = render(mixer, transport, frames, 1);
     let second = handle.vu.get();
@@ -3143,7 +3133,7 @@ fn the_pan_centre_changes_no_existing_render() {
 #[test]
 fn a_send_reaches_the_bus_at_the_level_it_was_given() {
     let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
-    let bus = attach_bus(&tx, TrackKind::SendA);
+    let bus = attach_bus(&tx, TrackKind::Return(ReturnSlot::at(0)));
     let _track = add_fixed_track(&tx, 0, 0.25);
     apply_all(&mut mixer);
     transport.play();
@@ -3151,7 +3141,7 @@ fn a_send_reaches_the_bus_at_the_level_it_was_given() {
     for send_db in [0.0f32, -6.0, -12.0, -20.0] {
         tx.send(MixerCommand::SetSendLevel {
             track_id: 0,
-            send: SendSlot::A,
+            send: ReturnSlot::at(0),
             gain: db_to_gain(send_db),
         })
         .unwrap();
@@ -3171,9 +3161,9 @@ fn a_send_reaches_the_bus_at_the_level_it_was_given() {
 #[test]
 fn muting_a_track_kills_its_sends() {
     let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
-    let bus = attach_bus(&tx, TrackKind::SendA);
+    let bus = attach_bus(&tx, TrackKind::Return(ReturnSlot::at(0)));
     let handle = add_fixed_track(&tx, 0, 0.25);
-    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: SendSlot::A, gain: 1.0 })
+    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: ReturnSlot::at(0), gain: 1.0 })
         .unwrap();
     apply_all(&mut mixer);
     transport.play();
@@ -3185,9 +3175,39 @@ fn muting_a_track_kills_its_sends() {
     handle.config.muted.store(true, std::sync::atomic::Ordering::Relaxed);
     let out = render(&mut mixer, &transport, 256, 1);
     assert_eq!(peak_of(&out), 0.0, "a muted track was still audible");
-    // The meter decays rather than snapping, so run it out.
-    let _ = render(&mut mixer, &transport, 256, 60);
+    // The meter falls 20 dB a second rather than snapping, so run it out.
+    let _ = render(&mut mixer, &transport, 256, 3 * 44_100 / 256);
     assert!(bus.vu.get().0 < 1.0e-3, "the send survived the mute");
+}
+
+/// The master's fader and mute are heard: −6 dB is half the level, mute is
+/// silence, and a master at unity leaves every sample exactly as a mix with
+/// no master handle at all.
+#[test]
+fn the_master_fader_and_mute_reach_the_sound() {
+    let render_with = |master: Option<f32>, muted: bool| {
+        let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
+        if let Some(volume) = master {
+            let handle = attach_bus(&tx, TrackKind::Master);
+            handle.config.set_volume(volume);
+            handle.config.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _track = add_fixed_track(&tx, 0, 0.25);
+        apply_all(&mut mixer);
+        transport.play();
+        render(&mut mixer, &transport, 256, 4)
+    };
+    let bare = render_with(None, false);
+    assert!(peak_of(&bare) > 0.2, "the reference was silent");
+    let unity = render_with(Some(1.0), false);
+    assert!(
+        unity.iter().zip(&bare).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "a master at unity changed the mix"
+    );
+    let half = render_with(Some(0.5), false);
+    let ratio = peak_of(&half) / peak_of(&bare);
+    assert!((ratio - 0.5).abs() < 1.0e-4, "−6 dB on the master gave {ratio}");
+    assert_eq!(peak_of(&render_with(Some(1.0), true)), 0.0, "a muted master was heard");
 }
 
 /// Solo is about the tracks. A soloed track still has its reverb, so the
@@ -3195,10 +3215,10 @@ fn muting_a_track_kills_its_sends() {
 #[test]
 fn a_solo_leaves_the_buses_audible() {
     let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
-    let bus = attach_bus(&tx, TrackKind::SendA);
+    let bus = attach_bus(&tx, TrackKind::Return(ReturnSlot::at(0)));
     let handle = add_fixed_track(&tx, 0, 0.25);
     let _other = add_fixed_track(&tx, 1, 0.25);
-    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: SendSlot::A, gain: 1.0 })
+    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: ReturnSlot::at(0), gain: 1.0 })
         .unwrap();
     apply_all(&mut mixer);
     transport.play();
@@ -3218,9 +3238,9 @@ fn a_solo_leaves_the_buses_audible() {
 #[test]
 fn a_send_is_tapped_after_the_pan() {
     let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
-    let bus = attach_bus(&tx, TrackKind::SendA);
+    let bus = attach_bus(&tx, TrackKind::Return(ReturnSlot::at(0)));
     let _track = add_fixed_track(&tx, 0, 0.25);
-    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: SendSlot::A, gain: 1.0 })
+    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: ReturnSlot::at(0), gain: 1.0 })
         .unwrap();
     tx.send(MixerCommand::SetPan { track_id: 0, pan: -1.0 }).unwrap();
     apply_all(&mut mixer);
@@ -3239,12 +3259,12 @@ fn a_send_is_tapped_after_the_pan() {
 #[test]
 fn the_bus_meter_reads_after_the_bus_chain() {
     let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
-    let bus = attach_bus(&tx, TrackKind::SendA);
+    let bus = attach_bus(&tx, TrackKind::Return(ReturnSlot::at(0)));
     let _track = add_fixed_track(&tx, 0, 0.5);
-    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: SendSlot::A, gain: 1.0 })
+    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: ReturnSlot::at(0), gain: 1.0 })
         .unwrap();
     tx.send(MixerCommand::AddFx {
-        target: FxTarget::BusA,
+        target: FxTarget::Return(ReturnSlot::at(0)),
         slot: 0,
         effect: Box::new(Gain::at(-6.0)),
     })
@@ -3262,9 +3282,9 @@ fn the_bus_meter_reads_after_the_bus_chain() {
 #[test]
 fn the_bus_return_level_is_its_fader() {
     let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
-    let bus = attach_bus(&tx, TrackKind::SendA);
+    let bus = attach_bus(&tx, TrackKind::Return(ReturnSlot::at(0)));
     let _track = add_fixed_track(&tx, 0, 0.25);
-    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: SendSlot::A, gain: 1.0 })
+    tx.send(MixerCommand::SetSendLevel { track_id: 0, send: ReturnSlot::at(0), gain: 1.0 })
         .unwrap();
     apply_all(&mut mixer);
     transport.play();
@@ -3386,7 +3406,7 @@ fn the_master_chain_runs_before_the_limiter() {
 
 /// An effect that replaces its input with the key it was given, so a test
 /// can see exactly which block of which track reached it.
-struct KeyCopy;
+pub(super) struct KeyCopy;
 
 impl Effect for KeyCopy {
     fn name(&self) -> &'static str {
@@ -3415,6 +3435,11 @@ impl Effect for KeyCopy {
     fn wants_key(&self) -> bool {
         true
     }
+}
+
+/// Listen to the key of slot 0 on `track`, or to none.
+pub(super) fn listen(track: Option<usize>) -> MixerCommand {
+    MixerCommand::SetKeyListen { listen: track.map(|track| KeyListen { track, slot: 0 }) }
 }
 
 /// **The key tap.** A track keyed to another one gets that track's
@@ -3465,6 +3490,7 @@ fn a_key_is_the_same_block_whatever_the_order() {
         .unwrap();
         tx.send(MixerCommand::SetKeySource {
             track_id: keyed_id,
+            slot: 0,
             source: Some(source_id),
         })
         .unwrap();
@@ -3517,7 +3543,7 @@ fn a_deleted_key_track_falls_back_to_internal() {
         effect: Box::new(KeyCopy),
     })
     .unwrap();
-    tx.send(MixerCommand::SetKeySource { track_id: 1, source: Some(7) }).unwrap();
+    tx.send(MixerCommand::SetKeySource { track_id: 1, slot: 0, source: Some(7) }).unwrap();
     apply_all(&mut mixer);
     transport.play();
 
@@ -3554,7 +3580,10 @@ fn key_listen_plays_the_key() {
     tx.send(MixerCommand::SetInstrument { track_id: 0, instrument: Box::new(Ramp::new()) })
         .unwrap();
     let _keyed = add_fixed_track(&tx, 1, 0.25);
-    tx.send(MixerCommand::SetKeySource { track_id: 1, source: Some(0) }).unwrap();
+    // A key belongs to a slot: a unity gain holds this one, an effect that
+    // does not listen to it — what a key listen auditions all the same.
+    tx.send(MixerCommand::AddFx { target: FxTarget::Track(1), slot: 0, effect: Box::new(Gain::at(0.0)) }).unwrap();
+    tx.send(MixerCommand::SetKeySource { track_id: 1, slot: 0, source: Some(0) }).unwrap();
     apply_all(&mut mixer);
     transport.play();
 
@@ -3563,7 +3592,7 @@ fn key_listen_plays_the_key() {
     assert!((peak_of(&plain) - 0.25).abs() < 1.0e-6, "the rig was not what it says");
 
     // On: the keyed track is the ramp, and the ramp is nothing like 0.25.
-    tx.send(MixerCommand::SetKeyListen { track: Some(1) }).unwrap();
+    tx.send(MixerCommand::SetKeyListen { listen: Some(KeyListen { track: 1, slot: 0 }) }).unwrap();
     apply_all(&mut mixer);
     assert_eq!(mixer.key_listen(), Some(1));
     let listened = render(&mut mixer, &transport, 64, 4);
@@ -3602,23 +3631,23 @@ fn only_one_key_listen_is_ever_armed() {
     let (mut mixer, tx, _clip_rx, _transport) = setup_mixer();
     let _a = add_fixed_track(&tx, 0, 0.25);
     let _b = add_fixed_track(&tx, 1, 0.5);
-    tx.send(MixerCommand::SetKeyListen { track: Some(0) }).unwrap();
+    tx.send(listen(Some(0))).unwrap();
     apply_all(&mut mixer);
     assert_eq!(mixer.key_listen(), Some(0));
 
-    tx.send(MixerCommand::SetKeyListen { track: Some(1) }).unwrap();
+    tx.send(listen(Some(1))).unwrap();
     apply_all(&mut mixer);
     assert_eq!(mixer.key_listen(), Some(1), "the second arming did not take");
 
     // A track that does not exist is refused rather than stored, so the
     // flag cannot outlive what it names.
-    tx.send(MixerCommand::SetKeyListen { track: Some(99) }).unwrap();
+    tx.send(listen(Some(99))).unwrap();
     apply_all(&mut mixer);
     assert_eq!(mixer.key_listen(), None);
 
-    tx.send(MixerCommand::SetKeyListen { track: Some(0) }).unwrap();
+    tx.send(listen(Some(0))).unwrap();
     apply_all(&mut mixer);
-    tx.send(MixerCommand::SetKeyListen { track: None }).unwrap();
+    tx.send(listen(None)).unwrap();
     apply_all(&mut mixer);
     assert_eq!(mixer.key_listen(), None, "it could not be switched off");
 }
@@ -3634,7 +3663,7 @@ fn key_listen_clears_itself_on_a_stop() {
     let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
     let _a = add_fixed_track(&tx, 0, 0.25);
     transport.play();
-    tx.send(MixerCommand::SetKeyListen { track: Some(0) }).unwrap();
+    tx.send(listen(Some(0))).unwrap();
     apply_all(&mut mixer);
     let _ = render(&mut mixer, &transport, 64, 1);
     assert_eq!(mixer.key_listen(), Some(0));
@@ -3645,7 +3674,7 @@ fn key_listen_clears_itself_on_a_stop() {
 
     // Armed while stopped, it stays armed — auditioning a key against
     // live playing is a thing people do.
-    tx.send(MixerCommand::SetKeyListen { track: Some(0) }).unwrap();
+    tx.send(listen(Some(0))).unwrap();
     apply_all(&mut mixer);
     let _ = render(&mut mixer, &transport, 64, 4);
     assert_eq!(mixer.key_listen(), Some(0));
@@ -3667,7 +3696,7 @@ fn key_listen_with_no_external_key_plays_the_track_itself() {
         effect: Box::new(Gain::at(-20.0)),
     })
     .unwrap();
-    tx.send(MixerCommand::SetKeyListen { track: Some(0) }).unwrap();
+    tx.send(listen(Some(0))).unwrap();
     apply_all(&mut mixer);
     transport.play();
     let _ = handle;
@@ -3688,9 +3717,83 @@ fn key_listen_with_no_external_key_plays_the_track_itself() {
 fn a_track_cannot_key_off_itself() {
     let (mut mixer, tx, _clip_rx, _transport) = setup_mixer();
     let _track = add_fixed_track(&tx, 3, 0.5);
-    tx.send(MixerCommand::SetKeySource { track_id: 3, source: Some(3) }).unwrap();
+    tx.send(MixerCommand::AddFx { target: FxTarget::Track(3), slot: 0, effect: Box::new(KeyCopy) }).unwrap();
+    tx.send(MixerCommand::SetKeySource { track_id: 3, slot: 0, source: Some(3) }).unwrap();
     apply_all(&mut mixer);
-    assert_eq!(mixer.tracks[0].key_source, None);
+    assert_eq!(mixer.tracks[0].chain.slot(0).unwrap().key().source(), None);
+}
+
+/// Adds its key to what it is handed: two of these on one strip, keyed
+/// off two tracks, show whether each slot hears its own key.
+struct KeyAdd;
+
+impl Effect for KeyAdd {
+    fn name(&self) -> &'static str {
+        "keyadd"
+    }
+    fn init(&mut self, _sample_rate: f64, _max_buffer_size: usize) {}
+    fn process(&mut self, left: &mut [f32], right: &mut [f32], ctx: &FxContext<'_>) {
+        if let Some((key_l, key_r)) = ctx.key {
+            left.iter_mut().zip(key_l).for_each(|(s, k)| *s += k);
+            right.iter_mut().zip(key_r).for_each(|(s, k)| *s += k);
+        }
+    }
+    fn reset(&mut self) {}
+    fn parameter_count(&self) -> usize {
+        0
+    }
+    fn parameter_info(&self, _index: usize) -> Option<FxParamInfo> {
+        None
+    }
+    fn get_parameter(&self, _index: usize) -> f32 {
+        0.0
+    }
+    fn set_parameter(&mut self, _index: usize, _value: f32) {}
+    fn wants_key(&self) -> bool {
+        true
+    }
+}
+
+/// **One key per insert.** Two slots on one strip, keyed off two different
+/// tracks, each hear their own — a vocoder hearing the voice and a ducker
+/// after it hearing the kick — and moving a slot takes its key with it.
+#[test]
+fn each_slot_hears_its_own_key() {
+    let (mut mixer, tx, _clip_rx, transport) = setup_mixer();
+    // Two muted sources, at levels that cannot be confused with each other
+    // or with the keyed track's own.
+    for (id, level) in [(0, 0.25f32), (1, 0.125)] {
+        let handle = add_fixed_track(&tx, id, level);
+        handle.config.muted.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _keyed = add_fixed_track(&tx, 2, 0.0625);
+    tx.send(MixerCommand::AddFx { target: FxTarget::Track(2), slot: 0, effect: Box::new(KeyAdd) }).unwrap();
+    tx.send(MixerCommand::AddFx { target: FxTarget::Track(2), slot: 1, effect: Box::new(Gain::at(-6.0)) }).unwrap();
+    tx.send(MixerCommand::AddFx { target: FxTarget::Track(2), slot: 2, effect: Box::new(KeyCopy) }).unwrap();
+    tx.send(MixerCommand::SetKeySource { track_id: 2, slot: 0, source: Some(0) }).unwrap();
+    tx.send(MixerCommand::SetKeySource { track_id: 2, slot: 2, source: Some(1) }).unwrap();
+    apply_all(&mut mixer);
+    transport.play();
+
+    // The last slot copies its own key over everything before it: the
+    // strip is the second source, never the first.
+    let peak = peak_of(&render(&mut mixer, &transport, 128, 2));
+    assert!((peak - 0.125).abs() < 1.0e-6, "slot 2 did not hear its own key: {peak}");
+
+    // The copier moved to the front: now the adder hears the first source
+    // after it, the gain after both.
+    tx.send(MixerCommand::MoveFx { target: FxTarget::Track(2), from: 2, to: 0 }).unwrap();
+    apply_all(&mut mixer);
+    let peak = peak_of(&render(&mut mixer, &transport, 128, 2));
+    let expected = (0.125 + 0.25) * db_to_gain(-6.0);
+    assert!((peak - expected).abs() < 1.0e-4, "a moved slot left its key behind: {peak} vs {expected}");
+
+    // Taken out, the copier's key goes with it; the adder keeps its own.
+    tx.send(MixerCommand::RemoveFx { target: FxTarget::Track(2), slot: 0 }).unwrap();
+    apply_all(&mut mixer);
+    let peak = peak_of(&render(&mut mixer, &transport, 128, 2));
+    let expected = (0.0625 + 0.25) * db_to_gain(-6.0);
+    assert!((peak - expected).abs() < 1.0e-4, "removing one slot moved another's key: {peak} vs {expected}");
 }
 
 /// A ramp, so that every sample of a block is a different number and a
@@ -3750,8 +3853,8 @@ fn a_full_insert_layer_does_not_allocate() {
     let (clip_tx, _clip_rx) = clip_snapshot_channel();
     let mut mixer = Mixer::new(rx, Arc::new(VuLevels::new()), clip_tx, 48_000, max_frames);
     let transport = Arc::new(Transport::new(120.0));
-    attach_bus(&tx, TrackKind::SendA);
-    attach_bus(&tx, TrackKind::SendB);
+    attach_bus(&tx, TrackKind::Return(ReturnSlot::at(0)));
+    attach_bus(&tx, TrackKind::Return(ReturnSlot::at(1)));
     attach_bus(&tx, TrackKind::Master);
 
     for id in 0..4 {
@@ -3764,37 +3867,30 @@ fn a_full_insert_layer_does_not_allocate() {
         })
         .unwrap();
         for slot in 0..MAX_FX_SLOTS {
-            tx.send(MixerCommand::AddFx {
-                target: FxTarget::Track(id),
-                slot,
-                effect: Box::new(Gain::at(-0.5)),
-            })
-            .unwrap();
+            // Track 0's first slot listens to a key; every other is a gain.
+            let effect: Box<dyn Effect> = if id == 0 && slot == 0 { Box::new(KeyCopy) } else { Box::new(Gain::at(-0.5)) };
+            tx.send(MixerCommand::AddFx { target: FxTarget::Track(id), slot, effect }).unwrap();
         }
         tx.send(MixerCommand::SetPan { track_id: id, pan: (id as f32 - 1.5) / 1.5 })
             .unwrap();
         tx.send(MixerCommand::SetSendLevel {
             track_id: id,
-            send: SendSlot::A,
+            send: ReturnSlot::at(0),
             gain: 0.5,
         })
         .unwrap();
         tx.send(MixerCommand::SetSendLevel {
             track_id: id,
-            send: SendSlot::B,
+            send: ReturnSlot::at(1),
             gain: 0.25,
         })
         .unwrap();
     }
-    // A key that resolves, on a chain that asks for one.
-    tx.send(MixerCommand::AddFx {
-        target: FxTarget::Track(0),
-        slot: 0,
-        effect: Box::new(KeyCopy),
-    })
-    .unwrap();
-    tx.send(MixerCommand::SetKeySource { track_id: 0, source: Some(3) }).unwrap();
-    for target in [FxTarget::BusA, FxTarget::BusB, FxTarget::Master] {
+    // A key that resolves, on a slot that asks for one — and, on another
+    // track, one on a slot that does not, which only a key listen resolves.
+    tx.send(MixerCommand::SetKeySource { track_id: 0, slot: 0, source: Some(3) }).unwrap();
+    tx.send(MixerCommand::SetKeySource { track_id: 2, slot: 0, source: Some(1) }).unwrap();
+    for target in [FxTarget::Return(ReturnSlot::at(0)), FxTarget::Return(ReturnSlot::at(1)), FxTarget::Master] {
         for slot in 0..MAX_FX_SLOTS {
             tx.send(MixerCommand::AddFx {
                 target,
@@ -3828,10 +3924,10 @@ fn a_full_insert_layer_does_not_allocate() {
             // block that copies a whole key over a track's output is
             // inside the measurement too.
             if block == 6 {
-                tx.send(MixerCommand::SetKeyListen { track: Some(2) }).unwrap();
+                tx.send(listen(Some(2))).unwrap();
             }
             if block == 12 {
-                tx.send(MixerCommand::SetKeyListen { track: None }).unwrap();
+                tx.send(listen(None)).unwrap();
             }
             mixer.process(&mut output, &[], &transport);
             transport.advance(max_frames as u32, 48_000);
@@ -3881,7 +3977,7 @@ fn a_short_block_through_a_full_chain_does_not_allocate() {
 #[test]
 fn a_panic_drops_the_insert_tails() {
     let (mut mixer, tx, _clip_rx, _transport) = setup_mixer();
-    attach_bus(&tx, TrackKind::SendA);
+    attach_bus(&tx, TrackKind::Return(ReturnSlot::at(0)));
     let _track = add_fixed_track(&tx, 0, 0.5);
     tx.send(MixerCommand::AddFx {
         target: FxTarget::Track(0),
@@ -3890,7 +3986,7 @@ fn a_panic_drops_the_insert_tails() {
     })
     .unwrap();
     tx.send(MixerCommand::AddFx {
-        target: FxTarget::BusA,
+        target: FxTarget::Return(ReturnSlot::at(0)),
         slot: 0,
         effect: Box::new(Tail::default()),
     })
@@ -3905,7 +4001,7 @@ fn a_panic_drops_the_insert_tails() {
     assert!(peak > 0.0, "nothing was rendered, so this proves nothing");
     mixer.process(&mut output, &[], &_transport);
     assert!(
-        mixer.bus_a.buf_l.iter().all(|s| *s == 0.0),
+        mixer.returns[0].buf_l.iter().all(|s| *s == 0.0),
         "the bus kept a tail through the panic"
     );
 }
@@ -3949,23 +4045,103 @@ impl Effect for Tail {
 #[test]
 fn a_steady_signal_holds_the_meter_still() {
     let vu = VuLevels::new();
+    let release = crate::engine::vu_release(256, 48_000.0);
     for _ in 0..8 {
-        publish_vu(&vu, 0.5, 0.25);
+        vu.publish(0.5, 0.25, release);
     }
     assert_eq!(vu.get(), (0.5, 0.25));
     // Ten more blocks of exactly the same level do not move it.
     for _ in 0..10 {
-        publish_vu(&vu, 0.5, 0.25);
+        vu.publish(0.5, 0.25, release);
         assert_eq!(vu.get(), (0.5, 0.25), "a level that is not moving moved the meter");
     }
 
     // ...and a signal that stops still falls.
-    publish_vu(&vu, 0.0, 0.0);
+    vu.publish(0.0, 0.0, release);
     let (l, r) = vu.get();
     assert!(l < 0.5 && l > 0.0, "the meter did not decay: {l}");
     assert!(r < 0.25 && r > 0.0);
 
     // ...and a louder block is taken at once.
-    publish_vu(&vu, 0.9, 0.9);
+    vu.publish(0.9, 0.9, release);
     assert_eq!(vu.get(), (0.9, 0.9));
+}
+
+/// A block at full scale lights the clip latch, which holds until the UI
+/// takes it once — the level beside it has fallen long before a frame is
+/// drawn, so the clip light cannot be read off the level.
+#[test]
+fn a_full_scale_block_is_told_once() {
+    let vu = VuLevels::new();
+    let release = crate::engine::vu_release(256, 48_000.0);
+    vu.publish(0.99, 0.5, release);
+    assert!(!vu.take_over(), "under full scale is not a clip");
+    vu.publish(0.5, 1.0, release);
+    for _ in 0..20 {
+        vu.publish(0.0, 0.0, release);
+    }
+    assert!(vu.take_over(), "the clip was lost before it was read");
+    assert!(!vu.take_over(), "one clip was told twice");
+}
+
+/// A meter falls by time, not by blocks: a second of silence takes it down
+/// 20 dB whatever the block size, so a drum hit holds a 10 dB cell of the
+/// track meter for half a second rather than for a frame or two.
+#[test]
+fn a_meter_falls_twenty_db_a_second_at_any_block_size() {
+    for (frames, rate) in [(64, 44_100), (256, 48_000), (1024, 96_000)] {
+        let vu = VuLevels::new();
+        vu.publish(1.0, 1.0, 1.0);
+        let release = crate::engine::vu_release(frames, rate as f32);
+        for _ in 0..(rate / frames) {
+            vu.publish(0.0, 0.0, release);
+        }
+        let fallen = 20.0 * vu.get().0.log10();
+        assert!((-20.5..=-19.5).contains(&fallen), "{frames} frames at {rate}: fell {fallen} dB in a second");
+    }
+}
+
+/// The step clock follows the song's tempo map: a beat a half second
+/// apart at 120, then a quarter second apart once the map jumps to 240 —
+/// every hit played once, none lost or doubled where the change falls
+/// inside a block.
+#[test]
+fn the_sequencer_follows_a_tempo_change() {
+    use crate::tempo_map::{TempoMap, TempoPoint};
+    const RATE: u32 = 48_000;
+    let frames = 470usize;
+    let (mut mixer, tx, transport) = bare_mixer(RATE, 512);
+    let _track = add_track(&tx, 0);
+    tx.send(MixerCommand::SetPattern { track_id: 0, slot: 0, block: kick_pattern(&[0, 4, 8, 12]) }).unwrap();
+    let map = TempoMap::new(
+        vec![
+            TempoPoint { tick: 0, centibpm: 12_000, ramp: false },
+            TempoPoint { tick: 3840, centibpm: 24_000, ramp: false },
+        ],
+        Vec::new(),
+    );
+    tx.send(MixerCommand::SetTempoMap(Arc::new(map))).unwrap();
+    apply_all(&mut mixer);
+
+    transport.play();
+    let mut output = vec![0.0f32; frames * 2];
+    let mut hits = Vec::new();
+    let mut at = 0usize;
+    while at < RATE as usize * 3 {
+        mixer.process(&mut output, &[], &transport);
+        hits.extend(note_ons(&mixer.tracks[0]).map(|e| at + e.sample_offset as usize));
+        transport.advance_on(frames as u32, RATE, mixer.tempo_map());
+        at += frames;
+    }
+    let want = [0i64, 24_000, 48_000, 72_000, 96_000, 108_000, 120_000, 132_000, 144_000];
+    assert_eq!(hits.len(), want.len(), "hits at {hits:?}");
+    for (i, (got, want)) in hits.iter().zip(want).enumerate() {
+        // A tick is 25 frames at 120 and 12.5 at 240; a step lands a tick
+        // or two late at most. The one block that straddles the change
+        // places its events by the block's average tempo, which can put
+        // the downbeat of the change a few milliseconds either side.
+        let error = *got as i64 - want;
+        let (early, late) = if i == 4 { (160, 160) } else { (0, 51) };
+        assert!(error >= -early && error <= late, "hit {i} at {got}, wanted {want}: {hits:?}");
+    }
 }

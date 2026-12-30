@@ -77,6 +77,11 @@ pub const MAX_GAIN: f32 = 4.0;
 /// Pan travel, hard left to hard right.
 pub const PAN_RANGE: RangeInclusive<f32> = -1.0..=1.0;
 
+/// How far a repitched layer's tempo sync may speed it up or slow it down:
+/// three octaves either way, the same eight-to-one a stretch is held to.
+/// Past it a loop is no longer the loop.
+pub const SPEED_RANGE: RangeInclusive<f32> = 0.125..=8.0;
+
 /// Bring a semitone offset inside [`TUNE_ST_RANGE`], from whatever width it
 /// was worked out in.
 ///
@@ -134,6 +139,50 @@ impl SamplePcm {
     /// Number of frames (samples per channel).
     pub fn frames(&self) -> u64 {
         (self.data.len() / usize::from(self.channels.max(1))) as u64
+    }
+
+    /// The sound at fractional frame `pos`, read through a cubic
+    /// (Catmull-Rom) interpolator, as a left/right pair — a mono buffer
+    /// answers the same value on both sides.
+    ///
+    /// The taps are clamped to `start..end` (frames, `end` exclusive), so
+    /// the interpolator never leaks audio a trim cut off. The one reader
+    /// every player of a buffer shares: the sampler's voices and the
+    /// mixer's audio clips hear a file through the same arithmetic.
+    #[inline]
+    #[must_use]
+    pub fn read_cubic(&self, pos: f64, start: f64, end: f64) -> (f32, f32) {
+        let channels = usize::from(self.channels.max(1));
+        let lo = start.max(0.0) as usize;
+        let hi = (end as usize).saturating_sub(1).max(lo);
+        let base = pos.floor();
+        let t = (pos - base) as f32;
+        let i = base.max(0.0) as usize;
+
+        let clamp = |f: usize| f.clamp(lo, hi);
+        let i0 = clamp(i.saturating_sub(1));
+        let i1 = clamp(i);
+        let i2 = clamp(i + 1);
+        let i3 = clamp(i + 2);
+
+        let tap = |frame: usize, ch: usize| -> f32 {
+            self.data.get(frame * channels + ch).copied().unwrap_or(0.0)
+        };
+        let interp = |p0: f32, p1: f32, p2: f32, p3: f32| -> f32 {
+            let t2 = t * t;
+            let t3 = t2 * t;
+            0.5 * (2.0 * p1
+                + (p2 - p0) * t
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
+        };
+
+        let l = interp(tap(i0, 0), tap(i1, 0), tap(i2, 0), tap(i3, 0));
+        if channels >= 2 {
+            (l, interp(tap(i0, 1), tap(i1, 1), tap(i2, 1), tap(i3, 1)))
+        } else {
+            (l, l)
+        }
     }
 }
 
@@ -283,6 +332,11 @@ pub struct PadLayer {
     /// a session migration.
     pub vel_lo: u8,
     pub vel_hi: u8,
+    /// Playback speed on top of every pitch control, 1.0 for none: the
+    /// song's tempo over the loop's when the layer is synced by repitch,
+    /// which moves its pitch with its speed the way a turntable does.
+    /// Every other sync mode is a render, so it arrives here as 1.0.
+    pub speed: f32,
 }
 
 impl PadLayer {
@@ -301,6 +355,7 @@ impl PadLayer {
             mute: false,
             vel_lo: 0,
             vel_hi: 127,
+            speed: 1.0,
         }
     }
 }
@@ -321,6 +376,11 @@ pub fn clamp_layer(layer: PadLayer) -> PadLayer {
         tune_cents: clamp_pitch_cents(i32::from(layer.tune_cents)),
         vel_lo,
         vel_hi,
+        speed: if layer.speed.is_finite() {
+            layer.speed.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end())
+        } else {
+            1.0
+        },
         ..layer
     }
 }

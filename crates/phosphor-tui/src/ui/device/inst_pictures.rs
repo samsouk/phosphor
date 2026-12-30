@@ -1,0 +1,180 @@
+//! An instrument's pictures, drawn from its own arithmetic: the envelope,
+//! the filter, the LFO — or, on the DX7, the algorithm and an operator's
+//! envelope. One function per picture, shared by the panel's strip, the
+//! face and the chain's thumbnails, so the three can never draw the same
+//! sound three ways.
+
+use phosphor_app::device::pictures::{Pictures, Subtractive, WavetableLayer};
+use phosphor_app::device::sections::Picture;
+use phosphor_app::state::InstrumentType;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+
+use crate::ui::kit::pictures::{self as pic, Stage};
+
+/// What a picture is drawn from: the instrument, its panel, the rate the
+/// engine runs at, and which of its layers (a CS-80's channel; 0 for every
+/// other instrument).
+#[derive(Clone, Copy)]
+pub(crate) struct Sound<'a> {
+    pub instrument: InstrumentType,
+    pub params: &'a [f32],
+    pub sample_rate: f64,
+    pub layer: usize,
+    /// A wavetable synth's drawn LFO curves, where it has any.
+    pub curves: Option<&'a [phosphor_plugin::curve::Curve]>,
+    /// A wavetable synth's own tables.
+    pub user: Option<&'a phosphor_app::wavetable::user::UserTables>,
+}
+
+/// The four-stage envelope stage a control of an `a d s r` section is, by
+/// its place in the section; `None` in a section laid out any other way.
+#[must_use]
+pub(crate) fn stage_of(section_len: usize, offset: usize) -> Option<Stage> {
+    (section_len == 4).then(|| [Stage::Attack, Stage::Decay, Stage::Sustain, Stage::Release][offset.min(3)])
+}
+
+/// Draw picture `kind` of `sound` into `area`. `hot` lights it as the one
+/// the cursor's controls change, `stage` the envelope stage under the
+/// cursor. Draws nothing for an instrument without that picture.
+pub(crate) fn draw(buf: &mut Buffer, area: Rect, sound: Sound, kind: Picture, ink: Color, hot: bool, stage: Option<Stage>) {
+    match phosphor_app::device::pictures::pictures(sound.instrument, sound.layer) {
+        Some(Pictures::Subtractive(set)) => subtractive(buf, area, sound, set, kind, ink, hot, stage),
+        Some(Pictures::Fm) => super::fm::draw(buf, area, sound, kind, ink, hot),
+        // The organ's picture is its drawbars, drawn by its own face and
+        // strip (`organ_face`), not one of these four.
+        Some(Pictures::Organ) | None => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subtractive(buf: &mut Buffer, area: Rect, sound: Sound, set: &Subtractive, kind: Picture, ink: Color, hot: bool, stage: Option<Stage>) {
+    let p = sound.params;
+    match kind {
+        Picture::FilterEnv | Picture::AmpEnv => {
+            let shape = if kind == Picture::FilterEnv { (set.filter_env)(p) } else { (set.amp_env)(p) };
+            pic::envelope(buf, area, &shape, ink, stage.filter(|_| hot), None);
+        }
+        Picture::Filter => {
+            let response = |hz: f64| (set.filter_db)(p, hz, sound.sample_rate);
+            pic::filter(buf, area, (set.corner_hz)(p), &response, ink, hot);
+        }
+        Picture::Lfo => {
+            let ink = if hot { crate::theme::glow().accent } else { ink };
+            if let Some(curve) = drawn_lfo(sound) {
+                super::curve::picture(buf, area, &curve, 2.0, ink, None);
+                return;
+            }
+            let lfo = (set.lfo)(p);
+            // Three cycles after the delay, or a second's worth of a slow
+            // one, so the delay and the wave both have room to be seen.
+            let span = lfo.hold + lfo.fade + (3.0 / lfo.hz.max(0.05)).min(4.0);
+            pic::wave(buf, area, &|x| lfo.level(x * span), ink, None);
+        }
+        Picture::Table => {
+            if let Some((table, position)) = wavetable(sound) {
+                pic::table::table(buf, area, &table, position, ink, hot);
+            }
+        }
+    }
+}
+
+/// The table the page's oscillator plays and where its position knob is,
+/// on a wavetable synth — the oscillator being the section's layer.
+fn wavetable(sound: Sound) -> Option<(std::sync::Arc<phosphor_plugin::wavetable::Wavetable>, f32)> {
+    use phosphor_dsp::wavetable::panel::{osc, osc_param};
+    if sound.instrument != InstrumentType::Wavetable {
+        return None;
+    }
+    let o = sound.layer;
+    let none = Default::default();
+    let table = phosphor_app::wavetable::user::tables_of(sound.params, sound.user.unwrap_or(&none)).get(o)?.clone();
+    Some((table, sound.params.get(osc_param(o, osc::POS)).copied().unwrap_or(0.0)))
+}
+
+/// A picture's title words: what it is and the numbers that shape it.
+#[must_use]
+pub(crate) fn caption(sound: Sound, kind: Picture) -> String {
+    let set = match phosphor_app::device::pictures::pictures(sound.instrument, sound.layer) {
+        Some(Pictures::Subtractive(set)) => set,
+        Some(Pictures::Fm) => return super::fm::caption(sound, kind),
+        Some(Pictures::Organ) | None => return String::new(),
+    };
+    let p = sound.params;
+    let secs = |s: f64| if s < 1.0 { format!("{:.0}ms", s * 1000.0) } else { format!("{s:.1}s") };
+    match kind {
+        Picture::FilterEnv | Picture::AmpEnv => {
+            let shape = if kind == Picture::FilterEnv { (set.filter_env)(p) } else { (set.amp_env)(p) };
+            let name = match wavetable_layer(sound) {
+                // The wavetable synth's envelopes go where the matrix sends
+                // them, so each is named by its number.
+                Some(row) => format!("ENV {}", 1 + if kind == Picture::FilterEnv { row.filter_env } else { row.amp_env }),
+                None if kind == Picture::FilterEnv => "FILTER ENV".into(),
+                None => "AMP ENV".into(),
+            };
+            format!(
+                "{name}  A {} D {} S {:.0}% R {}",
+                secs(shape.attack),
+                secs(shape.decay),
+                shape.sustain * 100.0,
+                secs(shape.release)
+            )
+        }
+        Picture::Filter if sound.instrument == InstrumentType::Wavetable => wavetable_filter(sound),
+        Picture::Filter => format!("FILTER  {} Hz", crate::ui::fx::hz_label((set.corner_hz)(p) as f32)),
+        Picture::Lfo => {
+            let lfo = (set.lfo)(p);
+            let delay = lfo.hold + lfo.fade;
+            let rate = crate::ui::fx::freq_label(lfo.hz);
+            let drawn = if drawn_lfo(sound).is_some() { " drawn" } else { "" };
+            let name = wavetable_layer(sound).map_or_else(|| "LFO".to_string(), |row| format!("LFO {}{drawn}", row.lfo + 1));
+            if delay > 0.0 {
+                format!("{name}  {rate} \u{00b7} delay {}", secs(delay))
+            } else {
+                format!("{name}  {rate}")
+            }
+        }
+        Picture::Table => wavetable(sound).map_or_else(String::new, |(table, position)| {
+            let at = phosphor_dsp::wavetable::frame_number(position, table.frames());
+            format!("TABLE  {}  {at}/{}{}", table.name(), table.frames(), read_unheard(sound))
+        }),
+    }
+}
+
+/// The drawn curve the layer's LFO plays, on a wavetable synth whose LFO
+/// there is custom.
+fn drawn_lfo(sound: Sound) -> Option<phosphor_plugin::curve::Curve> {
+    use phosphor_dsp::wavetable::lfo::Shape;
+    let l = wavetable_layer(sound)?.lfo;
+    (Shape::of(sound.params, l) == Shape::Custom)
+        .then(|| sound.curves.and_then(|c| c.get(l).copied()).unwrap_or_default())
+}
+
+/// On a wavetable synth, which of its blocks the section's layer draws.
+fn wavetable_layer(sound: Sound) -> Option<WavetableLayer> {
+    (sound.instrument == InstrumentType::Wavetable).then(|| phosphor_app::device::pictures::wavetable_layer(sound.layer))
+}
+
+/// The wavetable synth's filter picture's title: which filter the layer
+/// draws and its corner read as the knob reads it — hertz, a comb's pitch,
+/// or a formant filter's vowel.
+fn wavetable_filter(sound: Sound) -> String {
+    use phosphor_dsp::wavetable::panel::{filt, filter_param};
+    let n = wavetable_layer(sound).map_or(0, |row| row.filter);
+    let corner = phosphor_dsp::wavetable::reading(sound.params, filter_param(n, filt::CUTOFF));
+    format!("FILTER {}  {}", n + 1, corner.map_or_else(String::new, crate::ui::params::reading_text))
+}
+
+/// A cue on an oscillator that is off but still runs, because the other's
+/// warp reads it: so a silent oscillator's knobs are not a puzzle.
+fn read_unheard(sound: Sound) -> &'static str {
+    use phosphor_dsp::wavetable::panel::{on, osc, osc_param, warp_of, OSCS};
+    let (o, other) = (sound.layer, OSCS - 1 - sound.layer);
+    let switched_on = |o: usize| sound.params.get(osc_param(o, osc::ON)).is_some_and(|&v| on(v));
+    if !switched_on(o) && switched_on(other) && warp_of(sound.params, other).uses_other() {
+        [" \u{b7} off, read by a", " \u{b7} off, read by b"][other]
+    } else {
+        ""
+    }
+}

@@ -64,8 +64,13 @@
 
 use phosphor_plugin::{MidiEvent, ParameterInfo, Plugin, PluginCategory, PluginInfo};
 
-use crate::level::soft_saturate;
+use crate::blep::poly_blep;
+use crate::dc_block::{Coupling, DcBlock};
+use crate::level::{soft_saturate, tanh_approx};
 use crate::memo::Memo;
+use crate::noise::{mix32, Noise};
+use crate::slop::{Slop, SLOP_HZ, SLOP_UPDATE_HZ};
+use crate::switch::{self, knob_for, selector};
 
 const PI: f64 = std::f64::consts::PI;
 const TAU: f64 = std::f64::consts::TAU;
@@ -313,43 +318,17 @@ fn discrete_steps(index: usize) -> Option<usize> {
 /// instrument or in the data supports. The body wins.
 const BEND_RANGE_MAX: usize = 12;
 
-/// One knob into one of `count` equal steps.
-///
-/// Total by construction: `params` is public, so the knob can arrive as
-/// anything at all. The float-to-int cast saturates in both directions and
-/// turns NaN into zero, so every input lands on a real position.
-fn selector(value: f32, count: usize) -> usize {
-    ((value * (count as f32 - 0.01)) as usize).min(count - 1)
-}
-
-/// The knob position in the middle of step `index` of `count` — the one
-/// position in the step that no amount of float rounding can push into a
-/// neighbour. The inverse of [`selector`].
-fn knob_for(index: usize, count: usize) -> f32 {
-    (index as f32 + 0.5) / count as f32
-}
-
 /// Which parameter indices are selectors (rendered as labels, not bars).
 #[must_use]
 pub fn is_discrete(index: usize) -> bool {
     discrete_steps(index).is_some()
 }
 
-/// The knob position one step up or down from `value`. Knobs are unchanged.
-///
-/// Steps by *index* rather than by adding a fraction of the travel, for the
-/// reason the other banks give: adding 1/n of the range n times does not
-/// arrive at 1.0, and a step boundary missed by one ulp is a keypress that
-/// visibly does nothing. With a hundred programs in a bank that error would
-/// accumulate over a hundred presses.
+/// The knob position one step up or down from `value`, by index (see
+/// [`switch::step`]). Knobs are unchanged.
 #[must_use]
 pub fn step_discrete(index: usize, value: f32, up: bool) -> f32 {
-    let Some(count) = discrete_steps(index) else { return value };
-    let current = selector(value, count);
-    knob_for(
-        if up { (current + 1).min(count - 1) } else { current.saturating_sub(1) },
-        count,
-    )
+    switch::step(value, discrete_steps(index), up)
 }
 
 /// Label for a selector position.
@@ -399,6 +378,101 @@ pub fn param_seconds(index: usize, value: f32) -> Option<f64> {
     }
 }
 
+// ── The panel's pictures ──
+//
+// The five every pictured instrument answers — see `synth::shapes`. Each one
+// reads the panel through the same `Panel` the engine reads once a block, so
+// a picture and the sound cannot disagree about what a knob means. One
+// envelope sweeps both filters here, as on the instrument.
+
+/// The filter envelope, which sweeps the low-pass by its env amount (and
+/// the high-pass by its own).
+#[must_use]
+pub fn filter_env(params: &[f32]) -> crate::synth::EnvShape {
+    env_shape(panel(params).f_times)
+}
+
+/// The amplifier envelope. Its env amount scales it on the way to the
+/// amplifier; the shape in time is this.
+#[must_use]
+pub fn amp_env(params: &[f32]) -> crate::synth::EnvShape {
+    env_shape(panel(params).a_times)
+}
+
+/// Where the low-pass cutoff knob puts the corner for middle C, where the
+/// keyboard tracking adds nothing, with the envelope and every modulation at
+/// rest — and where the rail stops it.
+#[must_use]
+pub fn filter_corner_hz(params: &[f32]) -> f64 {
+    raw::note_hz(panel(params).lp_note).clamp(5.0, CUTOFF_MAX_HZ)
+}
+
+/// The voice's filtering at `hz`, for a signal small enough that the
+/// saturation in the loop is a straight line: the resonant high-pass when it
+/// is in the path, then the low-pass with the passband its input stage makes
+/// up as the resonance comes up.
+#[must_use]
+pub fn filter_db(params: &[f32], hz: f64, sample_rate: f64) -> f64 {
+    let panel = panel(params);
+    let ceiling = cutoff_ceiling(sample_rate);
+    let k = panel.lp_res * LP_RES_MAX;
+    let lp_corner = raw::note_hz(panel.lp_note).clamp(5.0, ceiling);
+    let low = crate::synth::ladder_db(hz, lp_corner, k, sample_rate)
+        + 20.0 * (1.0 + LP_PASSBAND_COMP * k).log10();
+    if !panel.high_pass_on() {
+        return low;
+    }
+    let hp_corner = raw::note_hz(panel.hp_note).clamp(5.0, ceiling);
+    low + high_pass_db(hz, hp_corner, panel.hp_res, sample_rate)
+}
+
+/// The LFO, free-running at its rate. The sawtooth, reverse sawtooth and
+/// square swing 0..1 on this instrument rather than −1..1, so that a square
+/// on pitch is a trill up from the note, and the picture draws them so.
+#[must_use]
+pub fn lfo_picture(params: &[f32]) -> crate::synth::LfoPicture {
+    use crate::synth::Wave;
+    let panel = panel(params);
+    let wave = match panel.lfo_shape {
+        1 => Wave::SawUp,
+        2 => Wave::SawDown,
+        3 => Wave::Square,
+        // Random takes a new level each time the cycle restarts. At the top
+        // of the rate knob it becomes white noise, which takes one every
+        // sample; steps are still the nearest thing a picture can draw.
+        4 => Wave::SampleHold,
+        _ => Wave::Triangle,
+    };
+    let picture = crate::synth::LfoPicture::free(wave, panel.lfo_hz);
+    if matches!(wave, Wave::SawUp | Wave::SawDown | Wave::Square) { picture.unipolar() } else { picture }
+}
+
+/// The panel as the engine reads it, from a block that may be short: a value
+/// that is not there reads as zero.
+fn panel(params: &[f32]) -> Panel {
+    let mut full = [0.0; PARAM_COUNT];
+    let n = params.len().min(PARAM_COUNT);
+    full[..n].copy_from_slice(&params[..n]);
+    Panel::from_knobs(&full)
+}
+
+fn env_shape(times: EnvTimes) -> crate::synth::EnvShape {
+    crate::synth::EnvShape::new(times.attack, times.decay, times.sustain, times.release)
+}
+
+/// The state-variable high-pass's response at `hz`. Its integrators are
+/// trapezoidal, which makes the whole filter exactly the bilinear transform
+/// of the analog s² / (s² + s/Q + 1): the analog curve read at the
+/// prewarped frequency tan(π hz / sr) / g is the discrete one, not an
+/// approximation of it.
+fn high_pass_db(hz: f64, corner: f64, resonance: f64, sr: f64) -> f64 {
+    let w = (PI * hz / sr).tan() / raw::tpt_g(corner, sr);
+    let w2 = w * w;
+    let d = hp_damping(resonance);
+    let power = w2 * w2 / ((1.0 - w2) * (1.0 - w2) + d * d * w2);
+    10.0 * power.max(1e-30).log10()
+}
+
 // ── Raw values into physical units ──
 
 /// Every conversion from a factory program's raw byte into the units the
@@ -411,7 +485,7 @@ pub fn param_seconds(index: usize, value: f32) -> Option<f64> {
 /// reasoning written out. The panel knob is the raw value divided by its
 /// maximum, so every one of these takes the raw number back.
 pub mod raw {
-    use super::{PI, TAU};
+    use super::PI;
 
     /// Oscillator frequency, raw 0–60.
     ///
@@ -626,7 +700,7 @@ pub mod raw {
     /// A one-pole coefficient for a corner at `hz`.
     #[must_use]
     pub fn one_pole(hz: f64, sr: f64) -> f64 {
-        1.0 - (-TAU * hz / sr).exp()
+        crate::filter::OnePole::coefficient(hz, sr)
     }
 
     /// The TPT prewarped integrator gain for a corner at `hz`.
@@ -1219,13 +1293,6 @@ fn wrap_phase(p: f64) -> f64 {
     p - p.floor()
 }
 
-/// Rational tanh: one divide instead of a libm call, within 0.5% of the real
-/// thing over the range these filters put through it.
-#[inline]
-fn tanh_approx(x: f64) -> f64 {
-    let x2 = x * x;
-    x * (27.0 + x2) / (27.0 + 9.0 * x2)
-}
 
 // ── The low-pass filter ──
 //
@@ -1425,10 +1492,7 @@ impl HighPass {
     #[inline]
     fn process(&mut self, input: f64, cutoff: f64, resonance: f64, sr: f64) -> f64 {
         let g = self.g.get((cutoff.to_bits(), sr.to_bits()), || raw::tpt_g(cutoff, sr));
-        let damp = self.damping.get(resonance.to_bits(), || {
-            let q = HP_Q_MIN * (HP_Q_MAX / HP_Q_MIN).powf(resonance.clamp(0.0, 1.0));
-            1.0 / q
-        });
+        let damp = self.damping.get(resonance.to_bits(), || hp_damping(resonance));
         let hp = (input - (damp + g) * self.s1 - self.s2) / (1.0 + damp * g + g * g);
         let v1 = g * hp;
         let bp = v1 + self.s1;
@@ -1443,6 +1507,12 @@ impl HighPass {
         self.s1 = 0.0;
         self.s2 = 0.0;
     }
+}
+
+/// `1/Q` for a high-pass resonance knob, 0..1: geometric between the two
+/// ends of the travel.
+fn hp_damping(resonance: f64) -> f64 {
+    1.0 / (HP_Q_MIN * (HP_Q_MAX / HP_Q_MIN).powf(resonance.clamp(0.0, 1.0)))
 }
 
 // ── Envelopes ──
@@ -1620,114 +1690,21 @@ impl Envelope {
 }
 
 // ── Noise, slop and the LFO ──
-
-/// A 32-bit avalanche mix — the finaliser from Murmur3, in the variant with
-/// better statistics that appears in `splitmix`.
-///
-/// Every random number in this file is a mix of a counter rather than the
-/// output of a linear congruential generator, and the reason is *streams*: an
-/// LCG has one cycle, so two of them with different seeds produce the same
-/// sequence at different offsets, and "these two voices are independent" is
-/// then a matter of how far apart the two offsets happen to be. Mixing a
-/// counter with a per-stream stride gives streams that are independent by
-/// construction.
-#[inline]
-fn mix32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^ (x >> 16)
-}
-
-/// White noise. One per voice, with its own stream: the Jupiter shipped with
-/// every voice sharing a noise seed and six coherent copies of the same
-/// sequence summed to 18 dB rather than 8, which is audible as a hard bright
-/// edge on every noisy program. Nothing in this file shares randomness.
-#[derive(Debug, Clone)]
-struct Noise {
-    state: u32,
-    stride: u32,
-}
-
-impl Noise {
-    fn new(seed: u32) -> Self {
-        Self { state: mix32(seed), stride: seed | 1 }
-    }
-
-    #[inline]
-    fn tick(&mut self) -> f64 {
-        self.state = self.state.wrapping_add(self.stride);
-        f64::from(mix32(self.state) >> 8) / f64::from(1u32 << 23) - 1.0
-    }
-}
-
-/// One oscillator's share of the slop: a slow random walk in cents.
-///
-/// "Slop adds randomized detuning to the oscillators to emulate the tuning
-/// instability of vintage analog oscillators." Two properties matter and both
-/// are in the word *drift*: it has to move slowly enough that it reads as a
-/// tuning rather than as a vibrato, and no two oscillators anywhere in the
-/// instrument may ever move together. A one-pole filter on white noise gives
-/// the first; a per-oscillator, per-voice seed gives the second.
-///
-/// It is also the unison detune. The manual says so — "To detune the
-/// oscillators, use the slop knob" — so there is no separate unison spread
-/// control on this instrument, and a six-voice stack with slop at zero is
-/// twelve oscillators at exactly the same frequency, which is what the
-/// hardware does too. What keeps that from sounding like one oscillator 15 dB
-/// louder is that the voices free-run from different phases; see
-/// [`Voice::new`].
-#[derive(Debug, Clone)]
-struct Slop {
-    noise: Noise,
-    target: f64,
-    value: f64,
-    phase: f64,
-}
-
-/// How fast the drift moves, in hertz. Slow enough to read as tuning.
-const SLOP_HZ: f64 = 0.7;
-
-/// How often the walk takes a new random target, in hertz.
-///
-/// Fixed in *time* rather than in samples, so that the sequence of targets is
-/// the same at 44.1 kHz and at 96 kHz and the drift is a property of the
-/// instrument rather than of the audio device. That is what lets
-/// `the_pitch_is_the_same_at_every_sample_rate` hold to a tenth of a percent
-/// with slop running.
-const SLOP_UPDATE_HZ: f64 = 40.0;
-
-/// What the one-pole's output has to be multiplied by to reach ±1.
-///
-/// A 0.7 Hz one-pole fed from a 40 Hz sample-and-hold averages about nine
-/// independent values, so its rms is a third of its input's and the walk would
-/// otherwise wander at a third of the depth the knob asks for.
-const SLOP_GAIN: f64 = 4.0;
-
-impl Slop {
-    fn new(seed: u32) -> Self {
-        Self { noise: Noise::new(seed), target: 0.0, value: 0.0, phase: 0.0 }
-    }
-
-    /// The drift, −1…+1, to be multiplied by the depth in cents.
-    #[inline]
-    fn tick(&mut self, step: f64, coefficient: f64) -> f64 {
-        self.phase += step;
-        if self.phase >= 1.0 {
-            self.phase -= self.phase.floor();
-            self.target = self.noise.tick();
-        }
-        self.value += coefficient * (self.target - self.value);
-        (self.value * SLOP_GAIN).clamp(-1.0, 1.0)
-    }
-
-    fn reset(&mut self) {
-        self.value = 0.0;
-        self.target = 0.0;
-        self.phase = 0.0;
-    }
-}
+//
+// The noise and the slop walk are the crate's shared `Noise` and `Slop`
+// (noise.rs, slop.rs), one stream per voice and per oscillator: nothing in
+// this file shares randomness. The Jupiter shipped with every voice sharing
+// a noise seed, and six coherent copies of the same sequence summed to 18 dB
+// rather than 8, audible as a hard bright edge on every noisy program.
+//
+// "Slop adds randomized detuning to the oscillators to emulate the tuning
+// instability of vintage analog oscillators." It is also the unison detune.
+// The manual says so — "To detune the oscillators, use the slop knob" — so
+// there is no separate unison spread control on this instrument, and a
+// six-voice stack with slop at zero is twelve oscillators at exactly the same
+// frequency, which is what the hardware does too. What keeps that from
+// sounding like one oscillator 15 dB louder is that the voices free-run from
+// different phases; see [`Voice::new`].
 
 /// The low-frequency oscillator: one per instrument, as on the hardware.
 ///
@@ -1803,24 +1780,6 @@ impl Lfo {
     }
 }
 
-/// The band-limited step correction, `(height/2) · r(s)` with `r` the
-/// two-point residual.
-#[inline]
-fn poly_blep(t: f64, dt: f64) -> f64 {
-    if dt <= 0.0 {
-        return 0.0;
-    }
-    if t < dt {
-        let s = t / dt;
-        2.0 * s - s * s - 1.0
-    } else if t > 1.0 - dt {
-        let s = (t - 1.0) / dt;
-        s * s + 2.0 * s + 1.0
-    } else {
-        0.0
-    }
-}
-
 // ── Distortion ──
 //
 // "The Prophet-6 provides stereo analog distortion. This can be used to add
@@ -1874,29 +1833,6 @@ fn distort(x: f64, amount: f64) -> f64 {
     let k = amount * DIST_KNEE;
     let bias = if x < 0.0 { DIST_ASYMMETRY } else { 1.0 };
     x * (1.0 + k) / (1.0 + k * bias * x.abs() / DIST_RAIL)
-}
-
-/// One-pole DC blocker. The coefficient comes from the sample rate, so the
-/// corner is the same frequency at every rate rather than at 44100 only.
-#[derive(Debug, Clone, Default)]
-struct DcBlock {
-    x1: f64,
-    y1: f64,
-}
-
-impl DcBlock {
-    #[inline]
-    fn tick(&mut self, x: f64, a: f64) -> f64 {
-        let y = x - self.x1 + a * self.y1;
-        self.x1 = x;
-        self.y1 = y;
-        y
-    }
-
-    fn reset(&mut self) {
-        self.x1 = 0.0;
-        self.y1 = 0.0;
-    }
 }
 
 // ── Effects ──
@@ -2367,6 +2303,12 @@ fn flag(params: &[f32; PARAM_COUNT], index: usize) -> bool {
 
 impl Panel {
     fn read(params: &[f32; PARAM_COUNT], sr: f64) -> Self {
+        Self::from_knobs(params).with_rate(sr)
+    }
+
+    /// Everything that comes from a knob alone, which is all the panel's
+    /// pictures need: they have no sample rate to read it at.
+    fn from_knobs(params: &[f32; PARAM_COUNT]) -> Self {
         let bpm = raw::bpm(knob(params, P_BPM));
         let slot = |kind_index: usize, mix_index: usize, p1: usize, p2: usize,
                     sync_index: usize, div_index: usize| {
@@ -2503,7 +2445,6 @@ impl Panel {
             fx_a: slot(P_FXA_TYPE, P_FXA_MIX, P_FXA_P1, P_FXA_P2, P_FXA_SYNC, P_FXA_DIV),
             fx_b: slot(P_FXB_TYPE, P_FXB_MIX, P_FXB_P1, P_FXB_P2, P_FXB_SYNC, P_FXB_DIV),
         }
-        .with_rate(sr)
     }
 
     /// The one thing that depends on the sample rate rather than on a knob.
@@ -2512,6 +2453,19 @@ impl Panel {
         self.lfo_hz = self.lfo_hz.min(ceiling);
         self
     }
+
+    /// Whether the high-pass is in the signal path at all. At the bottom of
+    /// its knob with no envelope on it, it is out, rather than sitting at its
+    /// lowest corner.
+    fn high_pass_on(&self) -> bool {
+        self.hp_note > 0.0 || self.hp_env != 0.0
+    }
+}
+
+/// Where the filters' cutoffs stop at `sr`: the rail, or 0.45 of the sample
+/// rate where that is lower.
+fn cutoff_ceiling(sr: f64) -> f64 {
+    (sr * 0.45).min(CUTOFF_MAX_HZ)
 }
 
 /// What every voice shares within one sample: the instrument's single LFO,
@@ -2830,7 +2784,7 @@ impl Voice {
         }
 
         let mut signal = mix;
-        if p.hp_note > 0.0 || p.hp_env != 0.0 {
+        if p.high_pass_on() {
             let hz = self
                 .hp_hz
                 .get(hp_note.to_bits(), || raw::note_hz(hp_note))
@@ -2895,9 +2849,6 @@ const SUB_SHAPE: Shape = Shape {
 /// unison switch mid-phrase picks up the keys that are already down.
 const MAX_HELD: usize = 16;
 
-/// The maximum number of MIDI events sorted in place per block.
-const MAX_EVENTS: usize = 256;
-
 /// "Hold down a chord on the keyboard (6 notes maximum)."
 const MAX_CHORD: usize = VOICES;
 
@@ -2910,6 +2861,10 @@ pub struct Prophet6 {
     fx_b: FxSlot,
     dc_left: DcBlock,
     dc_right: DcBlock,
+    /// The output capacitor. The blockers above follow the distortion
+    /// only; this is the one every program leaves through, whose pulse
+    /// widths and filter bias would otherwise reach the mixer as offset.
+    coupling: Coupling,
 
     held: [u8; MAX_HELD],
     held_velocity: [u8; MAX_HELD],
@@ -2950,6 +2905,7 @@ impl Prophet6 {
             fx_b: FxSlot::new(0x3C3C_9876),
             dc_left: DcBlock::default(),
             dc_right: DcBlock::default(),
+            coupling: Coupling::new(sr),
             held: [0; MAX_HELD],
             held_velocity: [0; MAX_HELD],
             held_len: 0,
@@ -3166,6 +3122,7 @@ impl Prophet6 {
         self.fx_b.reset();
         self.dc_left.reset();
         self.dc_right.reset();
+        self.coupling.reset();
     }
 }
 
@@ -3195,6 +3152,7 @@ impl Plugin for Prophet6 {
         self.fx_b.init(sample_rate);
         self.dc_left.reset();
         self.dc_right.reset();
+        self.coupling = Coupling::new(sample_rate);
     }
 
     fn process(&mut self, _inputs: &[&[f32]], outputs: &mut [&mut [f32]], midi_events: &[MidiEvent]) {
@@ -3213,31 +3171,18 @@ impl Plugin for Prophet6 {
             sr,
             slop_step: SLOP_UPDATE_HZ / sr,
             slop_coefficient: raw::one_pole(SLOP_HZ, sr),
-            cutoff_ceiling_hz: (sr * 0.45).min(CUTOFF_MAX_HZ),
+            cutoff_ceiling_hz: cutoff_ceiling(sr),
         };
-        let dc = (-TAU * DC_BLOCK_HZ / sr).exp();
+        let dc = DcBlock::coefficient(DC_BLOCK_HZ, sr);
 
-        // MIDI events, sorted in place without allocating.
-        let mut order = [0usize; MAX_EVENTS];
-        let event_count = midi_events.len().min(MAX_EVENTS);
-        for (i, slot) in order[..event_count].iter_mut().enumerate() {
-            *slot = i;
-        }
-        for i in 1..event_count {
-            let mut j = i;
-            while j > 0
-                && midi_events[order[j]].sample_offset < midi_events[order[j - 1]].sample_offset
-            {
-                order.swap(j, j - 1);
-                j -= 1;
-            }
-        }
+        let mut scratch = [0; crate::midi::MAX_EVENTS];
+        let order = crate::midi::in_order(midi_events, &mut scratch);
         let mut next_event = 0;
 
         let stereo = outputs.len() >= 2;
 
         for i in 0..buf_len {
-            while next_event < event_count
+            while next_event < order.len()
                 && midi_events[order[next_event]].sample_offset as usize <= i
             {
                 let event = &midi_events[order[next_event]];
@@ -3255,10 +3200,7 @@ impl Plugin for Prophet6 {
                     // pressure to any key within a chord will apply modulation
                     // to all notes currently held."
                     0xD0 => self.pressure = f64::from(event.data1) / 127.0,
-                    0xE0 => {
-                        let raw = i32::from(event.data2) * 128 + i32::from(event.data1);
-                        self.bend = f64::from(raw - 8_192) / 8_192.0;
-                    }
+                    0xE0 => self.bend = crate::midi::pitch_bend(event),
                     0xB0 => match event.data1 {
                         1 => self.mod_wheel = f64::from(event.data2) / 127.0,
                         120 => self.kill_all(),
@@ -3301,9 +3243,9 @@ impl Plugin for Prophet6 {
                 right = r;
             }
 
-            outputs[0][i] = soft_saturate(left as f32 * OUTPUT_TRIM);
+            outputs[0][i] = soft_saturate(self.coupling.tick(0, left as f32 * OUTPUT_TRIM));
             if stereo {
-                outputs[1][i] = soft_saturate(right as f32 * OUTPUT_TRIM);
+                outputs[1][i] = soft_saturate(self.coupling.tick(1, right as f32 * OUTPUT_TRIM));
             }
         }
     }
@@ -3361,6 +3303,138 @@ impl Plugin for Prophet6 {
         self.pressure = 0.0;
         self.bend = 0.0;
         self.clock = 0;
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    /// The first program's panel with some knobs moved.
+    fn panel_with(knobs: &[(usize, f32)]) -> [f32; PARAM_COUNT] {
+        let mut params = param_defaults();
+        for &(index, value) in knobs {
+            params[index] = value;
+        }
+        params
+    }
+
+    /// Both drawn envelopes against the voice's own, sample by sample: one
+    /// panel held past its decays and let go, and one let go mid-attack.
+    #[test]
+    fn the_drawn_envelopes_are_the_running_envelopes() {
+        let sr = 48_000.0;
+        let knobs = panel_with(&[
+            (P_F_ATTACK, 0.3),
+            (P_F_DECAY, 0.4),
+            (P_F_SUSTAIN, 0.5),
+            (P_F_RELEASE, 0.35),
+            (P_A_ATTACK, 0.2),
+            (P_A_DECAY, 0.35),
+            (P_A_SUSTAIN, 0.8),
+            (P_A_RELEASE, 0.45),
+        ]);
+        for gate in [1.0, 0.05] {
+            let panel = Panel::from_knobs(&knobs);
+            for (shape, times) in [(filter_env(&knobs), panel.f_times), (amp_env(&knobs), panel.a_times)] {
+                let mut env = Envelope::new(sr);
+                env.set_times(times);
+                env.trigger();
+                let gate_n = (gate * sr) as usize;
+                for i in 0..((gate + shape.release + 0.1) * sr) as usize {
+                    if i == gate_n {
+                        env.release_env();
+                    }
+                    let running = env.tick();
+                    let drawn = shape.level(gate_n as f64 / sr, (i + 1) as f64 / sr);
+                    assert!((running - drawn).abs() < 0.01, "{shape:?} sample {i}: running {running}, drawn {drawn}");
+                }
+            }
+        }
+    }
+
+    /// The drawn response against the voice's high-pass and low-pass fed a
+    /// sine small enough that the loop's saturation is a straight line:
+    /// within a fraction of a decibel either side of both corners, with the
+    /// high-pass out, in, resonant, and in at the bottom of its knob because
+    /// its envelope amount is off centre.
+    #[test]
+    fn the_drawn_filter_is_the_running_filter() {
+        let sr = 48_000.0;
+        let note = |n: f32| n / 164.0;
+        for (hp_note, hp_env, hp_res, lp_res) in [
+            (0.0, 0.5, 0.0, 0.0f32),
+            (55.0, 0.5, 0.0, 0.5),
+            (55.0, 0.5, 0.8, 0.7),
+            (0.0, 0.7, 0.0, 0.3),
+        ] {
+            let params = panel_with(&[
+                (P_HP_CUTOFF, note(hp_note)),
+                (P_HP_ENV, hp_env),
+                (P_HP_RESO, hp_res),
+                (P_LP_CUTOFF, note(83.0)),
+                (P_LP_RESO, lp_res),
+            ]);
+            let panel = Panel::read(&params, sr);
+            let ceiling = cutoff_ceiling(sr);
+            let hp_hz = raw::note_hz(panel.hp_note).clamp(5.0, ceiling);
+            let lp_hz = raw::note_hz(panel.lp_note).clamp(5.0, ceiling);
+            for hz in [20.0, 60.0, 150.0, 300.0, 700.0, 1_000.0, 1_900.0, 3_100.0, 6_100.0] {
+                let (mut hp, mut lp) = (HighPass::new(), LowPass::new());
+                let amp = 1e-4;
+                let total = (sr * 0.5) as usize;
+                let mut peak = 0.0f64;
+                for i in 0..total {
+                    let mut y = amp * (std::f64::consts::TAU * hz * i as f64 / sr).sin();
+                    if panel.high_pass_on() {
+                        y = hp.process(y, hp_hz, panel.hp_res, sr);
+                    }
+                    y = voice_limit(lp.process(y, lp_hz, panel.lp_res, sr));
+                    if i > total / 2 {
+                        peak = peak.max(y.abs());
+                    }
+                }
+                let measured = 20.0 * (peak / amp).log10();
+                let drawn = filter_db(&params, hz, sr);
+                let case = format!("hp {hp_note}/{hp_env}/{hp_res}, lp res {lp_res}, at {hz} Hz");
+                // Down past the bottom of any picture's window the sine is
+                // at the noise of the measurement, not the filter.
+                if drawn < -50.0 {
+                    assert!(measured < -45.0, "{case}: measured {measured:.2}");
+                    continue;
+                }
+                assert!((measured - drawn).abs() < 0.3, "{case}: measured {measured:.2}, drawn {drawn:.2}");
+            }
+        }
+    }
+
+    /// Each of the LFO's four regular shapes, drawn against the running LFO,
+    /// passing over the band-limited stretch either side of each jump. The
+    /// three that run 0..1 are compared on the picture's −1..1 scale.
+    #[test]
+    fn the_drawn_lfo_is_the_running_lfo() {
+        let sr = 2_000.0;
+        for shape in 0..LFO_SHAPES.len() {
+            let params = panel_with(&[(P_LFO_SHAPE, knob_for(shape, LFO_SHAPES.len())), (P_LFO_FREQ, 0.5)]);
+            let picture = lfo_picture(&params);
+            if shape == 4 {
+                // Random has no one shape to hold the picture to.
+                assert_eq!(picture.wave, crate::synth::Wave::SampleHold);
+                continue;
+            }
+            let dt = picture.hz / sr;
+            let mut lfo = Lfo::new();
+            for i in 0..(4.0 * sr) as usize {
+                let running = lfo.tick(picture.hz, sr, shape, false);
+                let t = (i + 1) as f64 / sr;
+                let phase = (t * picture.hz).fract();
+                if phase < 2.0 * dt || phase > 1.0 - 2.0 * dt || (phase - 0.5).abs() < 2.0 * dt {
+                    continue;
+                }
+                let drawn = picture.level(t);
+                assert!((running - drawn).abs() < 0.01, "{:?} sample {i}: running {running}, drawn {drawn}", picture.wave);
+            }
+        }
     }
 }
 
@@ -3499,9 +3573,12 @@ pub(crate) mod tests {
         assert_eq!(subnormals_held(&flushed), 0);
         assert!(!out.iter().any(|x| x.is_subnormal()));
         // And the sound is the same sound: all flushing changed was already
-        // below the smallest normal number, some 760 dB down.
+        // below the smallest normal number, some 760 dB down — carried on a
+        // little by the output coupling, whose memory is an `f64` and holds
+        // a subnormal input's difference for its time constant, and still
+        // some 690 dB down.
         let worst = reference.iter().zip(&out).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-        assert!(worst < 2.0 * f32::MIN_POSITIVE, "flushing moved the output by {worst}");
+        assert!(worst < 1.0e-34, "flushing moved the output by {worst}");
     }
 
     pub(crate) fn rms(x: &[f32]) -> f64 {

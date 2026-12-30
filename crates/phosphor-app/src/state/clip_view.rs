@@ -1,6 +1,17 @@
 //! Clip view state — ClipViewState, focus, tabs, piano roll.
 
-use super::SamplerView;
+use super::{LoopStep, SamplerView};
+
+mod fold;
+pub use fold::ALL_ROWS;
+mod highlight;
+pub use highlight::{note_in_selection, Carried};
+mod zoom;
+pub use zoom::{RollWindow, RollZoom, Whole};
+mod bars;
+pub use bars::ClipBars;
+mod sequencer_view;
+pub use sequencer_view::{SeqBand, SeqKnob, SequencerView};
 
 /// Which sub-panel of the clip view has focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +61,10 @@ pub enum ClipTab {
     /// sampler — [`ClipTab::next`] steps over it everywhere else, and the
     /// tab strip leaves it out, exactly as it does the step grid.
     Pads,
+    /// A strip with no clips — a return, the master, a group — and what it
+    /// is: who feeds a return, the master's meters. The only main tab such
+    /// a strip has beside an open effect's; see `NavState::strip_view`.
+    Strip,
 }
 
 impl ClipTab {
@@ -61,6 +76,7 @@ impl ClipTab {
             Self::Sequencer => "seq",
             Self::Fx => "fx",
             Self::Pads => "pads",
+            Self::Strip => "strip",
         }
     }
 
@@ -69,7 +85,7 @@ impl ClipTab {
             Self::InstConfig => Self::PianoRoll,
             Self::PianoRoll => Self::Settings,
             Self::Settings => Self::InstConfig,
-            Self::Sequencer | Self::Fx | Self::Pads => Self::InstConfig,
+            Self::Sequencer | Self::Fx | Self::Pads | Self::Strip => Self::InstConfig,
         }
     }
 
@@ -112,7 +128,9 @@ impl GridResolution {
     }
 
     /// Grid step in ticks. Exact for every grid at PPQ 960 — including the
-    /// triplets, since 960 divides by 1.5, 3 and 6.
+    /// triplets, since 960 divides by 1.5, 3 and 6 — and the same as
+    /// [`LoopStep::step_at`] gives the lanes for the same note value (a
+    /// test in `lane_grid` holds the two together).
     pub fn step_ticks(self, ppq: i64) -> i64 {
         ((ppq as f64 / self.subdivisions_per_beat()).round() as i64).max(1)
     }
@@ -130,15 +148,19 @@ impl GridResolution {
         (frac / step).round() * step
     }
 
+    /// The piano roll's grid as the lanes' grid of the same note value
+    /// names it ([`LoopStep`], which steps from bar lines of the tempo map
+    /// where this grid steps through a clip): one set of words for both.
+    /// A quarter is a quarter here, where the lanes' beat follows the meter.
     pub fn label(self) -> &'static str {
         match self {
             Self::Quarter => "1/4",
-            Self::Eighth => "1/8",
-            Self::Sixteenth => "1/16",
-            Self::ThirtySecond => "1/32",
-            Self::QuarterT => "1/4T",
-            Self::EighthT => "1/8T",
-            Self::SixteenthT => "1/16T",
+            Self::Eighth => LoopStep::Eighth.label(),
+            Self::Sixteenth => LoopStep::Sixteenth.label(),
+            Self::ThirtySecond => LoopStep::ThirtySecond.label(),
+            Self::QuarterT => LoopStep::QuarterT.label(),
+            Self::EighthT => LoopStep::EighthT.label(),
+            Self::SixteenthT => LoopStep::SixteenthT.label(),
         }
     }
 
@@ -187,6 +209,13 @@ pub struct ClipViewState {
     pub piano_roll: PianoRollState,
     pub fx_cursor: usize,
     pub synth_param_cursor: usize,
+    /// Enter was pressed on an instrument panel's control: `h`/`l` turn it
+    /// and `j`/`k` stay put — the hold every other panel has.
+    pub synth_locked: bool,
+    /// The cursor is on the bank row drawn over a one-knob program control
+    /// rather than on the control itself (see `NavState::on_bank_row`):
+    /// the same control, turned a bank at a time.
+    pub on_bank: bool,
     /// Where the cursor is standing in the step grid, and whether a control
     /// is locked. Only ever cursors: what a sequencer *contains* lives in
     /// [`crate::sequencer::SequencerState`] and is edited through its ops.
@@ -211,6 +240,8 @@ impl ClipViewState {
             piano_roll: PianoRollState::new(),
             fx_cursor: 0,
             synth_param_cursor: 0,
+            synth_locked: false,
+            on_bank: false,
             sequencer: SequencerView::new(),
             sampler: SamplerView::new(),
             fx: FxView::new(),
@@ -240,11 +271,13 @@ pub struct FxView {
     /// Enter was pressed on it: `h`/`l` now adjust it and nothing else gets
     /// a look. The fader's contract, applied to an EQ band.
     pub locked: bool,
-    /// Whether the panel has room for the wide layout — bands as columns,
-    /// with the response curve over them. Set from the terminal each frame,
-    /// because it decides which way `h`/`l` and `j`/`k` point: the cursor
-    /// moves the way the screen looks.
-    pub wide: bool,
+    /// The knob under the cursor on the EQ's face: band, type, freq, gain,
+    /// q, slope, on, trim. The other faces' knobs are their panels' rows,
+    /// so `band` serves them.
+    pub face_knob: usize,
+    /// The Tonnetz is learning a pad grid (`r`): `Some(None)` waits for the
+    /// bottom-left pad, `Some(Some(note))` for the pad above it.
+    pub pad_learn: Option<Option<u8>>,
 }
 
 impl FxView {
@@ -266,6 +299,7 @@ impl FxView {
         self.midi_slot = None;
         self.band = 0;
         self.control = 1;
+        self.face_knob = 2;
         self.locked = false;
     }
 
@@ -276,11 +310,13 @@ impl FxView {
         self.band = 0;
         self.control = 0;
         self.locked = false;
+        self.pad_learn = None;
     }
 
     /// Shut the panel, answering whether one was open.
     pub fn close(&mut self) -> bool {
         self.locked = false;
+        self.pad_learn = None;
         let midi = self.midi_slot.take().is_some();
         self.slot.take().is_some() || midi
     }
@@ -323,196 +359,6 @@ impl FxView {
         } else {
             self.band * Self::CONTROLS + self.control.min(Self::CONTROLS - 1)
         }
-    }
-}
-
-// ── Sequencer view ──
-
-/// Which horizontal band of the step grid view has the cursor.
-///
-/// `j`/`k` walk this list; `h`/`l` move inside whichever band is on. The step
-/// cursor, the lane and the selected slot are not here — those are edits, and
-/// live in the sequencer itself so that a controller changing one moves the
-/// same cursor a key does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SeqBand {
-    /// The step row. `h`/`l` walks steps, `n` writes one.
-    #[default]
-    Grid,
-    /// The controls belonging to the step under the cursor.
-    Step,
-    /// The controls belonging to the pattern.
-    Pattern,
-    /// The eight slots and the chain.
-    Slots,
-}
-
-impl SeqBand {
-    pub const ALL: [SeqBand; 4] = [Self::Grid, Self::Step, Self::Pattern, Self::Slots];
-
-    pub fn index(self) -> usize {
-        match self {
-            Self::Grid => 0,
-            Self::Step => 1,
-            Self::Pattern => 2,
-            Self::Slots => 3,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Grid => "grid",
-            Self::Step => "step",
-            Self::Pattern => "pattern",
-            Self::Slots => "slots",
-        }
-    }
-
-    /// One band along, stopping at the ends rather than wrapping: a list that
-    /// wraps makes `j` at the bottom jump back to the top, which reads as the
-    /// cursor having been lost.
-    pub fn stepped(self, delta: i32) -> Self {
-        let target = (self.index() as i32 + delta).clamp(0, Self::ALL.len() as i32 - 1);
-        Self::ALL[target as usize]
-    }
-}
-
-/// One control on the step grid's panels.
-///
-/// Named here rather than in either of the two places that use it, because
-/// both have to agree: the key handler turns a press on one of these into an
-/// op, and the renderer draws the same list in the same order. A knob the
-/// keys know about and the panel does not is a knob nobody can reach.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeqKnob {
-    // ── The step under the cursor ──
-    /// The one pitch control: semitones, or scale degrees in a mode.
-    Pitch,
-    Chord,
-    Voicing,
-    /// Double the root an octave down.
-    RootBelow,
-    Gate,
-    // ── The lane, when it is pinned to a drum voice ──
-    /// Which kit sound this lane plays.
-    Voice,
-    Mute,
-    Solo,
-    // ── The pattern ──
-    Length,
-    Rate,
-    Swing,
-    /// What a newly written step's gate starts at.
-    DefaultGate,
-    BaseVelocity,
-    AccentVelocity,
-    Mode,
-    Tonic,
-    /// When a queued switch happens.
-    Switch,
-    /// Which instrument the sequencer drives.
-    Child,
-}
-
-impl SeqKnob {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Pitch => "pitch",
-            Self::Chord => "chord",
-            Self::Voicing => "voicing",
-            Self::RootBelow => "root\u{2193}",
-            Self::Gate | Self::DefaultGate => "gate",
-            Self::Voice => "sound",
-            Self::Mute => "mute",
-            Self::Solo => "solo",
-            Self::Length => "steps",
-            Self::Rate => "rate",
-            Self::Swing => "swing",
-            Self::BaseVelocity => "base",
-            Self::AccentVelocity => "accent",
-            Self::Mode => "mode",
-            Self::Tonic => "key",
-            Self::Switch => "switch",
-            Self::Child => "child",
-        }
-    }
-}
-
-/// The step grid's cursor: which band, which control inside it, and whether
-/// that control has been locked with Enter.
-///
-/// Nothing here is part of a pattern. It is the same separation the piano
-/// roll keeps — [`PianoRollState`] holds a column and a focus level, the clip
-/// holds the notes.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SequencerView {
-    pub band: SeqBand,
-    /// Which control inside [`SequencerView::band`] the cursor is on.
-    pub knob: usize,
-    /// Enter was pressed on a control: `h`/`l` now adjust it and nothing else
-    /// gets a look at the key. The fader's contract, applied to a knob.
-    pub locked: bool,
-    /// Digits typed towards a step or slot number.
-    pub digits: String,
-}
-
-impl SequencerView {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Move to another band, giving up the lock and the digit buffer with it.
-    pub fn move_band(&mut self, delta: i32) {
-        if self.locked {
-            return;
-        }
-        let next = self.band.stepped(delta);
-        if next != self.band {
-            self.band = next;
-            self.knob = 0;
-            self.digits.clear();
-        }
-    }
-
-    /// Put the cursor on a band directly, as opening the view does.
-    pub fn focus_band(&mut self, band: SeqBand) {
-        self.band = band;
-        self.knob = 0;
-        self.locked = false;
-        self.digits.clear();
-    }
-
-    /// Move the cursor between the controls of the current band. Clamped:
-    /// walking off the end of a knob row and reappearing at the other end is
-    /// how a value gets changed by accident.
-    pub fn move_knob(&mut self, delta: i32, count: usize) {
-        if count == 0 {
-            self.knob = 0;
-            return;
-        }
-        self.knob = (self.knob as i32 + delta).clamp(0, count as i32 - 1) as usize;
-    }
-
-    /// Type a digit towards a number in `1..=max`, and say which one was
-    /// named once it can no longer grow.
-    ///
-    /// The piano roll's rule, because a step grid has the same problem: `1`
-    /// on a 16-step pattern might be step 1 or the front of step 12.
-    pub fn type_digit(&mut self, ch: char, max: usize) -> Option<usize> {
-        self.digits.push(ch);
-        let Ok(number) = self.digits.parse::<usize>() else {
-            self.digits.clear();
-            return None;
-        };
-        if number == 0 || number > max {
-            self.digits.clear();
-            return None;
-        }
-        if number * 10 > max || self.digits.len() >= 2 {
-            self.digits.clear();
-            return Some(number);
-        }
-        None
     }
 }
 
@@ -578,6 +424,9 @@ pub struct PianoRollState {
     pub row_highlight_high: Option<u8>,
     /// Whether highlights are locked for stretching (Enter while highlights exist).
     pub highlight_locked: bool,
+    /// The notes the highlight has carried, kept as a set so a note the
+    /// highlight passes over never joins it — see [`highlight::Carried`].
+    pub carried: highlight::Carried,
     // ── Edit mode ──
     pub edit_mode: bool,
     /// Index into the clip's notes vec — the "cursor" note.
@@ -596,15 +445,41 @@ pub struct PianoRollState {
     /// Settings panel cursor (for the Settings tab).
     pub settings_cursor: usize,
     // ── Automation lane ──
-    /// Whether the controller lane is showing under the note grid.
+    /// Whether the lane — velocity or a controller — is showing under the
+    /// note grid.
     pub automation_open: bool,
     /// Whether the lane has the keys: j/k draw values at the column cursor,
     /// h/l walk columns, rather than the note grid taking them.
     pub automation_focus: bool,
-    /// Which of the clip's controller streams the lane shows, as an index
-    /// into [`Clip::control_streams`]. Clamped to what the clip offers when
+    /// What the lane shows, as an index into [`Clip::lanes`]: velocity at
+    /// 0, then the controller streams. Clamped to what the clip offers when
     /// the lane is drawn.
     pub automation_lane: usize,
+    // ── Fold (`f`) ──
+    /// Whether the rows are folded to the song's key.
+    pub folded: bool,
+    /// The pitches that have a row, one bit each: every one unfolded, the
+    /// key's and the clip's own folded. See [`NavState::refresh_piano_rows`].
+    ///
+    /// [`NavState::refresh_piano_rows`]: crate::state::NavState::refresh_piano_rows
+    pub rows: u128,
+    // ── The window on the clip — see `zoom` ──
+    /// How much of the clip shows.
+    pub zoom: RollZoom,
+    /// The zoom and start before the last `w`, which `w` again goes back to.
+    zoom_back: Option<(RollZoom, usize)>,
+    /// The cells the note grid is wide (set by the layout each frame).
+    pub grid_cells: usize,
+    /// The columns a bar of the clip holds (set by the layout each frame).
+    pub bar_columns: f64,
+    /// Whether the window turns its pages with the playhead while playing
+    /// (the settings tab), and whether a hand scroll has paused that until
+    /// the next play or `g`.
+    pub follow: bool,
+    pub follow_paused: bool,
+    /// Whether the song was playing at the last frame, for telling a play
+    /// starting.
+    was_playing: bool,
 }
 
 impl Default for PianoRollState {
@@ -632,6 +507,7 @@ impl PianoRollState {
             yank_buffer: Vec::new(),
             yank_columns: 0,
             highlight_locked: false,
+            carried: highlight::Carried::default(),
             edit_mode: false,
             edit_cursor: 0,
             edit_selected: Vec::new(),
@@ -644,6 +520,15 @@ impl PianoRollState {
             automation_open: false,
             automation_focus: false,
             automation_lane: 0,
+            folded: false,
+            rows: ALL_ROWS,
+            zoom: RollZoom::Auto,
+            zoom_back: None,
+            grid_cells: 0,
+            bar_columns: 0.0,
+            follow: true,
+            follow_paused: false,
+            was_playing: false,
         }
     }
 
@@ -688,36 +573,30 @@ impl PianoRollState {
 
     // ── Note scrolling (browsing + column mode) ──
 
+    /// One row up: a semitone, or folded, the next note of the key.
     pub fn move_up(&mut self) {
-        if self.cursor_note < 127 {
-            self.cursor_note += 1;
-            let top = self.view_bottom_note.saturating_add(self.view_height);
-            if self.cursor_note >= top {
-                self.view_bottom_note = self.cursor_note - self.view_height + 1;
-            }
+        if let Some(note) = self.row_above(self.cursor_note) {
+            self.cursor_to_note(note);
         }
     }
 
     pub fn move_down(&mut self) {
-        if self.cursor_note > 0 {
-            self.cursor_note -= 1;
-            if self.cursor_note < self.view_bottom_note {
-                self.view_bottom_note = self.cursor_note;
-            }
+        if let Some(note) = self.row_below(self.cursor_note) {
+            self.cursor_to_note(note);
         }
     }
 
     /// Put the cursor on `note`, dragging the view to keep it in sight. The
     /// one place a jump lands, so octave hops, note snaps and framing all
-    /// scroll the same way a single step does.
+    /// scroll the same way a single step does. Folded, a note with no row
+    /// lands on the row below it.
     pub fn cursor_to_note(&mut self, note: u8) {
-        self.cursor_note = note;
-        let top = self.view_bottom_note.saturating_add(self.view_height);
-        if self.cursor_note < self.view_bottom_note {
-            self.view_bottom_note = self.cursor_note;
-        } else if self.cursor_note >= top {
-            self.view_bottom_note = self.cursor_note.saturating_sub(self.view_height - 1);
-        }
+        self.cursor_note = if self.shows(note) {
+            note
+        } else {
+            self.row_below(note).or_else(|| self.row_above(note)).unwrap_or(note)
+        };
+        self.keep_cursor_in_view();
     }
 
     /// Jump the cursor a whole octave, clamped to the MIDI range. Twelve
@@ -754,24 +633,16 @@ impl PianoRollState {
 
     // ── Column navigation ──
 
+    /// A step left: a column, or zoomed out, the columns a cell stands
+    /// for (see [`Self::step`]), the window scrolling to keep it in view.
     pub fn move_column_left(&mut self) {
-        if self.column > 0 {
-            self.column -= 1;
-            // Auto-scroll left
-            if self.column < self.scroll_x {
-                self.scroll_x = self.column;
-            }
-        }
+        self.column = self.column.saturating_sub(self.step());
+        self.ensure_column_visible();
     }
 
     pub fn move_column_right(&mut self) {
-        if self.column + 1 < self.column_count {
-            self.column += 1;
-            // Auto-scroll right (visible_columns is set by renderer)
-            if self.column >= self.scroll_x + self.visible_columns && self.visible_columns > 0 {
-                self.scroll_x = self.column + 1 - self.visible_columns;
-            }
-        }
+        self.column = (self.column + self.step()).min(self.column_count.max(1) - 1);
+        self.ensure_column_visible();
     }
 
     /// Type a digit for column number jump. Returns true if the column was set.
@@ -811,14 +682,18 @@ impl PianoRollState {
         false
     }
 
-    /// Scroll to make the current column visible.
+    /// Scroll to make the current column visible. The cursor walking the
+    /// window away from the playhead pauses following it, as a scroll by
+    /// hand does — the player is looking somewhere else.
     pub fn ensure_column_visible(&mut self) {
         if self.visible_columns == 0 { return; }
+        let was = self.scroll_x;
         if self.column < self.scroll_x {
             self.scroll_x = self.column;
         } else if self.column >= self.scroll_x + self.visible_columns {
             self.scroll_x = self.column + 1 - self.visible_columns;
         }
+        self.follow_paused |= self.scroll_x != was;
     }
 
     pub fn column_digits_display(&self) -> &str {
@@ -846,9 +721,7 @@ impl PianoRollState {
     /// Expand highlight left (Shift+h while highlighting).
     pub fn highlight_left(&mut self) {
         if let (Some(start), Some(end)) = (self.highlight_start, self.highlight_end) {
-            if self.column > 0 {
-                self.column -= 1;
-            }
+            self.column = self.column.saturating_sub(self.step());
             // Adjust range to include current column
             let new_start = self.column.min(start);
             let new_end = self.column.max(end);
@@ -866,9 +739,7 @@ impl PianoRollState {
     /// Expand highlight right (Shift+l while highlighting).
     pub fn highlight_right(&mut self) {
         if let (Some(start), Some(end)) = (self.highlight_start, self.highlight_end) {
-            if self.column + 1 < self.column_count {
-                self.column += 1;
-            }
+            self.column = (self.column + self.step()).min(self.column_count.max(1) - 1);
             let new_start = self.column.min(start);
             let new_end = self.column.max(end);
             self.highlight_start = Some(new_start);
@@ -906,12 +777,7 @@ impl PianoRollState {
     /// Expand row highlight downward (Shift+j).
     pub fn highlight_down(&mut self) {
         self.start_row_highlight();
-        if self.cursor_note > 0 {
-            self.cursor_note -= 1;
-            if self.cursor_note < self.view_bottom_note {
-                self.view_bottom_note = self.cursor_note;
-            }
-        }
+        self.move_down();
         if let Some(lo) = self.row_highlight_low {
             self.row_highlight_low = Some(self.cursor_note.min(lo));
         }
@@ -923,13 +789,7 @@ impl PianoRollState {
     /// Expand row highlight upward (Shift+k).
     pub fn highlight_up(&mut self) {
         self.start_row_highlight();
-        if self.cursor_note < 127 {
-            self.cursor_note += 1;
-            let top = self.view_bottom_note.saturating_add(self.view_height);
-            if self.cursor_note >= top {
-                self.view_bottom_note = self.cursor_note - self.view_height + 1;
-            }
-        }
+        self.move_up();
         if let Some(lo) = self.row_highlight_low {
             self.row_highlight_low = Some(self.cursor_note.min(lo));
         }

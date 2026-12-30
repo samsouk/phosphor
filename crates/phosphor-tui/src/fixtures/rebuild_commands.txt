@@ -1,0 +1,133 @@
+AddTrack Instrument id=16 muted=true soloed=false armed=false volume=0.5
+SetInstrument t16 Phosphor Synth
+SetParameter t16 0=0.0021834061
+SetParameter t16 1=0.083333336
+SetParameter t16 2=0
+SetParameter t16 3=0.5
+SetParameter t16 4=0.5
+SetParameter t16 5=0.85
+SetParameter t16 6=0.055555556
+SetParameter t16 7=0.083333336
+SetParameter t16 8=0
+SetParameter t16 9=0.5
+SetParameter t16 10=0.57
+SetParameter t16 11=0.85
+SetParameter t16 12=0.055555556
+SetParameter t16 13=0.083333336
+SetParameter t16 14=0
+SetParameter t16 15=0.5
+SetParameter t16 16=0.43
+SetParameter t16 17=0.85
+SetParameter t16 18=0.055555556
+SetParameter t16 19=0.083333336
+SetParameter t16 20=0
+SetParameter t16 21=0.25510204
+SetParameter t16 22=0.5
+SetParameter t16 23=0.85
+SetParameter t16 24=0.055555556
+SetParameter t16 25=0.16666667
+SetParameter t16 26=0.5714286
+SetParameter t16 27=0.5
+SetParameter t16 28=0.5
+SetParameter t16 29=0
+SetParameter t16 30=0
+SetParameter t16 31=0.66
+SetParameter t16 32=0.12
+SetParameter t16 33=0.58
+SetParameter t16 34=0.35
+SetParameter t16 35=0.6
+SetParameter t16 36=1
+SetParameter t16 37=0.1
+SetParameter t16 38=0.35
+SetParameter t16 39=0.1
+SetParameter t16 40=0.15
+SetParameter t16 41=0.02
+SetParameter t16 42=0.35
+SetParameter t16 43=0.75
+SetParameter t16 44=0.22
+SetParameter t16 45=0
+SetParameter t16 46=0.4
+SetParameter t16 47=0.3
+SetParameter t16 48=0.3
+SetParameter t16 49=0.045454547
+SetParameter t16 50=0.05
+SetParameter t16 51=0.5
+SetParameter t16 52=0.045454547
+SetParameter t16 53=0.05
+SetParameter t16 54=0.5
+SetParameter t16 55=0.045454547
+SetParameter t16 56=0.05
+SetParameter t16 57=0.5
+SetParameter t16 58=0.045454547
+SetParameter t16 59=0.05
+SetParameter t16 60=0.5
+SetParameter t16 61=0.045454547
+SetParameter t16 62=0.05
+SetParameter t16 63=0.5
+SetParameter t16 64=0.045454547
+SetParameter t16 65=0.05
+SetParameter t16 66=0.5
+CreateClip t16 0+3840
+UpdateClip t16 #0 [ClipEvent { tick: 0, status: 144, data1: 60, data2: 100, chance: 100 }, ClipEvent { tick: 480, status: 176, data1: 1, data2: 64, chance: 100 }, ClipEvent { tick: 960, status: 128, data1: 60, data2: 0, chance: 100 }, ClipEvent { tick: 960, status: 144, data1: 64, data2: 90, chance: 100 }, ClipEvent { tick: 2880, status: 128, data1: 64, data2: 0, chance: 100 }]
+CreateClip t16 7680+3840
+UpdateClip t16 #1 [ClipEvent { tick: 0, status: 144, data1: 60, data2: 100, chance: 100 }, ClipEvent { tick: 960, status: 128, data1: 60, data2: 0, chance: 100 }, ClipEvent { tick: 960, status: 144, data1: 64, data2: 90, chance: 100 }, ClipEvent { tick: 2880, status: 128, data1: 64, data2: 0, chance: 100 }]
+AddFx Track(16) slot0 eq [3.0, 30.0, 0.0, 0.70710677, 12.0, 0.0, 1.0, 120.0, 0.0, 0.70710677, 12.0, 1.0, 0.0, 300.0, 0.0, 1.0, 12.0, 1.0, 0.0, 800.0, 0.0, 1.0, 12.0, 1.0, 0.0, 2500.0, 0.0, 1.0, 12.0, 1.0, 0.0, 6000.0, 0.0, 1.0, 12.0, 1.0, 2.0, 10000.0, 0.0, 0.70710677, 12.0, 1.0, 4.0, 18000.0, 0.0, 0.70710677, 12.0, 0.0, 0.0]
+AddFx Track(16) slot1 comp [0.0, -18.0, 66.666664, 6.0, 10.0, 120.0, 0.0, 0.0, 1.0, 100.0, 0.0, 0.0]
+SetFxBypass Track(16) slot1 true
+SetKeySource t16 s1 Some(1)
+AddFx Track(16) slot2 delay [0.0, 0.0, 1.0, 7.0, 375.0, 0.0, 0.0, 30.0, 0.0, 200.0, 6000.0, 0.0, 100.0, 0.0, 100.0, 22.0]
+AddMidiFx t16 slot0 chord [0.0, 0.0, 1.0, 0.0, 60.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+SetMidiFxProgression t16 slot0 [UserChord { root: 2, quality: 1, bass: 0, custom: [0, 0, 0, 0, 0, 0, 0, 0], custom_len: 0 }]
+AddMidiFx t16 slot1 arp [0.0, 5.0, 60.0, 1.0, 0.0, 0.0, 50.0, 0.0]
+SetMidiFxBypass t16 slot1 true
+SetPan t16 -0.25
+SetSends t16 0=0.5 1=0.25
+AddTrack Instrument id=17 muted=false soloed=false armed=false volume=0.7943282
+SetInstrument t17 Sampler
+SetParameter t17 0=0.8
+SetParameter t17 1=0.7
+SetPan t17 0
+SetSends t17 none
+SetSamplerChild t17 none
+SetSamplerRange t17 39:PadConfig { trig: Mono, poly: 1, choke: 0, pitch_st: 0, pitch_cents: 0, attack_ms: 0.0, decay_ms: 400.0, sustain: 1.0, release_ms: 60.0, level: 1.0, pan: 0.0, root: 60, keytrack: false, cycle: false }/1/0 40:PadConfig { trig: Mono, poly: 1, choke: 0, pitch_st: 0, pitch_cents: 0, attack_ms: 0.0, decay_ms: 400.0, sustain: 1.0, release_ms: 60.0, level: 1.0, pan: 0.0, root: 61, keytrack: false, cycle: false }/1/0 41:PadConfig { trig: Mono, poly: 1, choke: 0, pitch_st: 0, pitch_cents: 0, attack_ms: 0.0, decay_ms: 400.0, sustain: 1.0, release_ms: 60.0, level: 1.0, pan: 0.0, root: 62, keytrack: false, cycle: false }/1/0
+AddTrack Instrument id=18 muted=false soloed=false armed=false volume=0.7943282
+SetInstrument t18 Phosphor Drums
+SetParameter t18 0=0
+SetParameter t18 1=1
+SetParameter t18 2=1
+SetParameter t18 3=0.5
+SetParameter t18 4=0.5
+SetParameter t18 5=0.5
+SetParameter t18 6=0.5
+SetParameter t18 7=1
+SetParameter t18 8=0.5
+SetParameter t18 9=0.5
+SetParameter t18 10=0.5
+SetParameter t18 11=1
+SetParameter t18 12=0.5
+SetParameter t18 13=0.5
+SetParameter t18 14=1
+SetParameter t18 15=0.5
+SetParameter t18 16=0.5
+SetParameter t18 17=1
+SetParameter t18 18=0.5
+SetParameter t18 19=0.5
+SetParameter t18 20=1
+SetParameter t18 21=1
+SetParameter t18 22=1
+SetParameter t18 23=1
+SetParameter t18 24=0.5
+SetParameter t18 25=0.5
+SetParameter t18 26=0.5
+SetParameter t18 27=1
+SetParameter t18 28=0.5
+SetParameter t18 29=1
+SetParameter t18 30=0.5
+SetParameter t18 31=1
+SetParameter t18 32=0.5
+SetParameter t18 33=0
+SetParameter t18 34=1
+SetPan t18 0
+SetSends t18 none
+SetSamplerChild t18 none
+SetSamplerRange t18 39:PadConfig { trig: Mono, poly: 1, choke: 0, pitch_st: 0, pitch_cents: 0, attack_ms: 0.0, decay_ms: 400.0, sustain: 1.0, release_ms: 60.0, level: 1.0, pan: 0.0, root: 60, keytrack: false, cycle: false }/1/0 40:PadConfig { trig: Mono, poly: 1, choke: 0, pitch_st: 0, pitch_cents: 0, attack_ms: 0.0, decay_ms: 400.0, sustain: 1.0, release_ms: 60.0, level: 1.0, pan: 0.0, root: 61, keytrack: false, cycle: false }/1/0 41:PadConfig { trig: Mono, poly: 1, choke: 0, pitch_st: 0, pitch_cents: 0, attack_ms: 0.0, decay_ms: 400.0, sustain: 1.0, release_ms: 60.0, level: 1.0, pan: 0.0, root: 62, keytrack: false, cycle: false }/1/0

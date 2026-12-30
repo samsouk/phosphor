@@ -33,11 +33,15 @@
 //! ceiling by up to 0.5 dB, and a peak past the ceiling on one track ducks
 //! every other track with it.
 
+use phosphor_dsp::juno::j106;
 use phosphor_dsp::level::{saturation_input, SATURATION_KNEE};
 use phosphor_dsp::{
-    drum_rack, dx7, juno, jupiter, odyssey, phatty, prophet6, rhodes, synth, teo5,
+    cs80, drum_rack, dx7, juno, jupiter, odyssey, organ, phatty, prophet6, rhodes, synth, teo5, wavetable,
 };
 use phosphor_plugin::{MidiEvent, Plugin};
+
+mod banks;
+use banks::{dx7_voice, every_patch, p6_program, teo5_program, wavetable_patch};
 
 const SAMPLE_RATE: f64 = 44_100.0;
 const BLOCK: usize = 256;
@@ -143,14 +147,11 @@ fn render(plugin: &mut dyn Plugin, notes: &[u8], velocity: u8, blocks: usize) ->
     m
 }
 
-/// Point a DX7 at one of the 256 factory voices by number. The instrument has
-/// two selectors — a cartridge and a voice — so a sweep index is split.
-fn dx7_voice(index: usize) -> dx7::Dx7Synth {
-    let mut synth = dx7::Dx7Synth::new();
-    let (bank, patch) = dx7::voice_knobs(index);
-    synth.set_parameter(dx7::P_BANK, bank);
-    synth.set_parameter(dx7::P_PATCH, patch);
-    synth
+/// The wavetable synth on the factory patch called `name`: found by name,
+/// so a bank that grows does not point this at another patch.
+fn wavetable_named(name: &str) -> wavetable::WavetableSynth {
+    let index = wavetable::bank::PATCH_NAMES.iter().position(|&n| n == name).expect("no wavetable patch has that name");
+    wavetable_patch(index)
 }
 
 /// The instruments, each with the patch that measured loudest in its bank on
@@ -176,27 +177,17 @@ fn dx7_voice(index: usize) -> dx7::Dx7Synth {
 /// The Rhodes' is Hard Bark, the loudest of its 26: the tine voiced onto the
 /// pickup axis and struck at the top of the STRIKE knob, which is as far into
 /// the pickup's nonlinearity as that panel goes.
-/// Point a Prophet-6 at one of the 500 factory programs by number. Two
-/// selectors, a bank and a program, so a sweep index is split.
-fn p6_program(index: usize) -> prophet6::Prophet6 {
-    let mut synth = prophet6::Prophet6::new();
-    let (bank, program) = prophet6::program_knobs(index);
-    synth.set_parameter(prophet6::P_BANK, bank);
-    synth.set_parameter(prophet6::P_PROGRAM, program);
-    synth
-}
-
-/// Point a TEO-5 at one of the 256 factory programs by number. Two
-/// selectors, a bank and a program, so a sweep index is split.
-fn teo5_program(index: usize) -> teo5::Teo5 {
-    let mut synth = teo5::Teo5::new();
-    let (bank, program) = teo5::program_knobs(index);
-    synth.set_parameter(teo5::P_BANK, bank);
-    synth.set_parameter(teo5::P_PROGRAM, program);
-    synth
-}
-
 fn loudest_patches() -> Vec<(&'static str, Box<dyn Plugin>)> {
+    // The organ's loudest program on an eight-note chord is Big Chords; the
+    // loudest its panel goes is every drawbar out with the percussion at
+    // normal volume, fast, and the drive at the top.
+    let mut b3_big = organ::B3Organ::new();
+    b3_big.set_parameter(organ::P_PATCH, organ::patch_knob(16));
+    let mut b3_full = organ::B3Organ::new();
+    b3_full.set_parameter(organ::P_PATCH, organ::patch_knob(10));
+    for (control, value) in [(organ::P_PERC, 1.0), (organ::P_PERC_SOFT, 0.0), (organ::P_PERC_FAST, 1.0), (organ::P_DRIVE, 1.0)] {
+        b3_full.set_parameter(control, value);
+    }
     let dx7_timpani = dx7_voice(147);
     let dx7_harp = dx7_voice(60);
     let dx7_clarinet = dx7_voice(195);
@@ -208,6 +199,16 @@ fn loudest_patches() -> Vec<(&'static str, Box<dyn Plugin>)> {
     odyssey_funk.set_parameter(odyssey::P_PATCH, odyssey::patch_knob(1));
     let mut juno_tuba = juno::Juno60Synth::new();
     juno_tuba.set_parameter(juno::P_PATCH, juno::patch_knob(27));
+    // The Juno-106's is A83 Drum Booms, the loudest of its 128 on an
+    // eight-note chord since the pulse stopped carrying a DC level (B33
+    // Lute was the loudest only for the offset its narrowed pulse put on
+    // the sum). A48 Synth Bass I is the patch the factory voiced for
+    // unison, played in unison, which stacks all six voices on each note.
+    let mut j106_loudest = j106::Juno106Synth::new();
+    j106_loudest.set_parameter(j106::P_PATCH, j106::patch_knob(58));
+    let mut j106_unison = j106::Juno106Synth::new();
+    j106_unison.set_parameter(j106::P_PATCH, j106::patch_knob(31));
+    j106_unison.set_parameter(j106::P_ASSIGN, 1.0);
     let mut rhodes_bark = rhodes::RhodesPiano::new();
     rhodes_bark.set_parameter(rhodes::P_PATCH, rhodes::patch_knob(22));
     let mut phatty_blip = phatty::LittlePhatty::new();
@@ -224,8 +225,17 @@ fn loudest_patches() -> Vec<(&'static str, Box<dyn Plugin>)> {
     // programs on an eight-note chord: both oscillators on all three
     // waveshapes with the sub underneath and the filter wide open.
     let teo5_loudest = teo5_program(123);
+    // The CS-80's are A11 FUNKY 3 / 4, the loudest of its 27 on an
+    // eight-note chord (`examples/levels.rs -- scan cs80`), and A02 STRING
+    // 3 / 4 after it.
+    let mut cs80_funky = cs80::Cs80::new();
+    cs80_funky.set_parameter(cs80::P_PATCH, cs80::patch_knob(10));
+    let mut cs80_strings = cs80::Cs80::new();
+    cs80_strings.set_parameter(cs80::P_PATCH, cs80::patch_knob(1));
 
     vec![
+        ("cs80 A11 FUNKY 3/4", Box::new(cs80_funky)),
+        ("cs80 A02 STRING 3/4", Box::new(cs80_strings)),
         ("dx7 147 TIMPANI", Box::new(dx7_timpani)),
         ("dx7 60 HARP 1", Box::new(dx7_harp)),
         ("dx7 195 CLARINET", Box::new(dx7_clarinet)),
@@ -233,12 +243,21 @@ fn loudest_patches() -> Vec<(&'static str, Box<dyn Plugin>)> {
         ("jupiter 45 PIPE ORGN", Box::new(jupiter_organ)),
         ("odyssey 1 Funk", Box::new(odyssey_funk)),
         ("juno 44 TUBA", Box::new(juno_tuba)),
+        ("juno106 A83 DRM BOOM", Box::new(j106_loudest)),
+        ("juno106 A48 SYNBS I in unison", Box::new(j106_unison)),
         ("rhodes Hard Bark", Box::new(rhodes_bark)),
         ("phatty Blip", Box::new(phatty_blip)),
         ("prophet6 285 Genesis 2", Box::new(p6_genesis)),
         ("prophet6 031 Hi Hat", Box::new(p6_hat)),
         ("teo5 123 Trancendance", Box::new(teo5_loudest)),
         ("phosphor", Box::new(synth::PhosphorSynth::new())),
+        ("b3 Big Chords", Box::new(b3_big)),
+        ("b3 Full Organ, percussion and drive", Box::new(b3_full)),
+        // The wavetable's loudest on an eight-note chord, level-matched
+        // bank and all: Zap's strike (peak 0.327) and, held, Organ Bars'
+        // drawbars at full level (0.326).
+        ("wavetable Zap", Box::new(wavetable_named("Zap"))),
+        ("wavetable Organ Bars", Box::new(wavetable_named("Organ Bars"))),
     ]
 }
 
@@ -248,11 +267,15 @@ fn defaults() -> Vec<(&'static str, Box<dyn Plugin>)> {
         ("jupiter default", Box::new(jupiter::Jupiter8Synth::new())),
         ("odyssey default", Box::new(odyssey::OdysseySynth::new())),
         ("juno default", Box::new(juno::Juno60Synth::new())),
+        ("juno106 default", Box::new(j106::Juno106Synth::new())),
         ("rhodes default", Box::new(rhodes::RhodesPiano::new())),
         ("phatty default", Box::new(phatty::LittlePhatty::new())),
         ("prophet6 default", Box::new(prophet6::Prophet6::new())),
         ("teo5 default", Box::new(teo5::Teo5::new())),
         ("phosphor default", Box::new(synth::PhosphorSynth::new())),
+        ("b3 default", Box::new(organ::B3Organ::new())),
+        ("cs80 default", Box::new(cs80::Cs80::new())),
+        ("wavetable default", Box::new(wavetable_patch(0))),
     ]
 }
 
@@ -343,64 +366,15 @@ fn no_patch_in_any_bank_exceeds_the_target() {
 
     let mut worst = (0.0f32, String::new());
 
-    for index in 0..dx7::VOICE_COUNT {
-        let mut s = dx7_voice(index);
-        let m = render(&mut s, TWO_HAND_EIGHT, 127, SWEEP_BLOCKS);
-        check_patch(&m, "dx7", dx7::voice_name(index), &mut worst);
-    }
-    for index in 0..jupiter::PATCH_COUNT {
-        let mut s = jupiter::Jupiter8Synth::new();
-        s.set_parameter(jupiter::P_PATCH, jupiter::patch_knob(index));
-        let m = render(&mut s, TWO_HAND_EIGHT, 127, SWEEP_BLOCKS);
-        check_patch(&m, "jupiter", jupiter::PATCH_LABELS[index], &mut worst);
-    }
-    for index in 0..odyssey::PATCH_COUNT {
-        // Duophonic: a single note is this instrument's worst case, not a
-        // chord, so it gets checked on both.
-        for notes in [SINGLE, TWO_HAND_EIGHT] {
-            let mut s = odyssey::OdysseySynth::new();
-            s.set_parameter(odyssey::P_PATCH, odyssey::patch_knob(index));
-            let m = render(&mut s, notes, 127, SWEEP_BLOCKS);
-            check_patch(&m, "odyssey", odyssey::PATCH_NAMES[index], &mut worst);
+    for patch in every_patch() {
+        // The duophonic Odyssey and the monophonic Phatty play a chord as
+        // one or two notes, and a single low one is their worst case rather
+        // than a high one, so they are checked on both.
+        let voicings: &[&[u8]] = if patch.few_voices { &[SINGLE, TWO_HAND_EIGHT] } else { &[TWO_HAND_EIGHT] };
+        for notes in voicings {
+            let m = render((patch.make)().as_mut(), notes, 127, SWEEP_BLOCKS);
+            check_patch(&m, patch.instrument, patch.name, &mut worst);
         }
-    }
-    for index in 0..juno::PATCH_COUNT {
-        let mut s = juno::Juno60Synth::new();
-        s.set_parameter(juno::P_PATCH, juno::patch_knob(index));
-        let m = render(&mut s, TWO_HAND_EIGHT, 127, SWEEP_BLOCKS);
-        check_patch(&m, "juno", juno::PATCH_LABELS[index], &mut worst);
-    }
-    for index in 0..rhodes::PATCH_COUNT {
-        let mut s = rhodes::RhodesPiano::new();
-        s.set_parameter(rhodes::P_PATCH, rhodes::patch_knob(index));
-        let m = render(&mut s, TWO_HAND_EIGHT, 127, SWEEP_BLOCKS);
-        check_patch(&m, "rhodes", rhodes::PATCH_NAMES[index], &mut worst);
-    }
-    for index in 0..phatty::PATCH_COUNT {
-        // Monophonic: a chord is one note here, and a low one is the worst
-        // case rather than a high one, so it gets checked on both.
-        for notes in [SINGLE, TWO_HAND_EIGHT] {
-            let mut s = phatty::LittlePhatty::new();
-            s.set_parameter(phatty::P_PATCH, phatty::patch_knob(index));
-            let m = render(&mut s, notes, 127, SWEEP_BLOCKS);
-            check_patch(&m, "phatty", phatty::PATCH_NAMES[index], &mut worst);
-        }
-    }
-    for index in 0..prophet6::PROGRAM_COUNT {
-        let mut s = p6_program(index);
-        let m = render(&mut s, TWO_HAND_EIGHT, 127, SWEEP_BLOCKS);
-        check_patch(&m, "prophet6", prophet6::program_name(index), &mut worst);
-    }
-    for index in 0..teo5::PROGRAM_COUNT {
-        let mut s = teo5_program(index);
-        let m = render(&mut s, TWO_HAND_EIGHT, 127, SWEEP_BLOCKS);
-        check_patch(&m, "teo5", teo5::program_name(index), &mut worst);
-    }
-    for index in 0..synth::PATCH_COUNT {
-        let mut s = synth::PhosphorSynth::new();
-        s.set_parameter(synth::P_PATCH, synth::patch_knob(index));
-        let m = render(&mut s, TWO_HAND_EIGHT, 127, SWEEP_BLOCKS);
-        check_patch(&m, "phosphor", synth::PATCH_NAMES[index], &mut worst);
     }
 
     // The banks should not all be so quiet that the ceiling is meaningless.
@@ -551,9 +525,9 @@ fn check_patch(m: &Measured, synth: &str, patch: &str, worst: &mut (f32, String)
 #[test]
 fn no_drum_kit_exceeds_the_target() {
     let mut worst = (0.0f32, String::new());
-    for kit in 0..drum_rack::KIT_COUNT {
-        for notes in [&[36u8][..], FULL_KIT] {
-            let m = render(&mut rack_at(kit, None), notes, 127, BLOCKS);
+    for kit in drum_rack::knob_kits() {
+        for notes in [on_kit(kit, &[36]), on_kit(kit, FULL_KIT)] {
+            let m = render(&mut rack_at(kit, None), &notes, 127, BLOCKS);
             check_patch(&m, "drum rack", &format!("kit {kit}"), &mut worst);
         }
     }
@@ -564,6 +538,20 @@ fn no_drum_kit_exceeds_the_target() {
 /// the same sample, which is what a quantised fill lands as, and the drum
 /// rack's worst case.
 const FULL_KIT: &[u8] = &[36, 38, 41, 42, 45, 46, 49, 51];
+
+/// The notes that play these General MIDI parts on `kit`, as the kit names
+/// them: the same notes on a General MIDI kit, its own on one laid out its
+/// own way. A part the kit has no sound for is left out, as it is silent
+/// there.
+fn on_kit(kit: usize, gm: &[u8]) -> Vec<u8> {
+    let kit = drum_rack::DrumKit::from_index(kit);
+    gm.iter()
+        .filter_map(|&note| match drum_rack::DrumRole::ALL.iter().find(|role| role.gm_note() == note) {
+            Some(&role) => kit.role_note(role),
+            None => Some(note),
+        })
+        .collect()
+}
 
 /// Every drum-rack knob that shapes a voice, which is the panel minus the kit
 /// selector, the twelve level knobs and the two rack controls.
@@ -614,10 +602,10 @@ fn rack_at(kit: usize, setting: Option<f32>) -> drum_rack::DrumRack {
 #[test]
 fn no_drum_panel_setting_exceeds_the_target() {
     let mut worst = (0.0f32, String::new());
-    for kit in 0..drum_rack::KIT_COUNT {
+    for kit in drum_rack::knob_kits() {
         for (setting, value) in [("min", 0.0f32), ("max", 1.0)] {
-            for notes in [&[36u8][..], FULL_KIT] {
-                let m = render(&mut rack_at(kit, Some(value)), notes, 127, BLOCKS);
+            for notes in [on_kit(kit, &[36]), on_kit(kit, FULL_KIT)] {
+                let m = render(&mut rack_at(kit, Some(value)), &notes, 127, BLOCKS);
                 check_patch(&m, "drum panel", &format!("kit {kit} {setting}"), &mut worst);
             }
         }
@@ -663,16 +651,16 @@ fn no_drive_setting_exceeds_the_target() {
     const RMS_DROP_DB: f32 = 1.0;
 
     let mut worst = (0.0f32, String::new());
-    for kit in 0..drum_rack::KIT_COUNT {
+    for kit in drum_rack::knob_kits() {
         // Both at the panel's defaults and with everything that shapes a voice
         // at the top, which is where the kits sit closest to the ceiling.
         for shaping in [None, Some(1.0f32)] {
-            for notes in [&[36u8][..], FULL_KIT] {
+            for notes in [on_kit(kit, &[36]), on_kit(kit, FULL_KIT)] {
                 let mut undriven = None;
                 for drive in DRIVE_SETTINGS {
                     let mut rack = rack_at(kit, shaping);
                     rack.set_parameter(drum_rack::P_DRIVE, drive);
-                    let m = render(&mut rack, notes, 127, BLOCKS);
+                    let m = render(&mut rack, &notes, 127, BLOCKS);
                     let name = format!(
                         "kit {kit} drive {drive}{}",
                         if shaping.is_some() { " panel max" } else { "" }
@@ -719,12 +707,12 @@ fn the_gain_knob_can_only_cut() {
     );
 
     let mut worst = (0.0f32, String::new());
-    for kit in 0..drum_rack::KIT_COUNT {
+    for kit in drum_rack::knob_kits() {
         let mut louder_setting = 0.0f32;
         for gain in [1.0f32, 0.75, 0.5, 0.0] {
             let mut rack = rack_at(kit, Some(1.0));
             rack.set_parameter(drum_rack::P_GAIN, gain);
-            let m = render(&mut rack, FULL_KIT, 127, BLOCKS);
+            let m = render(&mut rack, &on_kit(kit, FULL_KIT), 127, BLOCKS);
             check_patch(&m, "drum gain", &format!("kit {kit} gain {gain}"), &mut worst);
             if gain < 1.0 {
                 assert!(
@@ -765,6 +753,12 @@ fn output_knob_cases() -> Vec<KnobCase> {
     odyssey_funk.set_parameter(odyssey::P_PATCH, odyssey::patch_knob(1));
     let mut rhodes_bark = rhodes::RhodesPiano::new();
     rhodes_bark.set_parameter(rhodes::P_PATCH, rhodes::patch_knob(22));
+    let mut j106_lute = j106::Juno106Synth::new();
+    j106_lute.set_parameter(j106::P_PATCH, j106::patch_knob(82));
+    let mut b3_big = organ::B3Organ::new();
+    b3_big.set_parameter(organ::P_PATCH, organ::patch_knob(16));
+    let mut cs80_funky = cs80::Cs80::new();
+    cs80_funky.set_parameter(cs80::P_PATCH, cs80::patch_knob(10));
 
     let case = |name, param, notes, plugin| KnobCase { name, param, notes, blocks: BLOCKS, plugin };
     vec![
@@ -776,6 +770,9 @@ fn output_knob_cases() -> Vec<KnobCase> {
         case("jupiter 45 PIPE ORGN", jupiter::P_LEVEL, TWO_HAND_EIGHT, Box::new(jupiter_organ)),
         case("juno 44 TUBA", juno::P_LEVEL, TWO_HAND_EIGHT, Box::new(juno_tuba)),
         case("rhodes Hard Bark", rhodes::P_LEVEL, TWO_HAND_EIGHT, Box::new(rhodes_bark)),
+        case("juno106 B33 LUTE", j106::P_LEVEL, TWO_HAND_EIGHT, Box::new(j106_lute)),
+        case("b3 Big Chords", organ::P_LEVEL, TWO_HAND_EIGHT, Box::new(b3_big)),
+        case("cs80 A11 FUNKY 3/4", cs80::P_VOLUME, TWO_HAND_EIGHT, Box::new(cs80_funky)),
         // Duophonic: a single note is the Odyssey's worst case, not a chord.
         case("odyssey 1 Funk", odyssey::P_LEVEL, SINGLE, Box::new(odyssey_funk)),
     ]
@@ -1032,6 +1029,9 @@ fn ordinary_playing_is_at_a_usable_level() {
         ("prophet6", TRIAD, Box::new(prophet6::Prophet6::new())),
         ("teo5", TRIAD, Box::new(teo5::Teo5::new())),
         ("phosphor", TRIAD, Box::new(synth::PhosphorSynth::new())),
+        ("juno106", TRIAD, Box::new(j106::Juno106Synth::new())),
+        ("b3", TRIAD, Box::new(organ::B3Organ::new())),
+        ("cs80", TRIAD, Box::new(cs80::Cs80::new())),
         ("drum rack", DOWNBEAT, Box::new(drum_rack::DrumRack::new())),
     ];
 
@@ -1157,6 +1157,11 @@ fn instruments_are_level_matched() {
     odyssey_mid.set_parameter(odyssey::P_PATCH, odyssey::patch_knob(0));
     let mut juno_mid = juno::Juno60Synth::new();
     juno_mid.set_parameter(juno::P_PATCH, juno::patch_knob(3));
+    // The Juno-106's is A81 Gong, the median of its 128 by triad RMS
+    // (`examples/levels.rs -- median`) since the pulse stopped carrying a
+    // DC level into the sum.
+    let mut j106_mid = j106::Juno106Synth::new();
+    j106_mid.set_parameter(j106::P_PATCH, j106::patch_knob(56));
     let mut rhodes_mid = rhodes::RhodesPiano::new();
     rhodes_mid.set_parameter(rhodes::P_PATCH, rhodes::patch_knob(13));
     // The Little Phatty's is 78 Half Ladder, the median of its hundred. It is
@@ -1170,12 +1175,24 @@ fn instruments_are_level_matched() {
     // The TEO-5's is 107 Santur, the median of its 256 factory programs by
     // triad RMS.
     let mut teo5_mid = teo5_program(107);
+    // The B3's is 12 Theatre Tibia, the median of its 28 by triad RMS.
+    let mut b3_mid = organ::B3Organ::new();
+    b3_mid.set_parameter(organ::P_PATCH, organ::patch_knob(12));
+    // The CS-80's is B03 RAIN STRINGS, the median of its 27 by triad RMS.
+    let mut cs80_mid = cs80::Cs80::new();
+    cs80_mid.set_parameter(cs80::P_PATCH, cs80::patch_knob(13));
+    // The wavetable's is Reese, the median of its bank by triad RMS.
+    let mut wavetable_mid = wavetable_patch(1);
 
     let levels = [
+        ("b3", triad_rms(&mut b3_mid)),
+        ("wavetable", triad_rms(&mut wavetable_mid)),
+        ("cs80", triad_rms(&mut cs80_mid)),
         ("dx7", triad_rms(&mut dx7_mid)),
         ("jupiter", triad_rms(&mut jupiter_mid)),
         ("odyssey", triad_rms(&mut odyssey_mid)),
         ("juno", triad_rms(&mut juno_mid)),
+        ("juno106", triad_rms(&mut j106_mid)),
         ("rhodes", triad_rms(&mut rhodes_mid)),
         ("phatty", triad_rms(&mut phatty_mid)),
         ("prophet6", triad_rms(&mut p6_mid)),

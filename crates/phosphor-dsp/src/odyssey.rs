@@ -29,8 +29,11 @@
 
 use phosphor_plugin::{MidiEvent, ParameterInfo, Plugin, PluginCategory, PluginInfo};
 
-use crate::level::soft_saturate;
+use crate::blep::poly_blep;
+use crate::dc_block::Coupling;
+use crate::level::{soft_saturate, tanh_approx};
 use crate::memo::Memo;
+use crate::switch::{self, knob_for, selector};
 
 const TWO_PI: f64 = std::f64::consts::TAU;
 
@@ -292,20 +295,12 @@ fn discrete_steps(index: usize) -> Option<usize> {
     }
 }
 
-/// One knob into one of `count` equal steps.
-///
-/// Total by construction: `params` is public, so the knob can arrive as
-/// anything at all. The float-to-int cast saturates in both directions and
-/// turns NaN into zero, so every input lands on a real position.
-fn selector(value: f32, count: usize) -> usize {
-    ((value * (count as f32 - 0.01)) as usize).min(count - 1)
-}
-
-/// The knob position in the middle of step `index` of `count` — the one
-/// position in the step that no amount of float rounding can push into a
-/// neighbour. The inverse of [`selector`].
-fn knob_for(index: usize, count: usize) -> f32 {
-    (index as f32 + 0.5) / count as f32
+/// How far the transpose lever moves every key, in semitones: two octaves
+/// down, none, or two up — what the voices play and what a screen showing
+/// the keys as heard reads.
+#[must_use]
+pub fn key_shift(params: &[f32]) -> i32 {
+    (selector(params.get(P_TRANSPOSE).copied().unwrap_or(0.5), 3) as i32 - 1) * 24
 }
 
 /// Which parameter indices are switches (rendered as labels, not bars).
@@ -313,20 +308,11 @@ pub fn is_discrete(index: usize) -> bool {
     discrete_steps(index).is_some()
 }
 
-/// The knob position one step up or down from `value`. Sliders are unchanged.
-///
-/// Steps by *index* rather than by adding a fraction of the travel. Adding
-/// 1/44 of the range 44 times does not arrive at 1.0 — the error is a few ulps
-/// either way, and a step boundary missed by one ulp is a keypress that
-/// visibly does nothing. The DX7's bank knob stalled that way, and this
-/// instrument's patch knob was stepping by `1/(n - 0.01)` for the same reason.
+/// The knob position one step up or down from `value`, by index (see
+/// [`switch::step`]; this instrument's patch knob once stepped by
+/// `1/(n - 0.01)` and stalled). Sliders are unchanged.
 pub fn step_discrete(index: usize, value: f32, up: bool) -> f32 {
-    let Some(count) = discrete_steps(index) else { return value };
-    let current = selector(value, count);
-    knob_for(
-        if up { (current + 1).min(count - 1) } else { current.saturating_sub(1) },
-        count,
-    )
+    switch::step(value, discrete_steps(index), up)
 }
 
 /// Label for a switch position, or `None` for a slider.
@@ -372,6 +358,92 @@ pub fn param_seconds(index: usize, value: f32) -> Option<f64> {
         P_SH_LAG => Some(lag_seconds(v)),
         _ => None,
     }
+}
+
+// ── The panel's pictures ──
+//
+// The five every pictured instrument answers — see `synth::shapes`. Both
+// envelope generators run the shared capacitor curve, and the filter switch
+// chooses which of the three boards' responses is drawn. The envelopes are
+// drawn gated by the key; with a repeat switch on, the running one is gated
+// by the LFO's square instead and plays the same shape over and over.
+
+/// The envelope the `vcf env` switch sends the filter: the ADSR or the AR.
+#[must_use]
+pub fn filter_env(params: &[f32]) -> crate::synth::EnvShape {
+    if switch_on(params, P_VCF_ENV_SRC) { ar_shape(params) } else { adsr_shape(params) }
+}
+
+/// The envelope the amplifier's switch plays: the AR or the ADSR. The gain
+/// slider's constant level rides under it and is not part of the shape.
+#[must_use]
+pub fn amp_env(params: &[f32]) -> crate::synth::EnvShape {
+    if switch_on(params, P_VCA_ENV) { adsr_shape(params) } else { ar_shape(params) }
+}
+
+/// Where the cutoff slider puts the corner, at middle C — the note keyboard
+/// follow is measured from — with the envelope and the LFO at rest.
+#[must_use]
+pub fn filter_corner_hz(params: &[f32]) -> f64 {
+    cutoff_hz(knob(params, P_CUTOFF))
+}
+
+/// The voice's filtering at `hz`: the high-pass, which is always in circuit,
+/// then the board the filter switch chooses — the 4023's state-variable
+/// low-pass, the 4035's ladder, or the 4075's ladder with its input lift.
+///
+/// Past the knee the 4023's damping goes negative and the filter's own
+/// amplitude pulls it back; the oscillation settles where the two cancel,
+/// which is no damping at all, so that is where it is drawn: the undamped
+/// peak a self-oscillating filter sits on.
+#[must_use]
+pub fn filter_db(params: &[f32], hz: f64, sample_rate: f64) -> f64 {
+    use crate::synth::{ladder_db, one_pole_db, svf_db};
+    let resonance = knob(params, P_RESO).clamp(0.0, 1.0);
+    let corner = corner_at(filter_corner_hz(params), sample_rate);
+    let low = match selector(params.get(P_FILTER_TYPE).copied().unwrap_or(0.0), 3) {
+        // The 4023's two trapezoidal integrators, its low-pass output.
+        0 => svf_db(hz, prewarp(corner, sample_rate), svf_damping(resonance).max(0.0), (1.0, 0.0, 0.0), sample_rate),
+        board => {
+            let lift = if board == 2 { 20.0 * norton_lift(resonance).log10() } else { 0.0 };
+            ladder_db(hz, corner, resonance * LADDER_RES_MAX, sample_rate) + lift
+        }
+    };
+    low + one_pole_db(hz, corner_at(hpf_hz(knob(params, P_HPF)), sample_rate), true, sample_rate)
+}
+
+/// The LFO, free-running, with no delay on this instrument. It puts out a
+/// sine and a square from one phase at once and the switches pick which a
+/// destination gets; the picture draws the sine, which is what the filter's
+/// LFO slot and the vibrato read.
+#[must_use]
+pub fn lfo_picture(params: &[f32]) -> crate::synth::LfoPicture {
+    crate::synth::LfoPicture::free(crate::synth::Wave::Sine, lfo_hz(knob(params, P_LFO_RATE)))
+}
+
+/// One panel value, 0 where the block is short.
+fn knob(params: &[f32], index: usize) -> f64 {
+    f64::from(params.get(index).copied().unwrap_or(0.0))
+}
+
+/// Whether a two-way switch is in its second position.
+fn switch_on(params: &[f32], index: usize) -> bool {
+    selector(params.get(index).copied().unwrap_or(0.0), 2) == 1
+}
+
+fn adsr_shape(params: &[f32]) -> crate::synth::EnvShape {
+    crate::synth::EnvShape::new(
+        attack_seconds(knob(params, P_ATTACK)),
+        decay_seconds(knob(params, P_DECAY)),
+        knob(params, P_SUSTAIN),
+        release_seconds(knob(params, P_RELEASE)),
+    )
+}
+
+/// The AR is the same generator with no decay and its sustain pinned at the
+/// top, as the voice runs it.
+fn ar_shape(params: &[f32]) -> crate::synth::EnvShape {
+    crate::synth::EnvShape::new(attack_seconds(knob(params, P_AR_A)), 0.0, 1.0, decay_seconds(knob(params, P_AR_R)))
 }
 
 // ── Panel tapers ──
@@ -1171,30 +1243,6 @@ const BANK: [Program; PATCH_COUNT] = [
         ..BASE } },
 ];
 
-// ── PolyBLEP anti-aliasing ──
-
-#[inline]
-fn poly_blep(t: f64, dt: f64) -> f64 {
-    if t < dt {
-        let t = t / dt;
-        2.0 * t - t * t - 1.0
-    } else if t > 1.0 - dt {
-        let t = (t - 1.0) / dt;
-        t * t + 2.0 * t + 1.0
-    } else {
-        0.0
-    }
-}
-
-/// A Padé approximant of `tanh`, the same one the other two analog
-/// instruments saturate with. It tends to x/9 rather than to 1, which is
-/// enough of a limiter for a feedback loop and cheaper than the real thing.
-#[inline]
-fn tanh_approx(x: f64) -> f64 {
-    let x2 = x * x;
-    x * (27.0 + x2) / (27.0 + 9.0 * x2)
-}
-
 /// The gentler saturation the Norton op-amps in the Rev 3 filter contribute.
 #[inline]
 fn soft_clip(x: f64) -> f64 {
@@ -1324,11 +1372,8 @@ impl Filter4023 {
     }
 
     fn process(&mut self, input: f64, cutoff_norm: f64, resonance: f64, sr: f64) -> f64 {
-        let g = self.g.get((cutoff_norm.to_bits(), sr.to_bits()), || {
-            (std::f64::consts::PI * cutoff_hz(cutoff_norm).min(sr * 0.49) / sr).tan()
-        });
-        let k = 2.0 * (1.0 - resonance.clamp(0.0, 1.0) / SELF_OSC_KNEE)
-            + OSC_LIMIT * self.ic1 * self.ic1;
+        let g = self.g.get((cutoff_norm.to_bits(), sr.to_bits()), || prewarp(cutoff_hz(cutoff_norm), sr));
+        let k = svf_damping(resonance) + OSC_LIMIT * self.ic1 * self.ic1;
         let a1 = 1.0 / (1.0 + g * (g + k));
         let v3 = input - self.ic2;
         let v1 = a1 * (self.ic1 + g * v3);
@@ -1353,6 +1398,24 @@ impl Filter4023 {
         let past = (resonance - SELF_OSC_KNEE) / (1.0 - SELF_OSC_KNEE);
         self.ic1 = past.clamp(0.0, 1.0) * SELF_OSC_SEED;
     }
+}
+
+/// The 4023's damping for a resonance setting: 2 at the bottom of the travel,
+/// none at the knee, and negative past it.
+fn svf_damping(resonance: f64) -> f64 {
+    2.0 * (1.0 - resonance.clamp(0.0, 1.0) / SELF_OSC_KNEE)
+}
+
+/// Where a filter's corner actually lands: the panel's frequency, held just
+/// under Nyquist, where the prewarp's tangent would otherwise run away.
+fn corner_at(hz: f64, sr: f64) -> f64 {
+    hz.min(sr * 0.49)
+}
+
+/// The integrator gain that puts a topology-preserving section's corner on
+/// `hz`.
+fn prewarp(hz: f64, sr: f64) -> f64 {
+    (std::f64::consts::PI * corner_at(hz, sr) / sr).tan()
 }
 
 /// How much state a note starts the filter with when the resonance is at the
@@ -1384,9 +1447,7 @@ impl Filter4035 {
     }
 
     fn process(&mut self, input: f64, cutoff_norm: f64, resonance: f64, sr: f64) -> f64 {
-        let g = self.g.get((cutoff_norm.to_bits(), sr.to_bits()), || {
-            (std::f64::consts::PI * cutoff_hz(cutoff_norm).min(sr * 0.49) / sr).tan()
-        });
+        let g = self.g.get((cutoff_norm.to_bits(), sr.to_bits()), || prewarp(cutoff_hz(cutoff_norm), sr));
         let gg = g / (1.0 + g);
         let res = resonance.clamp(0.0, 1.0) * LADDER_RES_MAX;
         let mut x = tanh_approx(input - res * tanh_approx(self.s[3]));
@@ -1418,6 +1479,11 @@ impl Filter4035 {
 /// board's input summer puts back.
 const NORTON_COMPENSATION: f64 = 1.7;
 
+/// The Rev 3 input summer's gain for a resonance of 0..1.
+fn norton_lift(resonance: f64) -> f64 {
+    1.0 + resonance * NORTON_COMPENSATION
+}
+
 /// ARP 4075 — the Rev 3 board, four Norton op-amp integrators round a
 /// feedback path rather than a ladder. Also 24 dB/octave, with the gentler
 /// clipping of a Norton input stage, which is why this revision is described
@@ -1443,13 +1509,11 @@ impl Filter4075 {
     }
 
     fn process(&mut self, input: f64, cutoff_norm: f64, resonance: f64, sr: f64) -> f64 {
-        let g = self.g.get((cutoff_norm.to_bits(), sr.to_bits()), || {
-            (std::f64::consts::PI * cutoff_hz(cutoff_norm).min(sr * 0.49) / sr).tan()
-        });
+        let g = self.g.get((cutoff_norm.to_bits(), sr.to_bits()), || prewarp(cutoff_hz(cutoff_norm), sr));
         let gg = g / (1.0 + g);
         let r = resonance.clamp(0.0, 1.0);
         let res = r * LADDER_RES_MAX;
-        let compensation = 1.0 + r * NORTON_COMPENSATION;
+        let compensation = norton_lift(r);
         let mut x = soft_clip(input * compensation - res * soft_clip(self.s[3]));
 
         for s in &mut self.s {
@@ -1493,7 +1557,7 @@ impl HpFilter {
 
     fn process(&mut self, input: f64, cutoff_norm: f64, sr: f64) -> f64 {
         let (g, one_plus_g) = self.coefficients.get((cutoff_norm.to_bits(), sr.to_bits()), || {
-            let g = (std::f64::consts::PI * hpf_hz(cutoff_norm).min(sr * 0.49) / sr).tan();
+            let g = prewarp(hpf_hz(cutoff_norm), sr);
             (g, 1.0 + g)
         });
         let v = (input - self.state) * g / one_plus_g;
@@ -2159,6 +2223,10 @@ pub struct OdysseySynth {
     sample_rate: f64,
     pub params: [f32; PARAM_COUNT],
     last_patch_index: usize,
+    /// The output capacitor: the ring modulator, a narrow pulse and the
+    /// filter's own bias each leave an offset the hardware never let out —
+    /// on Pluck, once the pluck has gone, nearly all of what was left.
+    coupling: Coupling,
 }
 
 impl OdysseySynth {
@@ -2170,6 +2238,7 @@ impl OdysseySynth {
             sample_rate: 44100.0,
             params: PARAM_DEFAULTS,
             last_patch_index: usize::MAX,
+            coupling: Coupling::new(44100.0),
         };
         s.sync_params_from_patch();
         s
@@ -2279,7 +2348,7 @@ impl OdysseySynth {
         OdysseyPatch {
             noise_pink: on(P_NOISE_TYPE),
             portamento: porta_seconds(f(P_PORTAMENTO)),
-            transpose: (selector(p[P_TRANSPOSE], 3) as i8 - 1) * 2,
+            transpose: (key_shift(p) / 12) as i8,
             vco1_tune: tune_cents(f(P_VCO1_FREQ)),
             vco1_fine: fine_cents(f(P_VCO1_FINE)),
             vco1_kybd: on(P_VCO1_KYBD),
@@ -2357,6 +2426,7 @@ impl Plugin for OdysseySynth {
     fn init(&mut self, sample_rate: f64, _max_buffer_size: usize) {
         self.sample_rate = sample_rate;
         self.voice = Some(OdysseyVoice::new(sample_rate));
+        self.coupling = Coupling::new(sample_rate);
     }
 
     fn process(&mut self, _inputs: &[&[f32]], outputs: &mut [&mut [f32]], midi_events: &[MidiEvent]) {
@@ -2369,31 +2439,17 @@ impl Plugin for OdysseySynth {
         let buf_len = outputs[0].len();
         // Disjoint borrows: the LFO and the voice are both stepped in the
         // sample loop and neither can hold the whole synth.
-        let Self { voice, lfo, sample_rate, .. } = self;
+        let Self { voice, lfo, sample_rate, coupling, .. } = self;
         let Some(voice) = voice.as_mut() else { return };
         let sample_rate = *sample_rate;
 
-        // Sort MIDI events (allocation-free)
-        let mut event_indices: [usize; 256] = [0; 256];
-        let event_count = midi_events.len().min(256);
-        for (i, slot) in event_indices[..event_count].iter_mut().enumerate() {
-            *slot = i;
-        }
-        for i in 1..event_count {
-            let mut j = i;
-            while j > 0
-                && midi_events[event_indices[j]].sample_offset
-                    < midi_events[event_indices[j - 1]].sample_offset
-            {
-                event_indices.swap(j, j - 1);
-                j -= 1;
-            }
-        }
+        let mut scratch = [0; crate::midi::MAX_EVENTS];
+        let order = crate::midi::in_order(midi_events, &mut scratch);
         let mut ei = 0;
 
         for i in 0..buf_len {
-            while ei < event_count && midi_events[event_indices[ei]].sample_offset as usize <= i {
-                let ev = &midi_events[event_indices[ei]];
+            while ei < order.len() && midi_events[order[ei]].sample_offset as usize <= i {
+                let ev = &midi_events[order[ei]];
                 match ev.status & 0xF0 {
                     0x90 => {
                         if ev.data2 > 0 {
@@ -2407,14 +2463,15 @@ impl Plugin for OdysseySynth {
                     // proportion to how hard it is pressed.
                     0xB0 => match ev.data1 {
                         1 => voice.mod_wheel = f64::from(ev.data2) / 127.0,
-                        120 | 123 => voice.kill(),
+                        // Silence at once, the coupling's settling too.
+                        120 | 123 => {
+                            voice.kill();
+                            coupling.reset();
+                        }
                         _ => {}
                     },
                     // The outer pitch pads.
-                    0xE0 => {
-                        let raw = i32::from(ev.data1) | (i32::from(ev.data2) << 7);
-                        voice.bend = f64::from(raw - 8192) / 8192.0;
-                    }
+                    0xE0 => voice.bend = crate::midi::pitch_bend(ev),
                     _ => {}
                 }
                 ei += 1;
@@ -2425,7 +2482,7 @@ impl Plugin for OdysseySynth {
             // Bound the output without hard clipping it. The trim above keeps
             // ordinary playing under the knee, so this is the identity for
             // everything except a patch pushed past it by the level fader.
-            let sample = soft_saturate(sample * gain);
+            let sample = soft_saturate(coupling.tick(0, sample * gain));
 
             for ch in outputs.iter_mut() {
                 ch[i] = sample;
@@ -2472,6 +2529,120 @@ impl Plugin for OdysseySynth {
     fn reset(&mut self) {
         if let Some(v) = self.voice.as_mut() {
             v.kill();
+        }
+        self.coupling.reset();
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    /// Each drawn envelope against the generator the voice sets up for that
+    /// switch position, sample by sample, held through the decay and let go.
+    #[test]
+    fn the_drawn_envelopes_are_the_running_envelopes() {
+        let sr = 48_000.0;
+        let mut synth = OdysseySynth::new();
+        synth.params[P_ATTACK] = slider_for(attack_seconds, 0.05);
+        synth.params[P_DECAY] = slider_for(decay_seconds, 0.3);
+        synth.params[P_SUSTAIN] = 0.6;
+        synth.params[P_RELEASE] = slider_for(release_seconds, 0.4);
+        synth.params[P_AR_A] = slider_for(attack_seconds, 0.2);
+        synth.params[P_AR_R] = slider_for(decay_seconds, 0.25);
+        // Each switch in each position: the filter on the ADSR with the
+        // amplifier on the AR, then the other way round.
+        for switches in [0, 1] {
+            synth.params[P_VCF_ENV_SRC] = knob_for(switches, 2);
+            synth.params[P_VCA_ENV] = knob_for(switches, 2);
+            let patch = synth.active_patch();
+            let mut voice = OdysseyVoice::new(sr);
+            voice.apply_times(&patch);
+            let filter_generator = if patch.env_from_ar { &voice.ar } else { &voice.adsr };
+            let amp_generator = if patch.vca_adsr { &voice.adsr } else { &voice.ar };
+            for (shape, generator) in
+                [(filter_env(&synth.params), filter_generator), (amp_env(&synth.params), amp_generator)]
+            {
+                let mut env = generator.clone();
+                env.trigger();
+                let gate_n = (0.5 * sr) as usize;
+                for i in 0..((0.5 + shape.release + 0.1) * sr) as usize {
+                    if i == gate_n {
+                        env.release_env();
+                    }
+                    let running = env.tick();
+                    let drawn = shape.level(gate_n as f64 / sr, (i + 1) as f64 / sr);
+                    assert!((running - drawn).abs() < 0.01, "{shape:?} sample {i}: running {running}, drawn {drawn}");
+                }
+            }
+        }
+    }
+
+    /// The drawn response against the voice's high-pass and each of the
+    /// three boards fed a sine small enough that the saturators are unity:
+    /// within a fraction of a decibel either side of both corners, with and
+    /// without resonance, the resonance kept under the knee where a small
+    /// signal still has a response to measure.
+    #[test]
+    fn the_drawn_filter_is_the_running_filter() {
+        let sr = 48_000.0;
+        for board in 0..3 {
+            for (hpf, resonance) in [(0.0f32, 0.0f32), (0.3, 0.5), (0.5, 0.8)] {
+                let mut params = PARAM_DEFAULTS;
+                params[P_CUTOFF] = 0.6;
+                params[P_RESO] = resonance;
+                params[P_HPF] = hpf;
+                params[P_FILTER_TYPE] = knob_for(board, 3);
+                // Not 6 kHz: eight samples a cycle exactly, the sampled peak
+                // sees only eight phases of the sine and reads up to 0.7 dB
+                // under its true height.
+                for hz in [80.0, 300.0, 700.0, 1_000.0, 2_500.0, 5_900.0] {
+                    let mut hp = HpFilter::new();
+                    let (mut f4023, mut f4035, mut f4075) = (Filter4023::new(), Filter4035::new(), Filter4075::new());
+                    let (cutoff, res) = (f64::from(params[P_CUTOFF]), f64::from(resonance));
+                    let amp = 1e-4;
+                    let total = (sr * 0.5) as usize;
+                    let mut peak = 0.0f64;
+                    for i in 0..total {
+                        let x = hp.process(amp * (std::f64::consts::TAU * hz * i as f64 / sr).sin(), f64::from(hpf), sr);
+                        let y = match board {
+                            0 => f4023.process(x, cutoff, res, sr),
+                            1 => f4035.process(x, cutoff, res, sr),
+                            _ => f4075.process(x, cutoff, res, sr),
+                        };
+                        if i > total / 2 {
+                            peak = peak.max(y.abs());
+                        }
+                    }
+                    let measured = 20.0 * (peak / amp).log10();
+                    let drawn = filter_db(&params, hz, sr);
+                    let case = format!("board {board} hpf {hpf} res {resonance} at {hz} Hz");
+                    // Down past the bottom of any picture's window the sine
+                    // is at the noise of the measurement, not the filter.
+                    if drawn < -50.0 {
+                        assert!(measured < -45.0, "{case}: measured {measured:.2}");
+                        continue;
+                    }
+                    assert!((measured - drawn).abs() < 0.3, "{case}: measured {measured:.2}, drawn {drawn:.2}");
+                }
+            }
+        }
+    }
+
+    /// The drawn LFO against the running one's sine, which comes out of the
+    /// same phase as its square.
+    #[test]
+    fn the_drawn_lfo_is_the_running_lfo() {
+        let sr = 2_000.0;
+        let mut params = PARAM_DEFAULTS;
+        params[P_LFO_RATE] = 0.5;
+        let picture = lfo_picture(&params);
+        let mut lfo = OdysseyLfo::new();
+        lfo.rate = picture.hz;
+        for i in 0..(4.0 * sr) as usize {
+            let (running, _) = lfo.tick(sr);
+            let drawn = picture.level((i + 1) as f64 / sr);
+            assert!((running - drawn).abs() < 0.01, "sample {i}: running {running}, drawn {drawn}");
         }
     }
 }

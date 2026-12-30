@@ -8,9 +8,11 @@
 //! label, a value and where the dial points, and nothing about patterns or
 //! pads.
 
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::hit::{Control, HitMap, Target};
 use crate::theme;
 
 /// The dial. Five positions is what one cell can say honestly, and the value
@@ -123,8 +125,9 @@ impl Panel {
     ///
     /// Answers which of the rows the cursor ended up on, so that a panel too
     /// tall for the space it has can be scrolled to the row being used rather
-    /// than cut off at the bottom — see [`window`].
-    pub fn rows(&self, title: &str, knobs: &[Knob]) -> (Vec<Line<'static>>, usize) {
+    /// than cut off at the bottom — see [`window`] — and where each knob
+    /// landed on them, for the clicks.
+    pub fn rows(&self, title: &str, knobs: &[Knob]) -> LaidOut {
         let heading = if self.active {
             theme::amber_bright().add_modifier(Modifier::BOLD)
         } else if self.focused {
@@ -135,28 +138,78 @@ impl Panel {
 
         let mut rows: Vec<Line> = Vec::new();
         let mut cursor_row = 0;
-        let indent = self.indent.max(1);
-        let head = format!("{:>w$} ", title, w = indent - 1);
-        // The heading is padded to the indent but not cut to it: a title
-        // longer than the indent ("zone C3-B4") is as wide as it is, and the
-        // row has to be counted from where it really ends.
-        let mut used = head.chars().count();
+        let head = self.head(title);
         let mut spans: Vec<Span> = vec![Span::styled(head, heading)];
 
-        for (index, knob) in knobs.iter().enumerate() {
-            if used + knob.width() > self.width && used > indent {
+        let spots = self.spots(title, knobs);
+        for (spot, knob) in spots.iter().zip(knobs) {
+            if spot.row > rows.len() {
                 rows.push(Line::from(std::mem::take(&mut spans)));
-                spans.push(Span::styled(" ".repeat(indent), theme::bg()));
-                used = indent;
+                spans.push(Span::styled(" ".repeat(self.indent.max(1)), theme::bg()));
             }
-            if index == self.cursor {
-                cursor_row = rows.len();
+            if spot.index == self.cursor {
+                cursor_row = spot.row;
             }
-            used += knob.width();
-            spans.extend(self.spans(knob, index));
+            spans.extend(self.spans(knob, spot.index));
         }
         rows.push(Line::from(spans));
-        (rows, cursor_row)
+        (rows, cursor_row, spots)
+    }
+
+    /// The heading, padded to the indent but not cut to it: a title longer
+    /// than the indent ("zone C3-B4") is as wide as it is, and the row has
+    /// to be counted from where it really ends.
+    fn head(&self, title: &str) -> String {
+        format!("{:>w$} ", title, w = self.indent.max(1) - 1)
+    }
+
+    /// Where each knob goes, wrapped to the width — the one placing the
+    /// rows are drawn from and a click is read against.
+    fn spots(&self, title: &str, knobs: &[Knob]) -> Vec<Spot> {
+        let indent = self.indent.max(1);
+        let (mut row, mut used) = (0, self.head(title).chars().count());
+        knobs
+            .iter()
+            .enumerate()
+            .map(|(index, knob)| {
+                if used + knob.width() > self.width && used > indent {
+                    row += 1;
+                    used = indent;
+                }
+                let spot = Spot { row, x: used, width: knob.width(), index };
+                used += knob.width();
+                spot
+            })
+            .collect()
+    }
+}
+
+/// A panel's rows, the row its cursor is on, and its knobs' spots.
+pub(super) type LaidOut = (Vec<Line<'static>>, usize, Vec<Spot>);
+
+/// Where a knob was drawn: its row of the panel, its first column, how
+/// many columns it takes, and which knob it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Spot {
+    pub row: usize,
+    pub x: usize,
+    pub width: usize,
+    pub index: usize,
+}
+
+/// Each of `spots` drawn on the rows of `area` — its row counted from the
+/// top of it — registered as the control `target` makes of its knob.
+/// A knob on a row past the bottom, or cut off at the right, is clipped
+/// to what shows.
+pub(super) fn register(hits: &mut HitMap, area: Rect, spots: &[Spot], target: impl Fn(usize) -> Control) {
+    for spot in spots {
+        let (Ok(row), Ok(x), Ok(width)) = (u16::try_from(spot.row), u16::try_from(spot.x), u16::try_from(spot.width)) else {
+            continue;
+        };
+        if row < area.height {
+            let rect = Rect::new(area.x.saturating_add(x), area.y + row, width, 1).intersection(area);
+            hits.add(rect, Target::Control(target(spot.index)));
+        }
     }
 }
 
@@ -171,11 +224,27 @@ pub(super) fn window(
     if count == 0 {
         return Vec::new();
     }
-    if count >= rows.len() {
-        return rows;
-    }
-    let start = (cursor_row + 1).saturating_sub(count).min(rows.len() - count);
+    let start = window_start(rows.len(), count, cursor_row);
     rows.into_iter().skip(start).take(count).collect()
+}
+
+/// The first of `len` rows [`window`] shows `count` of.
+pub(super) fn window_start(len: usize, count: usize, cursor_row: usize) -> usize {
+    if count >= len {
+        return 0;
+    }
+    (cursor_row + 1).saturating_sub(count).min(len - count)
+}
+
+/// `spots` as they lie in the window [`window`] makes of `len` rows: those
+/// on the rows it shows, counted from its first.
+pub(super) fn window_spots(spots: Vec<Spot>, len: usize, count: usize, cursor_row: usize) -> Vec<Spot> {
+    let start = window_start(len, count, cursor_row);
+    spots
+        .into_iter()
+        .filter(|s| (start..start + count).contains(&s.row))
+        .map(|s| Spot { row: s.row - start, ..s })
+        .collect()
 }
 
 #[cfg(test)]
@@ -237,7 +306,7 @@ mod tests {
         for width in 20..240usize {
             let mut panel = panel(width);
             panel.indent = 6;
-            let (rows, _) = panel.rows("zone C3-B4", &knobs);
+            let (rows, _, _) = panel.rows("zone C3-B4", &knobs);
             for row in &rows {
                 let cells: usize = row.spans.iter().map(|s| s.content.chars().count()).sum();
                 // A lone knob wider than the pane is the only overflow there
@@ -253,7 +322,7 @@ mod tests {
         let knobs: Vec<Knob> = (0..6).map(|_| Knob::new("release", "1.50 s", 0.4)).collect();
         for width in [12usize, 20, 30, 60, 200] {
             let panel = panel(width);
-            let (rows, _) = panel.rows("pad", &knobs);
+            let (rows, _, _) = panel.rows("pad", &knobs);
             let longest = rows
                 .iter()
                 .map(|r| r.spans.iter().map(|s| s.content.chars().count()).sum::<usize>())

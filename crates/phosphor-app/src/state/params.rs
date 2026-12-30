@@ -14,6 +14,14 @@
 
 use super::*;
 
+/// One press of `h`/`l` on an instrument panel, in knob travel.
+pub const PANEL_STEP: f32 = 0.05;
+/// A stride, `H`/`L`: a quarter of the travel, five presses.
+pub const PANEL_STRIDE: f32 = 0.25;
+/// A stride along a selector: ten waves, ten destinations. A program
+/// control strides by bank instead — see `crate::program_bank`.
+const SELECTOR_STRIDE: usize = 10;
+
 /// What the instrument panel is pointed at: an instrument, and the block of
 /// values the controls draw and edit.
 ///
@@ -22,6 +30,9 @@ use super::*;
 pub struct PanelView<'a> {
     pub instrument: InstrumentType,
     pub params: &'a [f32],
+    /// The live plugin behind the panel, when the instrument is a plugin
+    /// loaded here — what its values are read in the plugin's own words from.
+    pub plugin: Option<u64>,
 }
 
 impl NavState {
@@ -43,10 +54,25 @@ impl NavState {
     #[must_use]
     pub fn panel(&self) -> Option<PanelView<'_>> {
         if let Some(mode) = self.panel_source() {
-            return Some(PanelView { instrument: mode.instrument, params: &mode.params });
+            return Some(PanelView { instrument: mode.instrument, params: &mode.params, plugin: None });
         }
         let track = self.tracks.get(self.track_cursor)?;
-        Some(PanelView { instrument: track.instrument_type?, params: &track.synth_params })
+        let plugin = track.plugin.as_ref().and_then(|p| p.live);
+        Some(PanelView { instrument: track.instrument_type?, params: &track.synth_params, plugin })
+    }
+
+    /// Whether the instrument's panel has the keys — either view of it, the
+    /// strip on the left or the `[inst]` tab.
+    #[must_use]
+    pub fn panel_has_keys(&self) -> bool {
+        let view = &self.clip_view;
+        self.focused_pane == Pane::ClipView
+            && match view.focus {
+                // Beside the [inst] tab the column is the sections' index,
+                // whose rows are places to go rather than controls.
+                ClipViewFocus::FxPanel => view.fx_panel_tab == FxPanelTab::Synth && !self.synth_column_is_index(),
+                ClipViewFocus::PianoRoll => view.clip_tab == ClipTab::InstConfig && !view.piano_roll.edit_mode,
+            }
     }
 
     /// How many controls the panel has. Zero when there is no panel.
@@ -77,6 +103,7 @@ impl NavState {
         if self.clip_view.synth_param_cursor > last {
             self.clip_view.synth_param_cursor = last;
         }
+        self.clip_view.on_bank &= self.bank_row_here() == Some(self.clip_view.synth_param_cursor);
     }
 
     /// Adjust the currently selected synth parameter by delta.
@@ -88,6 +115,12 @@ impl NavState {
     /// is one step, and a patch flick through six programs undoes back to
     /// the one the player started from in one press.
     pub fn adjust_synth_param(&mut self, delta: f32) -> Option<(usize, usize, f32)> {
+        self.turn_synth_param(delta, false)
+    }
+
+    /// [`Self::adjust_synth_param`], or with `coarse` the stride key's
+    /// turn, which on a program control is the bank's.
+    fn turn_synth_param(&mut self, delta: f32, coarse: bool) -> Option<(usize, usize, f32)> {
         // Source mode's panel is not the track's. It is the mode's working
         // copy of the instrument in the borrowed slot, and it reaches the
         // undo stack in one step when it is written back to the pad it
@@ -95,17 +128,124 @@ impl NavState {
         // would photograph the sampler's two globals, which this key does not
         // touch, and commit nothing.
         if self.panel_source().is_some() {
-            return self.adjust_synth_param_inner(delta);
+            return self.adjust_synth_param_inner(delta, coarse);
         }
         let track_idx = self.track_cursor;
-        let before = self.undo_checkpoint(undo::UndoScope::SynthParams { track_idx });
-        let result = self.adjust_synth_param_inner(delta);
+        let param = self.clip_view.synth_param_cursor;
+        let before = self.undo_checkpoint(self.panel_undo_scope(track_idx, Some(param)));
+        let kit = self.rows_kit(track_idx);
+        let result = self.adjust_synth_param_inner(delta, coarse);
+        self.follow_kit_rows(track_idx, kit);
         self.commit_undo_coalesced(
             before,
             "adjust instrument",
             undo::UndoGesture::SynthPanel { track_idx },
         );
         result
+    }
+
+    /// A stride of the control under the cursor: a quarter of a knob's
+    /// travel, ten places along a selector — ten waves — or, on a program
+    /// control, the next bank on the same program number (see
+    /// [`crate::program_bank`]). The capital of the turning key, `H`/`L`.
+    /// One undo step like any sweep, since it is the same gesture.
+    pub fn stride_synth_param(&mut self, up: bool) -> Option<(usize, usize, f32)> {
+        let (instrument, index) = (self.panel()?.instrument, self.clip_view.synth_param_cursor);
+        let sign = if up { 1.0 } else { -1.0 };
+        if crate::program_bank::turn(instrument, index, up, true).is_some() {
+            return self.turn_synth_param(sign * PANEL_STEP, true);
+        }
+        if crate::discrete::is_discrete(instrument, index) {
+            let mut last = None;
+            for _ in 0..SELECTOR_STRIDE {
+                last = self.adjust_synth_param(sign * PANEL_STEP).or(last);
+            }
+            last
+        } else {
+            self.adjust_synth_param(sign * PANEL_STRIDE)
+        }
+    }
+
+    /// Set control `param` of the panel to the knob position `value` (0-1):
+    /// a learned knob on a controller, turned. The undo is the keys' — the
+    /// same scope, coalesced as the same gesture — so a sweep on the
+    /// controller is one press of `u` exactly as a sweep of `l` is.
+    ///
+    /// A selector is set by the knob position of the choice the caller has
+    /// picked ([`crate::discrete::knob_at`]), and carries its whole panel
+    /// with it as stepping one does.
+    pub fn set_synth_param(&mut self, param: usize, value: f32) -> Option<(usize, usize, f32)> {
+        if self.panel_source().is_some() {
+            return self.set_synth_param_inner(param, value);
+        }
+        let track_idx = self.track_cursor;
+        let before = self.undo_checkpoint(self.panel_undo_scope(track_idx, Some(param)));
+        let kit = self.rows_kit(track_idx);
+        let result = self.set_synth_param_inner(param, value);
+        self.follow_kit_rows(track_idx, kit);
+        self.commit_undo_coalesced(
+            before,
+            "adjust instrument",
+            undo::UndoGesture::SynthPanel { track_idx },
+        );
+        result
+    }
+
+    /// Step control `param` by `delta`, as the keys would with the cursor on
+    /// it — a relative encoder turned. The cursor is left where it was: the
+    /// player is pointing at something else, and a knob turned on the desk
+    /// should not move what the screen is pointing at.
+    pub fn nudge_synth_param(&mut self, param: usize, delta: f32) -> Option<(usize, usize, f32)> {
+        let cursor = std::mem::replace(&mut self.clip_view.synth_param_cursor, param);
+        let result = self.adjust_synth_param(delta);
+        self.clip_view.synth_param_cursor = cursor;
+        result
+    }
+
+    /// A new patch on the track's own panel drops the wavetable synth's own
+    /// tables: they belonged to the patch being left, and a patch playing a
+    /// table its name does not describe is a sound nobody chose — Serum and
+    /// Vital replace the whole oscillator on a preset too. Done inside the
+    /// step the patch change makes (its slice holds the tables), so one `u`
+    /// brings back the old patch and its tables together. A sampler slot's
+    /// borrowed panel has no tables of its own and is left alone.
+    ///
+    /// A patch recalled is no hand on a knob either: the track's lanes
+    /// forget what they saw, so the controls the patch moved stay theirs,
+    /// as in Ableton (see `envelope::follow`).
+    fn patch_recalled(&mut self, instrument: InstrumentType) {
+        let own = self.panel_source().is_none();
+        let Some(track) = self.tracks.get_mut(self.track_cursor) else { return };
+        track.automation.forget_seen();
+        if instrument == InstrumentType::Wavetable && own {
+            track.user_tables = Default::default();
+        }
+    }
+
+    fn set_synth_param_inner(&mut self, param: usize, value: f32) -> Option<(usize, usize, f32)> {
+        // A Drum Rack's kit knob set onto a machine puts down the player's
+        // own kit, as stepping onto a machine does in `step_user_kit`.
+        let puts_kit_down = self.panel_source().is_none()
+            && param == phosphor_dsp::drum_rack::P_KIT
+            && self.tracks.get(self.track_cursor).is_some_and(|t| t.takes_user_kits());
+        let (instrument, params) = self.panel_mut()?;
+        if param >= params.len() {
+            return None;
+        }
+        params[param] = value.clamp(0.0, 1.0);
+        let reloaded = crate::discrete::reload_panel_for_selector(instrument, params, param);
+        // A kit knob set from outside — a learned controller swept across
+        // it — lands on LinnDrum where a retired kit's slot is.
+        crate::discrete::retire(instrument, params);
+        let value = params[param];
+        if reloaded {
+            self.patch_recalled(instrument);
+        }
+        let track = self.tracks.get_mut(self.track_cursor)?;
+        if puts_kit_down {
+            track.kit = None;
+        }
+        Some((track.mixer_id?, param, value))
     }
 
     /// The user drum kit the panel's kit knob is showing, when the panel is
@@ -155,14 +295,24 @@ impl NavState {
         Some(track.mixer_id.map(|id| (id, P_KIT, value)))
     }
 
-    fn adjust_synth_param_inner(&mut self, delta: f32) -> Option<(usize, usize, f32)> {
+    fn adjust_synth_param_inner(&mut self, delta: f32, coarse: bool) -> Option<(usize, usize, f32)> {
         if let Some(stepped) = self.step_user_kit(delta > 0.0) {
             return stepped;
         }
         let idx = self.clip_view.synth_param_cursor;
+        // On the bank row over a program control every turn is a bank's.
+        let coarse = coarse || self.on_bank_row();
         let (instrument, params) = self.panel_mut()?;
         if idx >= params.len() {
             return None;
+        }
+        // A program or bank control steps inside its bank, and loads the
+        // program it lands on.
+        if crate::program_bank::step(instrument, params, idx, delta > 0.0, coarse) {
+            let new_val = params[idx];
+            self.patch_recalled(instrument);
+            let mixer_id = self.tracks.get(self.track_cursor)?.mixer_id?;
+            return Some((mixer_id, idx, new_val));
         }
         // A selector steps by *index* rather than by adding a fraction of the
         // knob's travel: 256 voices, or 56 patches and a three-position range
@@ -175,6 +325,11 @@ impl NavState {
         // them through, so the two cannot drift apart.
         let new_val = if crate::discrete::is_discrete(instrument, idx) {
             crate::discrete::step(instrument, idx, params[idx], delta > 0.0)
+        } else if let Some(count) = crate::discrete::notches(instrument, idx) {
+            // A notched control moves a notch a press, a stride as many as
+            // the stride is presses.
+            let presses = (delta.abs() / PANEL_STEP).round().max(1.0) as i32;
+            crate::discrete::step_notches(params[idx], count, presses * delta.signum() as i32)
         } else {
             (params[idx] + delta).clamp(0.0, 1.0)
         };
@@ -183,7 +338,9 @@ impl NavState {
         // that is, and what it loads, is `crate::discrete`'s answer for the
         // same reason the stepping above is: the front end's own send has to
         // agree about it or half a patch reaches the audio thread.
-        crate::discrete::reload_panel_for_selector(instrument, params, idx);
+        if crate::discrete::reload_panel_for_selector(instrument, params, idx) {
+            self.patch_recalled(instrument);
+        }
 
         // The slot the panel is heard through is the cursor track's, source
         // mode or not — that is the whole trick of the mode: the instrument
@@ -195,20 +352,33 @@ impl NavState {
 
     /// Show controls for the currently selected track and route MIDI to it.
     /// For instrument tracks: opens clip view with Synth tab, activates MIDI input.
-    /// For bus tracks: no clip view, deactivates MIDI.
-    pub fn show_current_track_controls(&mut self) {
-        // Deactivate MIDI on ALL tracks first
-        for track in &self.tracks {
+    /// For a return, the master or a group: its rack (see
+    /// [`NavState::open_strip_panel`]), no MIDI.
+    /// The live input — a controller, the computer keyboard — goes to the
+    /// track under the cursor, and only there: what it plays, and what a
+    /// take records on an armed track. The one door for it, so selecting a
+    /// track and arming one cannot route the keys two different ways.
+    pub fn route_live_input(&mut self) {
+        let cursor = self.track_cursor;
+        for (index, track) in self.tracks.iter().enumerate() {
             if let Some(ref h) = track.handle {
-                h.config.midi_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                let here = index == cursor && track.is_live();
+                h.config.midi_active.store(here, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // What the keyboard plays is kept for Space+K against the track it
+        // went to — this one, live or not, so a refusal can name it.
+        self.capture.set_track(self.tracks.get(cursor).and_then(|t| t.mixer_id));
+    }
 
+    pub fn show_current_track_controls(&mut self) {
+        self.route_live_input();
+        // A control held on the last track's panel is not held on this one.
+        self.clip_view.synth_locked = false;
+        self.fit_clip_tab();
+        let aimed = self.clip_view_target;
         if let Some(track) = self.tracks.get(self.track_cursor) {
             if track.is_live() {
-                if let Some(ref h) = track.handle {
-                    h.config.midi_active.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
                 self.clip_view_visible = true;
 
                 // Use the currently selected clip element, or default to clip 0
@@ -218,13 +388,6 @@ impl NavState {
                 };
                 self.clip_view_target = Some((self.track_cursor, clip_idx));
 
-                // A tab this track has not got cannot stay open behind it:
-                // walking from a sampler to a synth would leave the pad map
-                // showing with nothing on it, and highlighted on a strip
-                // that no longer lists it.
-                if self.clip_view.clip_tab == ClipTab::Pads && track.sampler.is_none() {
-                    self.clip_view.clip_tab = ClipTab::InstConfig;
-                }
 
                 // A sequencer track opens on its grid: the pattern is the
                 // thing being worked on, and its clips — if it has any — are
@@ -248,7 +411,9 @@ impl NavState {
                     self.clip_view.focus = ClipViewFocus::PianoRoll;
                     self.clip_view.sampler.focus();
                     self.focused_pane = Pane::ClipView;
-                } else if !track.clips.is_empty() {
+                } else if !track.clips.is_empty() || track.is_audio() {
+                    // An audio track's clip view is its input and its takes,
+                    // clips or not.
                     self.clip_view.clip_tab = ClipTab::PianoRoll;
                     self.clip_view.focus = ClipViewFocus::PianoRoll;
                     self.clip_view.piano_roll.focus = PianoRollFocus::Navigation;
@@ -258,10 +423,22 @@ impl NavState {
                     self.clip_view.focus = ClipViewFocus::FxPanel;
                     self.clip_view.synth_param_cursor = 0;
                 }
+            } else if super::strip_panel::is_strip(track) {
+                // A return, the master or a group: its rack, in the same
+                // room a track's effects are in.
+                self.open_strip_panel();
             } else {
-                // Bus track — hide clip view
+                // A track the engine has not been given: nothing to show.
                 self.clip_view_visible = false;
                 self.clip_view_target = None;
+            }
+        }
+        // A new clip is aimed through `target_clip`, so the roll opens on its
+        // notes rather than on whatever octave it last showed. The same clip
+        // again — recording starting, Space+3 — keeps the player's scroll.
+        if self.clip_view_target != aimed {
+            if let Some((track, clip)) = self.clip_view_target {
+                self.target_clip(track, clip);
             }
         }
     }
@@ -311,11 +488,12 @@ mod tests {
             nav.adjust_synth_param(0.05);
             assert_eq!(selected(&nav), (step, patch), "bank knob step {step}");
         }
-        // ...and neither runs off its end.
+        // ...and the bank comes round from the last cartridge to the first,
+        // on the same voice — `crate::program_bank`.
         for _ in 0..4 {
             nav.adjust_synth_param(0.05);
         }
-        assert_eq!(selected(&nav), (dx7::BANK_COUNT - 1, patch));
+        assert_eq!(selected(&nav), (3, patch));
     }
 
     /// A nav state whose selected track is a Juno-60 at its default panel.
@@ -340,24 +518,24 @@ mod tests {
         // end. The three-position PWM switch is here too, because a switch
         // that gained a position is the one most likely to be stepped by a
         // stale fraction.
+        // Stepping stays in the bank of eight it starts in, 11 to 18, and
+        // comes round inside it; the stride is the bank, so every patch is
+        // reachable — `crate::program_bank`.
         let mut nav = juno_track();
         nav.clip_view.synth_param_cursor = juno::P_PATCH;
-        for step in 1..juno::PATCH_COUNT {
+        for step in 1..=8 {
             nav.adjust_synth_param(0.05);
-            assert_eq!(juno_patch(&nav), step, "patch knob step {step}");
+            assert_eq!(juno_patch(&nav), step % 8, "patch knob step {step}");
         }
-        nav.adjust_synth_param(0.05);
-        assert_eq!(juno_patch(&nav), juno::PATCH_COUNT - 1, "patch knob ran off the top");
-        for step in (0..juno::PATCH_COUNT - 1).rev() {
-            nav.adjust_synth_param(-0.05);
-            assert_eq!(juno_patch(&nav), step, "patch knob back to {step}");
+        nav.adjust_synth_param(-0.05);
+        assert_eq!(juno_patch(&nav), 7, "patch knob back round to 18");
+        for bank in 1..=6 {
+            nav.stride_synth_param(true);
+            assert_eq!(juno_patch(&nav), bank * 8 + 7, "bank {bank}, patch 8");
         }
 
         // Selecting a patch loads its panel: 78 SYNTHESIZER DRUM is the one
         // with the filter at self-oscillation and no oscillator at all.
-        for _ in 0..juno::PATCH_COUNT {
-            nav.adjust_synth_param(0.05);
-        }
         let panel = &nav.tracks[0].synth_params;
         assert_eq!(juno_patch(&nav), juno::PATCH_COUNT - 1);
         assert!((panel[juno::P_RESO] - 1.0).abs() < 1e-6, "res {}", panel[juno::P_RESO]);
@@ -404,8 +582,11 @@ mod tests {
             nav.adjust_synth_param(0.05);
             assert_eq!(patch(&nav), step, "patch knob step {step}");
         }
+        // One bank, so past the last it comes round to the first and back.
         nav.adjust_synth_param(0.05);
-        assert_eq!(patch(&nav), rhodes::PATCH_COUNT - 1, "patch knob ran off the top");
+        assert_eq!(patch(&nav), 0, "patch knob did not come round");
+        nav.adjust_synth_param(-0.05);
+        assert_eq!(patch(&nav), rhodes::PATCH_COUNT - 1);
         // ...and the panel that arrived with the last patch is that patch's.
         let panel = &nav.tracks[0].synth_params;
         let want = rhodes::RhodesPiano::params_for_patch(panel[rhodes::P_PATCH]);
@@ -457,15 +638,19 @@ mod tests {
         let patch = |nav: &NavState| {
             jupiter::patch_index(nav.tracks[0].synth_params[jupiter::P_PATCH])
         };
-        for step in 1..jupiter::PATCH_COUNT {
-            nav.adjust_synth_param(0.05);
-            assert_eq!(patch(&nav), step, "patch knob step {step}");
+        // Every patch of every bank of eight, 11 to 88: through a bank with
+        // the key, on to the next with the stride, each landing exactly.
+        for bank in 0..8 {
+            for slot in 1..=8 {
+                nav.adjust_synth_param(0.05);
+                assert_eq!(patch(&nav), bank * 8 + slot % 8, "bank {bank} patch knob step {slot}");
+            }
+            nav.stride_synth_param(true);
         }
-        nav.adjust_synth_param(0.05);
-        assert_eq!(patch(&nav), jupiter::PATCH_COUNT - 1, "patch knob ran off the top");
-        for step in (0..jupiter::PATCH_COUNT - 1).rev() {
+        assert_eq!(patch(&nav), 0, "the stride came round from bank 8 to bank 1");
+        for slot in (0..8).rev() {
             nav.adjust_synth_param(-0.05);
-            assert_eq!(patch(&nav), step, "patch knob back to {step}");
+            assert_eq!(patch(&nav), slot, "patch knob back to {slot}");
         }
 
         // A fresh panel, because the waveform switch has to start where patch
@@ -642,9 +827,34 @@ mod tests {
         nav
     }
 
+    /// A sequencer's drum child steps its kit by the ordinary selector road
+    /// rather than the user-kit one, and that road steps past the retired
+    /// kits too; a knob set from outside onto one lands on LinnDrum.
+    #[test]
+    fn no_road_lands_the_kit_knob_on_a_retired_kit() {
+        let mut nav = drum_track();
+        nav.tracks[0].sequencer =
+            Some(Box::new(crate::sequencer::SequencerState::new(InstrumentType::DrumRack)));
+        assert!(!nav.tracks[0].takes_user_kits(), "this is the other road");
+        nav.clip_view.synth_param_cursor = drum_rack::P_KIT;
+        let kit = |nav: &NavState| {
+            drum_rack::discrete_label(drum_rack::P_KIT, nav.tracks[0].synth_params[drum_rack::P_KIT])
+        };
+        nav.tracks[0].synth_params[drum_rack::P_KIT] = drum_rack::kit_knob(14);
+        nav.adjust_synth_param(0.05);
+        assert_eq!(kit(&nav), Some("basement"));
+        nav.adjust_synth_param(-0.05);
+        assert_eq!(kit(&nav), Some("cr-78"));
+
+        for slot in [15, 16, 17] {
+            nav.set_synth_param(drum_rack::P_KIT, drum_rack::kit_knob(slot));
+            assert_eq!(kit(&nav), Some("linn"), "slot {slot}");
+        }
+    }
+
     #[test]
     fn the_drum_kit_selector_moves_one_kit_per_keypress() {
-        // Fifteen kits, stepped by index. This used to add a fraction of the
+        // Kits stepped by index. This used to add a fraction of the
         // knob's travel per press, which does not divide the selector evenly:
         // the accumulated error lands on the wrong side of a boundary and the
         // keypress reads as having done nothing. The list is driven off
@@ -654,15 +864,17 @@ mod tests {
         let kit = |nav: &NavState| {
             drum_rack::discrete_label(drum_rack::P_KIT, nav.tracks[0].synth_params[drum_rack::P_KIT])
         };
-        let last = *drum_rack::KIT_LABELS.last().unwrap();
+        // The retired kits are stepped past, both ways.
+        let played: Vec<&str> = drum_rack::knob_kits().map(|kit| drum_rack::KIT_LABELS[kit]).collect();
+        let last = *played.last().unwrap();
         assert_eq!(kit(&nav), Some("808"));
-        for label in drum_rack::KIT_LABELS.iter().skip(1) {
+        for label in played.iter().skip(1) {
             nav.adjust_synth_param(0.05);
             assert_eq!(kit(&nav), Some(*label));
         }
         nav.adjust_synth_param(0.05);
         assert_eq!(kit(&nav), Some(last), "the kit knob ran off the top");
-        for label in drum_rack::KIT_LABELS.iter().rev().skip(1) {
+        for label in played.iter().rev().skip(1) {
             nav.adjust_synth_param(-0.05);
             assert_eq!(kit(&nav), Some(*label));
         }

@@ -1,5 +1,5 @@
 //! The player's own drum kits: a sampler's pads, saved under a name, that a
-//! Drum Rack track picks on its kit knob after the eighteen machines.
+//! Drum Rack track picks on its kit knob after the built-in machines.
 //!
 //! # On disk
 //!
@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use phosphor_dsp::drum_rack::KIT_COUNT;
+use phosphor_dsp::drum_rack::{next_kit, KIT_COUNT};
 
 use crate::sampler::session::SessionSampler;
 use crate::sampler::{sidecar, wav::WavCache, LayerSource, SamplerState};
@@ -252,7 +252,10 @@ pub fn load(path: &Path) -> Result<UserKit, String> {
     let mut state = file.sampler.into_state(|stored| {
         let resolved = dir.join(stored);
         match wavs.load(&resolved) {
-            Ok(pcm) => Some(pcm),
+            Ok(pcm) => {
+                crate::audio_track::files::note(&resolved, &pcm);
+                Some(pcm)
+            }
             Err(message) => {
                 tracing::warn!("drum kit '{name}': sample not loaded — {message}");
                 None
@@ -303,7 +306,7 @@ pub fn save(dir: &Path, name: &str, state: &SamplerState) -> Result<UserKit, Str
         layer.source = LayerSource::Take;
     }
     sidecar::write_takes(&path, &mut kit)?;
-    sidecar::prune_takes(&path, [&kit]);
+    sidecar::prune_takes(&path, [&kit], std::iter::empty());
 
     let file = KitFile {
         name: name.clone(),
@@ -311,9 +314,7 @@ pub fn save(dir: &Path, name: &str, state: &SamplerState) -> Result<UserKit, Str
         sampler: SessionSampler::from_state(&kit),
     };
     let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::safe_file::write(&path, json.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
 
     // The kit as a load would give it back, without decoding a thing: the
     // audio is the audio that was just written.
@@ -328,13 +329,13 @@ pub fn save(dir: &Path, name: &str, state: &SamplerState) -> Result<UserKit, Str
 /// Delete the kit called `name`: its file, and the sounds in its folder.
 ///
 /// Only the sound files this module could have written are removed — the
-/// sidecar's own rule ([`sidecar::prune_takes`] with nothing kept) — and the
+/// sidecar's own rule ([`sidecar::delete_takes`]) — and the
 /// folder goes only once it is empty, so a file the player put in there by
 /// hand survives. Answers whether there was a kit to delete.
 pub fn delete(dir: &Path, name: &str) -> Result<bool, String> {
     let Some(path) = file_of(dir, name) else { return Ok(false) };
     std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    sidecar::prune_takes(&path, std::iter::empty());
+    sidecar::delete_takes(&path);
     let _ = std::fs::remove_dir(sidecar::sidecar_dir(&path));
     Ok(true)
 }
@@ -367,14 +368,11 @@ pub fn step(
 ) -> Option<KitChoice> {
     let last = KIT_COUNT - 1;
     let Some(kit) = current else {
-        return if up {
-            if builtin < last {
-                Some(KitChoice::BuiltIn(builtin + 1))
-            } else {
-                library.first().cloned().map(KitChoice::User)
-            }
-        } else {
-            builtin.checked_sub(1).map(KitChoice::BuiltIn)
+        // Past the retired kits, as a keypress on any other kit knob steps.
+        return match next_kit(builtin, up) {
+            Some(index) => Some(KitChoice::BuiltIn(index)),
+            None if up => library.first().cloned().map(KitChoice::User),
+            None => None,
         };
     };
     let at = library.partition_point(|k| order(&k.name, &kit.name) == Ordering::Less);
@@ -584,6 +582,10 @@ mod tests {
         assert_eq!(landed(step(&library, 0, Some(&library[0]), false)), Some(format!("#{last}")));
         assert_eq!(landed(step(&library, 0, None, false)), None);
         assert_eq!(landed(step(&[], last, None, true)), None, "no kits, nowhere past the end");
+
+        // The retired kits' slots are stepped over both ways.
+        assert_eq!(landed(step(&library, 14, None, true)), Some("#18".into()), "cr-78 up to basement");
+        assert_eq!(landed(step(&library, 18, None, false)), Some("#14".into()), "basement down to cr-78");
 
         // A kit that is not in the library — a session's own — stands where
         // its name would.

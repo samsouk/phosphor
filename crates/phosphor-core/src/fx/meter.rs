@@ -33,6 +33,10 @@ pub const GR_FLOOR_DB: f32 = -60.0;
 /// `e^(-a/τ)·e^(-b/τ) = e^(-(a+b)/τ)` — at every block size.
 pub const GR_RELEASE_SECONDS: f32 = 0.3;
 
+/// The quietest detector level the ballistics carry. Far under anything a
+/// transfer curve draws; it keeps silence finite.
+pub const LEVEL_FLOOR_DB: f32 = -140.0;
+
 /// How long the peak cell holds before it falls back to the bar.
 pub const GR_PEAK_HOLD_SECONDS: f32 = 1.5;
 
@@ -54,6 +58,20 @@ pub struct GrMeter {
     current: AtomicU32,
     /// The cell: the worst reduction inside the hold window.
     peak: AtomicU32,
+    /// The level the stage's detector is hearing, in dB, with the same
+    /// visual release as the bar — where a transfer curve's live dot goes.
+    /// NaN from a stage that does not report one, as the limiter does not.
+    input: AtomicU32,
+    /// Where a moving part of the effect is in its cycle, 0..1 — the time
+    /// processor's sweep — for a picture's live dot. NaN from a stage with
+    /// nothing that moves.
+    position: AtomicU32,
+    /// What the panel asks the speakers to hear from this stage instead of
+    /// its output — the limiter's listen switches — the other way along the
+    /// same window. Zero is the stage itself. Panel intent rather than
+    /// audio state, so a reset leaves it; and a render builds its stages
+    /// afresh, with it at zero, so it never reaches a file.
+    monitor: std::sync::atomic::AtomicU8,
 }
 
 impl Default for GrMeter {
@@ -68,7 +86,45 @@ impl GrMeter {
         Self {
             current: AtomicU32::new(0.0f32.to_bits()),
             peak: AtomicU32::new(0.0f32.to_bits()),
+            input: AtomicU32::new(f32::NAN.to_bits()),
+            position: AtomicU32::new(f32::NAN.to_bits()),
+            monitor: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    /// What the panel asks the speakers to hear from this stage; zero is
+    /// the stage itself. Read once a block.
+    #[must_use]
+    pub fn monitor(&self) -> u8 {
+        self.monitor.load(Ordering::Relaxed)
+    }
+
+    /// Ask the speakers for something else from this stage, or zero for
+    /// the stage itself.
+    pub fn set_monitor(&self, value: u8) {
+        self.monitor.store(value, Ordering::Relaxed);
+    }
+
+    /// The detector's level in dB, when the stage reports one.
+    #[must_use]
+    pub fn input_db(&self) -> Option<f32> {
+        Some(f32::from_bits(self.input.load(Ordering::Relaxed))).filter(|db| db.is_finite())
+    }
+
+    /// Hand the UI the detector's level: one store a block.
+    pub fn publish_input(&self, db: f32) {
+        self.input.store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Where the stage's moving part is in its cycle, 0..1, when it has one.
+    #[must_use]
+    pub fn position(&self) -> Option<f32> {
+        Some(f32::from_bits(self.position.load(Ordering::Relaxed))).filter(|p| p.is_finite())
+    }
+
+    /// Hand the UI where the moving part is: one store a block.
+    pub fn publish_position(&self, position: f32) {
+        self.position.store(position.to_bits(), Ordering::Relaxed);
     }
 
     /// `(current, peak)` in decibels of reduction, both ≤ 0.
@@ -93,6 +149,15 @@ impl GrMeter {
         self.current_db() <= -0.1
     }
 
+    /// Whether anything has been taken off within the peak cell's hold
+    /// ([`GR_PEAK_HOLD_SECONDS`]): what a readout that comes and goes is
+    /// shown by, so a limiter working on each beat does not blink it on
+    /// and off — and push the fields beside it about — with the music.
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.is_active() || self.get().1 <= -0.1
+    }
+
     fn publish(&self, current: f32, peak: f32) {
         self.current.store(current.to_bits(), Ordering::Relaxed);
         self.peak.store(peak.to_bits(), Ordering::Relaxed);
@@ -101,6 +166,8 @@ impl GrMeter {
     /// Back to rest. The panic path, and anything that drops a tail.
     pub fn reset(&self) {
         self.publish(0.0, 0.0);
+        self.publish_input(f32::NAN);
+        self.publish_position(f32::NAN);
     }
 }
 
@@ -116,6 +183,8 @@ pub struct GrBallistics {
     peak_db: f32,
     /// Seconds of hold left on the cell.
     hold_left: f32,
+    /// The detector level being shown, in dB.
+    level_db: f32,
 }
 
 impl Default for GrBallistics {
@@ -131,6 +200,7 @@ impl GrBallistics {
             shown_db: 0.0,
             peak_db: 0.0,
             hold_left: 0.0,
+            level_db: LEVEL_FLOOR_DB,
         }
     }
 
@@ -190,9 +260,12 @@ impl GrBallistics {
             self.shown_db = reduction;
         } else {
             // `shown *= e^(-dt/τ)` written as a one-pole step, which is the
-            // same thing and composes exactly across block sizes.
+            // same thing and composes exactly across block sizes — and never
+            // past the reduction happening now. Released all the way towards
+            // nothing, a stage holding a steady reduction would read it on
+            // one block and a third less on the next, flickering by blocks.
             let decay = (-dt / GR_RELEASE_SECONDS).exp();
-            self.shown_db *= decay;
+            self.shown_db = (self.shown_db * decay).min(reduction);
             if self.shown_db > -GR_IDLE_DB {
                 self.shown_db = 0.0;
             }
@@ -214,6 +287,20 @@ impl GrBallistics {
     pub fn publish(&mut self, meter: &GrMeter, block_min_gain: f32, frames: usize, sample_rate: f32) {
         self.observe(block_min_gain, frames, sample_rate);
         meter.publish(self.shown_db, self.peak_db);
+    }
+
+    /// Fold one block's loudest detector level in, with the bar's manners —
+    /// up at once, back down over [`GR_RELEASE_SECONDS`] — and hand it to
+    /// the UI, so the dot on a transfer curve moves with the bar beside it.
+    pub fn publish_level(&mut self, meter: &GrMeter, block_db: f32, frames: usize, sample_rate: f32) {
+        let block_db = if block_db.is_finite() { block_db.max(LEVEL_FLOOR_DB) } else { LEVEL_FLOOR_DB };
+        if block_db >= self.level_db {
+            self.level_db = block_db;
+        } else if sample_rate > 0.0 {
+            let decay = (-(frames as f32 / sample_rate) / GR_RELEASE_SECONDS).exp();
+            self.level_db = block_db + (self.level_db - block_db) * decay;
+        }
+        meter.publish_input(self.level_db);
     }
 }
 
@@ -263,6 +350,23 @@ mod tests {
             .iter()
             .fold(0.0f32, |worst, r| worst.max((r - results[0]).abs()));
         assert!(spread < 0.01, "block size and rate changed the decay by {spread:.4}");
+    }
+
+    /// A steady reduction reads steady, block after block: the bar lets go
+    /// towards what is happening now, never past it.
+    #[test]
+    fn a_steady_reduction_reads_steady() {
+        let mut gr = GrBallistics::new();
+        gr.observe(0.25, 4_800, 48_000.0);
+        gr.observe(0.3, 4_800, 48_000.0);
+        let settled: Vec<f32> = (0..6)
+            .map(|_| {
+                gr.observe(0.3, 4_800, 48_000.0);
+                gr.current_db()
+            })
+            .collect();
+        let steady = 20.0 * 0.3f32.log10();
+        assert!(settled.iter().all(|db| (db - steady).abs() < 1e-4), "{settled:?}");
     }
 
     /// The cell holds the worst moment for a second and a half, then falls

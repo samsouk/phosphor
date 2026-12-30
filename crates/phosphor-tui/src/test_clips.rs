@@ -15,7 +15,7 @@ mod tests {
     fn add_synth_track(app: &mut App) {
         app.nav.instrument_modal.open = true;
         app.nav.instrument_modal.cursor = 0; // Phosphor Synth
-        let instrument = app.nav.instrument_modal.selected();
+        let instrument = app.nav.instrument_modal.selected_instrument().unwrap();
         app.nav.instrument_modal.open = false;
         app.create_instrument_track(instrument);
     }
@@ -34,12 +34,15 @@ mod tests {
                 notes,
                 hidden_notes: Vec::new(),
                 controls: Vec::new(),
+                audio: None,
+                loop_ticks: None,
+                link: None,
             });
         }
     }
 
     fn note(pitch: u8, start_tick: i64, duration_ticks: i64) -> NoteSnapshot {
-        NoteSnapshot { note: pitch, velocity: 100, start_tick, duration_ticks, muted: false }
+        NoteSnapshot::new(pitch, 100, start_tick, duration_ticks)
     }
 
     // ══════════════════════════════════════════════
@@ -140,6 +143,38 @@ mod tests {
         assert_eq!(clip.length_ticks, ppq * 4, "clip should be 4 beats again");
         assert_eq!(clip.notes.len(), 4, "all 4 notes should be visible again");
         assert_eq!(clip.hidden_notes.len(), 0, "no hidden notes");
+    }
+
+    /// A note hidden by a shrink comes back from the stretch as the note
+    /// that went — its chance and its mute with it — from either edge.
+    #[test]
+    fn a_hidden_note_keeps_its_chance_and_mute() {
+        let mut app = app();
+        add_synth_track(&mut app);
+        let ti = app.nav.track_cursor;
+        let ppq = phosphor_core::transport::Transport::PPQ;
+        let odd = |pitch, start| NoteSnapshot { chance: 25, muted: pitch == 64, ..note(pitch, start, 384) };
+        let notes = vec![odd(60, 0), odd(62, 960), odd(64, 1920), odd(67, 2880)];
+        create_clip_with_notes(&mut app, ti, ppq * 4, ppq * 4, notes.clone());
+        app.nav.track_element = TrackElement::Clip(0);
+        app.nav.track_selected = true;
+        app.nav.element_locked = true;
+
+        let sorted = |app: &App| {
+            let mut n = app.nav.tracks[ti].clips[0].notes.clone();
+            n.sort_by_key(|n| n.start_tick);
+            n
+        };
+        // The right edge in and out again.
+        (0..2).for_each(|_| app.move_clip_right_edge(0, -1));
+        (0..2).for_each(|_| app.move_clip_right_edge(0, 1));
+        assert_eq!(sorted(&app), notes, "a note came back changed from the right edge");
+
+        // The left edge in and out again.
+        (0..2).for_each(|_| app.move_clip_left_edge(0, 1));
+        assert_eq!(app.nav.tracks[ti].clips[0].hidden_notes.len(), 2);
+        (0..2).for_each(|_| app.move_clip_left_edge(0, -1));
+        assert_eq!(sorted(&app), notes, "a note came back changed from the left edge");
     }
 
     // ══════════════════════════════════════════════
@@ -289,30 +324,38 @@ mod tests {
     // Clip collision detection
     // ══════════════════════════════════════════════
 
+    /// A held clip moved into its neighbour stops once against it, then
+    /// goes in on the next press, the part it covers cut away — and given
+    /// back whole as it leaves, the whole run one undo step.
     #[test]
-    fn clip_move_respects_collision() {
+    fn clip_move_stops_at_its_neighbour_then_covers_it() {
         let mut app = app();
         add_synth_track(&mut app);
         let ti = app.nav.track_cursor;
         let ppq = phosphor_core::transport::Transport::PPQ;
 
+        // Half a beat of room between them.
         create_clip_with_notes(&mut app, ti, 0, ppq * 4, vec![note(60, 0, 960)]);
-        create_clip_with_notes(&mut app, ti, ppq * 4, ppq * 4, vec![note(72, 0, 960)]);
+        create_clip_with_notes(&mut app, ti, ppq * 9 / 2, ppq * 4, vec![note(72, 0, 960)]);
 
         app.nav.track_selected = true;
         app.nav.track_element = TrackElement::Clip(0);
         app.nav.element_locked = true;
+        let spans = |app: &App| app.nav.tracks[ti].clips.iter().map(|c| (c.start_tick, c.length_ticks)).collect::<Vec<_>>();
 
-        // Try to move clip 0 right — should be blocked by clip 1
-        let start_before = app.nav.tracks[ti].clips[0].start_tick;
         app.move_clip(0, 1);
-        let start_after = app.nav.tracks[ti].clips[0].start_tick;
-        // It can move right up to the start of clip 1 minus its own length
-        // Clip 0 is at 0 with len 1920. Clip 1 starts at 1920. Moving right 1 beat (480 ticks):
-        // new_start = 480. end = 480 + 1920 = 2400 > 1920 (clip 1 start). So it's blocked.
-        // Actually with 4-beat clips: clip 0 len = 4*480 = 1920, clip 1 starts at 1920.
-        // move right by 1 beat: new_start = 480. end = 480+1920=2400 > 1920. Blocked.
-        assert_eq!(start_after, start_before, "clip should not overlap adjacent clip");
+        assert_eq!(spans(&app), vec![(ppq / 2, ppq * 4), (ppq * 9 / 2, ppq * 4)], "it did not stop against its neighbour");
+        assert_eq!(app.live_status(), Some("clip 1 meets clip 2 \u{b7} l again covers it"));
+        app.move_clip(0, 1);
+        assert_eq!(spans(&app), vec![(ppq, ppq * 4), (ppq * 5, ppq * 7 / 2)], "the next press did not go in");
+        // Back: the neighbour is whole again where the clip has left it.
+        app.move_clip(0, -1);
+        app.move_clip(0, -1);
+        assert_eq!(spans(&app), vec![(0, ppq * 4), (ppq * 9 / 2, ppq * 4)], "the neighbour was chewed");
+        app.move_clip(0, 1);
+        app.move_clip(0, 1);
+        app.perform_undo();
+        assert_eq!(spans(&app), vec![(0, ppq * 4), (ppq * 9 / 2, ppq * 4)], "the ride is more than one undo step");
     }
 
     // ══════════════════════════════════════════════
@@ -341,6 +384,7 @@ mod tests {
             event_count: 2,
             notes: vec![note(64, 1920, 960)],
             controls: Vec::new(),
+            played: true,
         };
         let _ = app.nav.receive_clip_snapshot(snap, true);
 
@@ -366,6 +410,7 @@ mod tests {
             start_tick: 0, length_ticks: 7680,
             event_count: 4, notes: vec![note(67, 960, 384)],
             controls: Vec::new(),
+            played: true,
         };
         let _ = app.nav.receive_clip_snapshot(snap, true);
 
@@ -402,6 +447,7 @@ mod tests {
             start_tick: 0, length_ticks: 3840,
             event_count: 4, notes: vec![note(60, 0, 960), note(64, 960, 960)],
             controls: Vec::new(),
+            played: true,
         };
         let _ = app.nav.receive_clip_snapshot(snap, false); // NOT recording
 
@@ -531,6 +577,7 @@ mod tests {
             start_tick: 0, length_ticks: 7680,
             event_count: 4, notes: vec![note(67, 960, 384)],
             controls: Vec::new(),
+            played: true,
         };
 
         let result = app.nav.receive_clip_snapshot(snap, true);
@@ -564,6 +611,7 @@ mod tests {
             start_tick: 0, length_ticks: 7680,
             event_count: 2, notes: vec![note(67, 0, 384)],
             controls: Vec::new(),
+            played: true,
         };
         let _ = app.nav.receive_clip_snapshot(snap, true);
 
@@ -683,6 +731,47 @@ mod tests {
             events.iter().any(|e| e.status == 0x90 && e.data2 > 0),
             "a floored note became a note-off on the wire"
         );
+    }
+
+    /// `%` walks the cursor note — and the selection, settled to one value —
+    /// down the chance ladder; a run of presses is one undo step, and the
+    /// status line says what the notes now do.
+    #[test]
+    fn percent_steps_chance_and_undoes_whole() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = app();
+        add_synth_track(&mut app);
+        let ti = app.nav.track_cursor;
+        let mut mixed = vec![note(60, 0, 960), note(64, 960, 960), note(67, 1920, 960)];
+        mixed[1].chance = 10;
+        create_clip_with_notes(&mut app, ti, 0, 3840, mixed);
+        app.nav.open_clip_view(ti, 0);
+        app.nav.clip_view.piano_roll.edit_mode = true;
+        app.nav.clip_view.piano_roll.edit_cursor = 0;
+        app.nav.clip_view.piano_roll.edit_selected = vec![0, 1];
+        let percent = KeyEvent::new(KeyCode::Char('%'), KeyModifiers::SHIFT);
+        let chances = |app: &App| app.nav.tracks[ti].clips[0].notes.iter().map(|n| n.chance).collect::<Vec<_>>();
+
+        app.handle_edit_mode_keys(percent);
+        assert_eq!(chances(&app), vec![90, 90, 100], "the selection did not settle on the cursor note's rung");
+        assert_eq!(app.live_status().unwrap_or_default(), "chance 90% \u{00b7} 2 notes");
+        app.handle_edit_mode_keys(percent);
+        app.handle_edit_mode_keys(percent);
+        assert_eq!(chances(&app), vec![50, 50, 100]);
+        // What the audio thread is told carries it.
+        let events = app.nav.tracks[ti].clips[0].events_for_audio();
+        assert_eq!(events.iter().filter(|e| e.status == 0x90 && e.chance == 50).count(), 2);
+
+        app.perform_undo();
+        assert_eq!(chances(&app), vec![100, 10, 100], "one undo did not take back the whole run");
+
+        // Round the ladder and back to sure.
+        app.nav.clip_view.piano_roll.edit_selected.clear();
+        for _ in 0..6 {
+            app.handle_edit_mode_keys(percent);
+        }
+        assert_eq!(chances(&app)[0], 100);
+        assert_eq!(app.live_status().unwrap_or_default(), "chance 100% \u{00b7} always plays");
     }
 
     /// A selection rides together: every selected note moves by the nudge,

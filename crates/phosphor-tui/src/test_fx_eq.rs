@@ -23,9 +23,8 @@ pub(crate) mod tests {
 
     use phosphor_app::fx::eq_response_db;
     use phosphor_app::state::{FxType, InstrumentType};
-    use phosphor_core::clip::ClipSnapshot;
     use phosphor_core::engine::VuLevels;
-    use phosphor_core::fx::{FxTarget, SendSlot};
+    use phosphor_core::fx::{FxTarget, ReturnSlot};
     use phosphor_core::mixer::{clip_snapshot_channel, Mixer, MixerCommand};
     use phosphor_core::project::TrackKind;
     use phosphor_core::transport::Transport;
@@ -195,7 +194,7 @@ pub(crate) mod tests {
         mixer: Mixer,
         transport: Arc<Transport>,
         /// Held open so the mixer's clip channel is not disconnected.
-        _clip_rx: crossbeam_channel::Receiver<ClipSnapshot>,
+        _clip_rx: phosphor_core::mixer::Takes,
     }
 
     impl Rig {
@@ -259,7 +258,7 @@ pub(crate) mod tests {
         /// file is a statement about the EQ, and a reverb on the return is a
         /// second variable in it.
         fn strip_the_send_bus(&mut self) {
-            let bus = self.track_index(TrackKind::SendA);
+            let bus = self.track_index(TrackKind::Return(ReturnSlot::at(0)));
             self.app.clear_chain(bus);
         }
 
@@ -273,6 +272,7 @@ pub(crate) mod tests {
                 phosphor_app::state::FxAdd::NotBuilt(_) => panic!("the EQ is not registered"),
                 phosphor_app::state::FxAdd::ChainFull => panic!("the chain was full"),
                 phosphor_app::state::FxAdd::Nothing => panic!("no strip under the cursor"),
+                phosphor_app::state::FxAdd::Refused(why) => panic!("refused: {why}"),
             };
             self.app.apply_fx_add(outcome);
             slot
@@ -469,7 +469,7 @@ pub(crate) mod tests {
             let mut rig = Rig::with_tone(PROBE_HZ);
             rig.strip_the_send_bus();
             let track = rig.app.nav.track_cursor;
-            rig.app.nav.tracks[track].set_send_db(SendSlot::A, 0.0);
+            rig.app.nav.tracks[track].set_send_db(ReturnSlot::at(0), 0.0);
             rig.app.sync_routing(track);
             rig
         }
@@ -485,9 +485,9 @@ pub(crate) mod tests {
         let bare = plain.steady_render();
 
         let mut eq = rig_with_open_send();
-        let bus = eq.track_index(TrackKind::SendA);
+        let bus = eq.track_index(TrackKind::Return(ReturnSlot::at(0)));
         let slot = eq.add_eq(bus);
-        assert_eq!(eq.app.nav.tracks[bus].fx_target(), Some(FxTarget::BusA));
+        assert_eq!(eq.app.nav.tracks[bus].fx_target(), Some(FxTarget::Return(ReturnSlot::at(0))));
         eq.app
             .set_fx_param(bus, slot, BandParam::Gain.index(PROBE_BAND), 12.0);
         let boosted = eq.steady_render();
@@ -579,7 +579,7 @@ pub(crate) mod tests {
         let mut saving = Rig::with_tone(PROBE_HZ);
         saving.strip_the_send_bus();
         let track = saving.app.nav.track_cursor;
-        saving.app.nav.tracks[track].set_send_db(SendSlot::A, 0.0);
+        saving.app.nav.tracks[track].set_send_db(ReturnSlot::at(0), 0.0);
         saving.app.sync_routing(track);
 
         let track_slot = saving.add_eq(track);
@@ -593,7 +593,7 @@ pub(crate) mod tests {
             .app
             .set_fx_param(track, track_slot, BandParam::Gain.index(2), -6.0);
 
-        let bus = saving.track_index(TrackKind::SendA);
+        let bus = saving.track_index(TrackKind::Return(ReturnSlot::at(0)));
         let bus_slot = saving.add_eq(bus);
         saving
             .app
@@ -613,7 +613,7 @@ pub(crate) mod tests {
             .iter()
             .position(|t| t.instrument_type.is_some())
             .expect("the session had an instrument track");
-        let bus = reopened.track_index(TrackKind::SendA);
+        let bus = reopened.track_index(TrackKind::Return(ReturnSlot::at(0)));
 
         assert_eq!(
             reopened.app.nav.tracks[track].fx_chain.len(),
@@ -658,14 +658,14 @@ pub(crate) mod tests {
             rig.app.create_instrument_track(InstrumentType::Synth);
             let index = rig.app.nav.track_cursor;
             rig.point_track_at_tone(index, 300.0 * (i + 1) as f64);
-            rig.app.nav.tracks[index].set_send_db(SendSlot::A, -6.0);
-            rig.app.nav.tracks[index].set_send_db(SendSlot::B, -6.0);
+            rig.app.nav.tracks[index].set_send_db(ReturnSlot::at(0), -6.0);
+            rig.app.nav.tracks[index].set_send_db(ReturnSlot::at(1), -6.0);
             rig.app.sync_routing(index);
             let slot = rig.add_eq(index);
             rig.app
                 .set_fx_param(index, slot, BandParam::Gain.index(PROBE_BAND), 6.0);
         }
-        for kind in [TrackKind::SendA, TrackKind::SendB, TrackKind::Master] {
+        for kind in [TrackKind::Return(ReturnSlot::at(0)), TrackKind::Return(ReturnSlot::at(1)), TrackKind::Master] {
             let index = rig.track_index(kind);
             let slot = rig.add_eq(index);
             rig.app.set_fx_param(index, slot, BandParam::Gain.index(1), -3.0);
@@ -721,11 +721,11 @@ pub(crate) mod tests {
         let commands = app.drain_mixer_commands();
         let added: Vec<&MixerCommand> = commands
             .iter()
-            .filter(|c| matches!(c, MixerCommand::AddFx { .. }))
+            .filter(|c| matches!(c, MixerCommand::InstallFx { .. }))
             .collect();
         assert_eq!(added.len(), 1, "the audio thread was told once, and only once");
         match added[0] {
-            MixerCommand::AddFx { target, slot, effect } => {
+            MixerCommand::InstallFx { target, slot, effect } => {
                 assert_eq!(*target, FxTarget::Track(0));
                 assert_eq!(*slot, 0);
                 assert_eq!(effect.name(), "eq", "the slot holds something else");
@@ -744,8 +744,8 @@ pub(crate) mod tests {
         rig.app.create_instrument_track(InstrumentType::Synth);
         let targets = [
             (rig.app.nav.track_cursor, FxTarget::Track(0)),
-            (rig.track_index(TrackKind::SendA), FxTarget::BusA),
-            (rig.track_index(TrackKind::SendB), FxTarget::BusB),
+            (rig.track_index(TrackKind::Return(ReturnSlot::at(0))), FxTarget::Return(ReturnSlot::at(0))),
+            (rig.track_index(TrackKind::Return(ReturnSlot::at(1))), FxTarget::Return(ReturnSlot::at(1))),
             (rig.track_index(TrackKind::Master), FxTarget::Master),
         ];
         let _ = rig.app.drain_mixer_commands();
@@ -757,7 +757,7 @@ pub(crate) mod tests {
                 .drain_mixer_commands()
                 .into_iter()
                 .find_map(|c| match c {
-                    MixerCommand::AddFx { target, .. } => Some(target),
+                    MixerCommand::InstallFx { target, .. } => Some(target),
                     _ => None,
                 })
                 .expect("nothing reached the audio thread");

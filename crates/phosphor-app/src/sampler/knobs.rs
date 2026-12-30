@@ -16,6 +16,7 @@ use phosphor_plugin::sample::{
 };
 
 use crate::format::{db_text, ms_text, note_name, pan_label};
+use crate::stretch::{bpm_label, SyncMode};
 
 use super::{MapMode, PadRow, PadState, RowKind, Zone, NUM_PADS};
 
@@ -103,6 +104,13 @@ pub enum PadKnob {
     LayerTuneCents,
     LayerReverse,
     LayerMute,
+    /// How the sound follows the song's tempo: off, beats, smooth or
+    /// repitch. Last with the tempo under it, because the two are read
+    /// together — a sync is only as right as the tempo it stretches from.
+    LayerSync,
+    /// The tempo the recording was made at. `h`/`l` a BPM, `H`/`L` half or
+    /// double — the mistake a guess makes — and a digit types it.
+    LayerBpm,
     // ── The phrase under the row cursor ──
     /// What every recorded velocity is multiplied by.
     ///
@@ -159,14 +167,19 @@ const ZONE: [PadKnob; PAD_CONTROLS] = [
     PadKnob::Root,
 ];
 
+/// How many controls a sampled layer adds.
+const LAYER_CONTROLS: usize = 8;
+
 /// What a sampled layer adds under the pad's own.
-const LAYER_TAIL: [PadKnob; 6] = [
+const LAYER_TAIL: [PadKnob; LAYER_CONTROLS] = [
     PadKnob::LayerGain,
     PadKnob::LayerPan,
     PadKnob::LayerTuneSt,
     PadKnob::LayerTuneCents,
     PadKnob::LayerReverse,
     PadKnob::LayerMute,
+    PadKnob::LayerSync,
+    PadKnob::LayerBpm,
 ];
 
 /// What a phrase adds instead.
@@ -183,8 +196,8 @@ const PHRASE_TAIL: [PadKnob; 3] =
     [PadKnob::PhraseGain, PadKnob::PhraseMute, PadKnob::PhraseKeytrack];
 
 /// One head plus the layer tail, spelled once.
-const fn with_layer(head: [PadKnob; PAD_CONTROLS]) -> [PadKnob; PAD_CONTROLS + 6] {
-    let mut out = [PadKnob::Trig; PAD_CONTROLS + 6];
+const fn with_layer(head: [PadKnob; PAD_CONTROLS]) -> [PadKnob; PAD_CONTROLS + LAYER_CONTROLS] {
+    let mut out = [PadKnob::Trig; PAD_CONTROLS + LAYER_CONTROLS];
     let mut i = 0;
     while i < PAD_CONTROLS {
         out[i] = head[i];
@@ -218,10 +231,10 @@ const fn with_phrase(head: [PadKnob; PAD_CONTROLS]) -> [PadKnob; PAD_CONTROLS + 
 
 impl PadKnob {
     /// Every control in pads mode, on a layer row.
-    pub const ALL: [PadKnob; PAD_CONTROLS + 6] = with_layer(PAD);
+    pub const ALL: [PadKnob; PAD_CONTROLS + LAYER_CONTROLS] = with_layer(PAD);
 
     /// Every control in keys mode, on a layer row.
-    pub const KEYS: [PadKnob; PAD_CONTROLS + 6] = with_layer(ZONE);
+    pub const KEYS: [PadKnob; PAD_CONTROLS + LAYER_CONTROLS] = with_layer(ZONE);
 
     /// Pads mode on a phrase row.
     pub const PHRASES: [PadKnob; PAD_CONTROLS + 3] = with_phrase(PAD);
@@ -233,6 +246,11 @@ impl PadKnob {
     /// How many of any list belong to the pad or zone itself, rather than
     /// to the row under the sound cursor.
     pub const PAD_CONTROLS: usize = PAD_CONTROLS;
+
+    /// Where a layer's `bpm` sits on both layer lists — the last control,
+    /// the one a typed number goes to. A phrase's list is shorter, so no
+    /// phrase control is ever here.
+    pub const BPM_SLOT: usize = PAD_CONTROLS + LAYER_CONTROLS - 1;
 
     /// The controls the thing under the cursor offers right now.
     ///
@@ -254,6 +272,12 @@ impl PadKnob {
         }
     }
 
+    /// [`Self::visible`] for the sound on row `row` of what `state` is
+    /// editing: the list the keys walk, the panel draws and a click names.
+    pub fn offered(state: &super::SamplerState, row: usize) -> &'static [PadKnob] {
+        Self::visible(state.edited().and_then(|p| p.row_kind(row)), state.mode)
+    }
+
     /// Whether this control belongs to the row under the sound cursor
     /// rather than to the pad.
     pub fn is_layer(self) -> bool {
@@ -265,6 +289,8 @@ impl PadKnob {
                 | Self::LayerTuneCents
                 | Self::LayerReverse
                 | Self::LayerMute
+                | Self::LayerSync
+                | Self::LayerBpm
                 | Self::PhraseGain
                 | Self::PhraseMute
                 | Self::PhraseKeytrack
@@ -297,6 +323,8 @@ impl PadKnob {
             Self::LayerTuneCents => "fine",
             Self::LayerReverse => "rev",
             Self::LayerMute | Self::PhraseMute => "mute",
+            Self::LayerSync => "sync",
+            Self::LayerBpm => "bpm",
             // Not `level`: it scales what the phrase plays rather than how
             // loud the result is, and calling it a fader would be the one
             // word on this panel that is not true.
@@ -357,6 +385,8 @@ impl PadKnob {
                     Self::LayerTuneCents => format!("{:+} ct", l.tune_cents),
                     Self::LayerReverse => on_off(l.reverse),
                     Self::LayerMute => on_off(l.mute),
+                    Self::LayerSync => l.sync.label().into(),
+                    Self::LayerBpm => l.bpm.map_or_else(|| DASH.into(), bpm_label),
                     _ => DASH.into(),
                 },
                 Some(PadRow::Phrase(p)) => match self {
@@ -415,6 +445,11 @@ impl PadKnob {
                     Self::LayerTuneCents => centred(f64::from(l.tune_cents), CENTS_HALF),
                     Self::LayerReverse => f64::from(u8::from(l.reverse)),
                     Self::LayerMute => f64::from(u8::from(l.mute)),
+                    Self::LayerSync => {
+                        let at = SyncMode::ALL.iter().position(|&m| m == l.sync).unwrap_or(0);
+                        at as f64 / (SyncMode::ALL.len() - 1) as f64
+                    }
+                    Self::LayerBpm => l.bpm.map_or(0.0, crate::stretch::bpm_frac),
                     _ => 0.0,
                 },
                 Some(PadRow::Phrase(p)) => match self {
@@ -517,6 +552,12 @@ impl PadKnob {
                             clamp_pitch_cents(i32::from(l.tune_cents) + delta * stride_by(stride, 10));
                     }
                     Self::LayerReverse => l.reverse = up,
+                    Self::LayerSync => l.sync = l.sync.step(delta.signum()),
+                    Self::LayerBpm => {
+                        if let Some(bpm) = l.bpm {
+                            l.bpm = Some(crate::stretch::step_bpm(bpm, delta, stride));
+                        }
+                    }
                     _ => l.mute = up,
                 }
             }
@@ -585,7 +626,7 @@ fn step_ms(value: f32, delta: i32, stride: bool) -> f32 {
 fn step_gain(gain: f32, delta: i32, stride: bool) -> f32 {
     let top_db = 20.0 * MAX_GAIN.log10();
     let silent_db = FLOOR_DB - 1.0;
-    let current = if gain > 0.0 { (20.0 * gain.log10()).round() } else { silent_db };
+    let current = phosphor_dsp::meter::db_of(gain).map_or(silent_db, f32::round);
     let target =
         (current + (delta * stride_by(stride, 6)) as f32).clamp(silent_db, top_db);
     if target < FLOOR_DB {
@@ -634,6 +675,15 @@ mod tests {
         }]);
         pad.add_phrase(events, 1_000, 0.0, "pad").unwrap();
         pad
+    }
+
+    /// The bottom bar and the keys find the tempo by its place: it is the
+    /// tempo on both layer lists, and on no phrase list at all.
+    #[test]
+    fn the_bpm_slot_is_the_tempo_wherever_it_can_be() {
+        assert_eq!(PadKnob::ALL[PadKnob::BPM_SLOT], PadKnob::LayerBpm);
+        assert_eq!(PadKnob::KEYS[PadKnob::BPM_SLOT], PadKnob::LayerBpm);
+        assert!(PadKnob::PHRASES.len() <= PadKnob::BPM_SLOT);
     }
 
     #[test]

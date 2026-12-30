@@ -21,8 +21,9 @@
 use crate::state::InstrumentType;
 
 /// Build the instrument. Never on the audio thread: the mixer is handed a
-/// finished box through [`MixerCommand::SetInstrument`], which is the same
-/// shape every other "make a thing" in this application has.
+/// finished box through [`MixerCommand::SetInstrument`], started on the
+/// sending side by `TrackShape::built`, which is the same shape every other
+/// "make a thing" in this application has.
 #[must_use]
 pub fn build_plugin(instrument: InstrumentType) -> Box<dyn phosphor_plugin::Plugin + Send> {
     match instrument {
@@ -37,8 +38,19 @@ pub fn build_plugin(instrument: InstrumentType) -> Box<dyn phosphor_plugin::Plug
         InstrumentType::Teo5 => Box::new(phosphor_dsp::teo5::Teo5::new()),
         InstrumentType::Odyssey => Box::new(phosphor_dsp::odyssey::OdysseySynth::new()),
         InstrumentType::Juno60 => Box::new(phosphor_dsp::juno::Juno60Synth::new()),
+        InstrumentType::Juno106 => Box::new(phosphor_dsp::juno::j106::Juno106Synth::new()),
         InstrumentType::Rhodes => Box::new(phosphor_dsp::rhodes::RhodesPiano::new()),
         InstrumentType::LittlePhatty => Box::new(phosphor_dsp::phatty::LittlePhatty::new()),
+        InstrumentType::B3 => Box::new(phosphor_dsp::organ::B3Organ::new()),
+        InstrumentType::Cs80 => Box::new(phosphor_dsp::cs80::Cs80::new()),
+        InstrumentType::Wavetable => Box::new(phosphor_dsp::wavetable::WavetableSynth::new()),
+        // Fresh, at the plugin's own defaults. A track's plugin is rebuilt
+        // from its saved state by `engine_build::head` instead.
+        InstrumentType::Plugin(id) => crate::plugins::build::instrument(id, None).engine,
+        // The synth is on the far end of a MIDI cable: the slot holds a
+        // silent stand-in, so the track is an instrument track like any
+        // other, and its events go out of the port (see `crate::midi_out`).
+        InstrumentType::External => Box::new(crate::plugins::missing::MissingInstrument),
     }
 }
 

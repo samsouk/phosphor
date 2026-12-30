@@ -3,7 +3,7 @@
 //!
 //! The state of record is [`phosphor_app::sampler::SamplerState`] on the
 //! track; the engine holds a real-time copy. Every edit goes state first,
-//! then [`App::sync_sampler_pad`] ships that one pad whole — config plus
+//! then [`App::sync_sampler_pads`] ships that one pad whole — config plus
 //! layers — so the two can never disagree about anything but time. Nothing
 //! outside this file writes a pad, for the reason the sequencer's ops
 //! exist: an edit that changes the screen and not the signal is the hardest
@@ -31,7 +31,7 @@ use phosphor_app::sampler::knobs::PadKnob;
 use phosphor_app::sampler::{
     LayerState, MapMode, PadRow, PadState, SamplerState, ZoneEdge,
 };
-use phosphor_plugin::sample::{PadConfig, PadLayer, PadPhrase, PreviewLayer, PreviewMode};
+use phosphor_plugin::sample::{PreviewLayer, PreviewMode};
 use crate::state::undo::{UndoGesture, UndoScope};
 
 impl App {
@@ -118,6 +118,7 @@ impl App {
             }
         };
         let seconds = pcm.frames() as f32 / pcm.sample_rate.max(1.0);
+        let (song_bpm, quarters) = self.guess_context();
         let before = self.nav.undo_checkpoint(UndoScope::Sampler { track_idx: idx });
         let Some(sampler) = self.nav.tracks[idx].sampler.as_mut() else { return };
         // The session keeps the path as typed: a bare name stays a bare
@@ -130,6 +131,21 @@ impl App {
             }
         };
         let title = sampler.edit_title();
+        // A loop is told the tempo it was made at and starts synced; a
+        // one-shot starts as it always did. Part of the same undo step as
+        // the load: the sound arrives as one thing.
+        let tempo = sampler
+            .edited_mut()
+            .and_then(|state| state.layers.get_mut(landed))
+            .and_then(|layer| layer.guess_tempo(song_bpm, quarters))
+            .filter(|guess| guess.is_loop)
+            .map_or_else(String::new, |guess| {
+                format!(
+                    " \u{00b7} {} bpm ({}) \u{00b7} beats",
+                    phosphor_app::stretch::bpm_label(guess.bpm),
+                    guess.source.words()
+                )
+            });
         let (name, count) = match sampler.edited() {
             Some(state) => (state.layers[landed].name.clone(), state.layers.len()),
             None => return,
@@ -156,28 +172,13 @@ impl App {
         // a player is about to trim, turn down or take off again.
         self.nav.clip_view.sampler.layer = landed;
         self.sync_sampler_edit(idx);
+        // A loop says its tempo where a one-shot says its length — the
+        // tempo is what a loop's length means, and the line fits 60 columns.
+        let length = if tempo.is_empty() { format!(" \u{00b7} {seconds:.2}s") } else { tempo };
         self.flash(format!(
-            "{title} \u{00b7} {name} \u{00b7} {seconds:.2}s \u{00b7} layer {count}/{}{learned}",
+            "{title} \u{00b7} {name}{length} \u{00b7} layer {count}/{}{learned}",
             phosphor_app::sampler::MAX_LAYERS,
         ));
-    }
-
-    /// Ship one pad's current truth to the engine, whole: its settings, its
-    /// sampled layers and its phrases.
-    ///
-    /// All three together, because they are one pad. A sync that shipped the
-    /// layers and not the phrases would leave a performance playing on a key
-    /// the player has just emptied.
-    ///
-    /// Every sync in this file reads [`TrackState::engine_sampler`] — a
-    /// sampler's own pads, or the user kit a Drum Rack is playing — so the
-    /// two reach the audio thread by the one road.
-    pub(crate) fn sync_sampler_pad(&mut self, track_idx: usize, pad: usize) {
-        let Some(track) = self.nav.tracks.get(track_idx) else { return };
-        let (Some(mixer_id), Some(sampler)) = (track.mixer_id, track.engine_sampler()) else {
-            return;
-        };
-        self.send_sampler_pads(mixer_id, sampler, &[pad]);
     }
 
     /// Hand the engine `pads` exactly as `state` has them, addressed to the
@@ -188,33 +189,7 @@ impl App {
     /// caller has none to read: a Drum Rack stepping off a user kit empties
     /// the pads the kit was using, from an empty sampler.
     pub(crate) fn send_sampler_pads(&self, mixer_id: usize, state: &SamplerState, pads: &[usize]) {
-        let tx = &self.engine.shared.mixer_command_tx;
-        if let [pad] = *pads {
-            let Some(engine) = state.engine_pad(pad) else { return };
-            let _ = tx.send(MixerCommand::SetSamplerPad {
-                track_id: mixer_id,
-                pad: pad as u8,
-                config: engine.config,
-                layers: engine.layers,
-            });
-            let _ = tx.send(MixerCommand::SetSamplerPhrases {
-                track_id: mixer_id,
-                pad: pad as u8,
-                phrases: engine.phrases,
-            });
-            return;
-        }
-        if pads.is_empty() {
-            return;
-        }
-        let carried: Vec<(u8, PadConfig, Vec<PadLayer>, Vec<PadPhrase>)> = pads
-            .iter()
-            .filter_map(|&pad| {
-                let engine = state.engine_pad(pad)?;
-                Some((pad as u8, engine.config, engine.layers, engine.phrases))
-            })
-            .collect();
-        let _ = tx.send(MixerCommand::SetSamplerRange { track_id: mixer_id, pads: carried });
+        self.send_built(|out| engine_build::sampler_pads(mixer_id, state, pads, out));
     }
 
     /// Ship the sampler's one child instrument, with its whole panel behind
@@ -239,21 +214,14 @@ impl App {
         track_id: usize,
         child: Option<&phosphor_app::sampler::PadSource>,
     ) {
-        let tx = &self.engine.shared.mixer_command_tx;
-        let _ = tx.send(MixerCommand::SetSamplerChild {
-            track_id,
-            child: child.map(|c| phosphor_app::instrument::build_plugin(c.instrument)),
-        });
-        for (param_index, &value) in child.iter().flat_map(|c| c.params.iter()).enumerate() {
-            let _ = tx.send(MixerCommand::SetSamplerChildParam { track_id, param_index, value });
-        }
+        self.send_built(|out| engine_build::sampler_child(track_id, child, out));
     }
 
     /// Ship every key an edit under the cursor can be heard on: the one
     /// pad in pads mode, the whole zone in keys mode.
     ///
     /// The door every edit leaves by, so that no caller has to remember
-    /// which mode it is in — the same reason [`App::sync_sampler_pad`] is
+    /// which mode it is in — the same reason [`App::sync_sampler_pads`] is
     /// the only thing that writes to the engine at all.
     pub(crate) fn sync_sampler_edit(&mut self, track_idx: usize) {
         let span = self
@@ -283,21 +251,23 @@ impl App {
     /// [`MixerCommand::SetSamplerRange`] is one command for all of them, and
     /// it is charged for what it carries.
     ///
-    /// One pad still goes the old way: the range command's own `Vec` is not
-    /// free, and a knob turn on a pad is the commonest edit there is.
+    /// One pad still goes the old way — see
+    /// [`phosphor_app::engine_build::sampler_pads`], which decides — and
+    /// every pad goes whole: its settings, its sampled layers and its
+    /// phrases, because they are one pad. A sync that shipped the layers and
+    /// not the phrases would leave a performance playing on a key the player
+    /// has just emptied.
+    ///
+    /// Every sync in this file reads [`TrackState::engine_sampler`] — a
+    /// sampler's own pads, or the user kit a Drum Rack is playing — so the
+    /// two reach the audio thread by the one road.
     pub(crate) fn sync_sampler_pads(
         &mut self,
         track_idx: usize,
         pads: impl IntoIterator<Item = usize>,
     ) {
         let wanted: Vec<usize> =
-            pads.into_iter().filter(|pad| *pad < phosphor_app::sampler::NUM_PADS).collect();
-        // One pad is the commonest edit in the sampler — every knob turn in
-        // pads mode — and it has a door already. Two or more travel together.
-        if let [pad] = wanted[..] {
-            self.sync_sampler_pad(track_idx, pad);
-            return;
-        }
+            pads.into_iter().filter(|&pad| pad < phosphor_app::sampler::NUM_PADS).collect();
         let Some(track) = self.nav.tracks.get(track_idx) else { return };
         let (Some(track_id), Some(sampler)) = (track.mixer_id, track.engine_sampler()) else {
             return;
@@ -317,15 +287,10 @@ impl App {
     /// every phrase on the kit silently inert — the one failure the engine
     /// has no way to complain about.
     pub(crate) fn restore_sampler_pads(&mut self, track_idx: usize) {
-        self.sync_sampler_child(track_idx);
-        let pads: Vec<usize> = self
-            .nav
-            .tracks
-            .get(track_idx)
-            .and_then(|t| t.engine_sampler())
-            .map(SamplerState::sounding_pads)
-            .unwrap_or_default();
-        self.sync_sampler_pads(track_idx, pads);
+        let Some(track) = self.nav.tracks.get(track_idx) else { return };
+        if let (Some(track_id), Some(sampler)) = (track.mixer_id, track.engine_sampler()) {
+            self.send_built(|out| engine_build::sampler(track_id, sampler, out));
+        }
         // A Drum Rack's user kit has just been handed over whole, so the
         // reconcile pass is told so rather than sending it again.
         self.note_kit_in_engine(track_idx);
@@ -370,8 +335,7 @@ impl App {
         let Some(sampler) = self.cursor_sampler() else {
             return PadKnob::visible(None, MapMode::Pads);
         };
-        let row = sampler.edited().and_then(|p| p.row_kind(self.nav.clip_view.sampler.layer));
-        PadKnob::visible(row, sampler.mode)
+        PadKnob::offered(sampler, self.nav.clip_view.sampler.layer)
     }
 
     /// How many rows the sound list under the cursor has — the layers and
@@ -466,7 +430,7 @@ impl App {
 
     /// Sound the layer under the layer cursor, on its own.
     ///
-    /// The engine's second door, beside [`App::sync_sampler_pad`]: this one
+    /// The engine's second door, beside [`App::sync_sampler_pads`]: this one
     /// makes a sound rather than changing one. Both are here because
     /// everything that touches a pad's audio should be findable in one file
     /// — an audition that fires from three places is an audition nobody can
@@ -598,6 +562,7 @@ impl App {
             return;
         }
 
+        let (song_bpm, quarters) = self.guess_context();
         let before = self.nav.undo_checkpoint(UndoScope::Sampler { track_idx });
         let Some(sampler) = self.nav.tracks[track_idx].sampler.as_mut() else { return };
         let Some((lo, hi)) = sampler.edit_span() else {
@@ -606,8 +571,15 @@ impl App {
         };
         let title = sampler.edit_title();
         let Some(state) = sampler.edited_mut() else { return };
+        // Sync and tempo need a tempo to start from: the guess's, or the
+        // song's when the sound says none — and then the player is told.
+        let unknown = matches!(knob, PadKnob::LayerSync | PadKnob::LayerBpm)
+            && state.layers.get_mut(layer).is_some_and(|l| l.ensure_tempo(song_bpm, quarters));
         knob.adjust(state, layer, delta, stride);
-        let shown = knob.value(state, state.row(layer), None);
+        let mut shown = knob.value(state, state.row(layer), None);
+        if unknown {
+            shown.push_str(phosphor_app::stretch::UNKNOWN_TEMPO);
+        }
         // The gesture is named for the first key of what is being edited,
         // so a sweep on one zone never folds into a sweep on the next.
         self.nav.commit_undo_coalesced(
@@ -747,7 +719,17 @@ impl App {
             }
         }
         let Some(track) = self.nav.tracks.get_mut(track_idx) else { return };
-        track.sampler = sampler.clone();
+        let outgoing = std::mem::replace(&mut track.sampler, sampler.clone());
+        // What the layers were playing, carried to the same recordings
+        // before the lookup below: a render the table has let go of must not
+        // leave a synced loop playing at its own speed.
+        if let (Some(outgoing), Some(restored)) = (outgoing.as_deref(), track.sampler.as_deref_mut()) {
+            phosphor_app::stretch::follow::carry_sampler(outgoing, restored);
+        }
+        // Pads or keys decides whether the track may follow the chord
+        // track: the engine hears the answer with the kit.
+        track.sync_to_audio();
+        self.resolve_follows(track_idx);
         if child_changed {
             self.sync_sampler_child(track_idx);
         }

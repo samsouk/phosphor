@@ -42,7 +42,9 @@ use phosphor_app::sampler::{
     MapMode, PadRow, PadState, SamplerState, Zone, NUM_PADS, PAD_BASE_NOTE,
 };
 
-use super::keyboard::{self, KeyPaint, INK};
+use super::keyboard::{self, KeyPaint};
+use crate::theme::key_ink;
+use super::knobs::register;
 
 mod chop;
 mod list;
@@ -53,9 +55,12 @@ mod zones;
 
 use chop::{chop_lines, target_keys};
 use list::pad_list;
+#[cfg(test)]
 use panel::panel_lines;
+use panel::panel_view;
 use strip::strip_lines;
 use wave::MINI_ROWS;
+pub(crate) use wave::{column_of as wave_column, frame_at as wave_frame};
 use zones::{rule_line, zone_list};
 
 /// The lowest and highest key on the bed.
@@ -118,6 +123,9 @@ struct Map<'a> {
     rate: f32,
     /// The chop screen, when it is open on this track.
     chop: Option<&'a phosphor_app::state::ChopScreen>,
+    /// The tempo pads follow: what tells a synced layer it is still
+    /// waiting for its render.
+    song_bpm: f64,
 }
 
 impl Map<'_> {
@@ -248,26 +256,14 @@ fn held_label(state: &SamplerState) -> Option<String> {
 }
 
 /// Cut a name to the room it has, with an ellipsis where it was cut.
-fn clip_text(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    text.chars().take(width.saturating_sub(1)).chain(['\u{2026}']).collect()
-}
+use phosphor_app::state::elide_right as clip_text;
 
 // ── The band ──
 
 /// The caret over the key being edited, the keyboard under it, and — in
 /// keys mode — the rule that braces each zone.
 fn band_lines(map: &Map, width: usize) -> Vec<Line<'static>> {
-    // While a chop is open the caret is the landing's, not the pad
-    // cursor's: the keys the slices will take are what the band is about,
-    // and the window follows them so they are on screen however far up the
-    // player moves them.
-    let caret = map.chop.map_or(map.state.cursor, |chop| chop.plan.first);
-    let cursor_note = SamplerState::note_of_pad(caret);
-    let lo = keyboard::window_lo(LOW, HIGH, width, cursor_note);
-
+    let (lo, cursor_note) = band_window(map, width);
     let mut lines = vec![caret_line(map, lo, cursor_note, width)];
     lines.extend(keyboard::band(lo, HIGH, width, |note| key_paint(map, note)));
     // The rule only exists where zones do. In pads mode the row would be
@@ -277,6 +273,17 @@ fn band_lines(map: &Map, width: usize) -> Vec<Line<'static>> {
         lines.push(rule_line(map, lo, width));
     }
     lines
+}
+
+/// The band's lowest key across `width`, and the key the caret is on.
+fn band_window(map: &Map, width: usize) -> (u8, u8) {
+    // While a chop is open the caret is the landing's, not the pad
+    // cursor's: the keys the slices will take are what the band is about,
+    // and the window follows them so they are on screen however far up the
+    // player moves them.
+    let caret = map.chop.map_or(map.state.cursor, |chop| chop.plan.first);
+    let cursor_note = SamplerState::note_of_pad(caret);
+    (keyboard::window_lo(LOW, HIGH, width, cursor_note), cursor_note)
 }
 
 /// How one key on the bed is painted.
@@ -318,7 +325,7 @@ fn key_paint(map: &Map, note: u8) -> KeyPaint {
     // every other key of the zone, and which key the sound was recorded at
     // is the thing that cannot be read anywhere else on the band.
     if map.state.is_zone_root(index) {
-        return paint.with_glyph(ROOT_MARK, INK);
+        return paint.with_glyph(ROOT_MARK, key_ink());
     }
     // The number of sounds stacked on the key, on the key. Eight layers and
     // four phrases is twelve, which no digit can say — so past nine the key
@@ -327,10 +334,10 @@ fn key_paint(map: &Map, note: u8) -> KeyPaint {
     match count {
         0 => paint,
         1..=9 => match char::from_digit(count as u32, 10) {
-            Some(digit) => paint.with_glyph(digit, INK),
+            Some(digit) => paint.with_glyph(digit, key_ink()),
             None => paint,
         },
-        _ => paint.with_glyph('+', INK),
+        _ => paint.with_glyph('+', key_ink()),
     }
 }
 
@@ -404,7 +411,7 @@ fn source_banner(map: &Map, width: usize) -> Option<Line<'static>> {
 
 // ── The view ──
 
-pub(super) fn render_pads(frame: &mut Frame, area: Rect, nav: &NavState) {
+pub(super) fn render_pads(frame: &mut Frame, area: Rect, nav: &NavState, hits: &mut HitMap) {
     let (width, height) = (area.width as usize, area.height as usize);
     if width == 0 || height == 0 {
         return;
@@ -431,6 +438,7 @@ pub(super) fn render_pads(frame: &mut Frame, area: Rect, nav: &NavState) {
             .filter(|mode| mode.track_idx == nav.track_cursor),
         rate: nav.sample_rate as f32,
         chop: nav.chop_here(),
+        song_bpm: nav.tempo.base_bpm(),
     };
 
     let mut body = area;
@@ -440,6 +448,10 @@ pub(super) fn render_pads(frame: &mut Frame, area: Rect, nav: &NavState) {
         let mut top = area;
         top.height = rows;
         frame.render_widget(Paragraph::new(lines), top);
+        // The keys under the caret's row, each a pad a click plays.
+        let keys = Rect { y: top.y + 1, height: (keyboard::ROWS as u16).min(rows.saturating_sub(1)), ..top };
+        let lo = band_window(&map, width).0;
+        keyboard::Shape::BAND.register(lo, HIGH, keys, hits, |note| Target::PianoKey(KeyRoom::Pads, note));
         body.y += rows;
         body.height -= rows;
     }
@@ -464,6 +476,9 @@ pub(super) fn render_pads(frame: &mut Frame, area: Rect, nav: &NavState) {
     // reason, and before it: the chop is the mode the keys are in.
     if let Some(lines) = chop_lines(&map, body.width as usize, body.height as usize) {
         frame.render_widget(Paragraph::new(lines), body);
+        if let Some(chop) = map.chop {
+            register_wave(hits, body, chop::wave_span(chop, body.height as usize));
+        }
         return;
     }
 
@@ -473,6 +488,7 @@ pub(super) fn render_pads(frame: &mut Frame, area: Rect, nav: &NavState) {
     // pad they are trimming has lost the plot entirely.
     if let Some(lines) = strip_lines(&map, body.width as usize, body.height as usize) {
         frame.render_widget(Paragraph::new(lines), body);
+        register_wave(hits, body, strip::wave_span(body.height as usize));
         return;
     }
 
@@ -491,7 +507,9 @@ pub(super) fn render_pads(frame: &mut Frame, area: Rect, nav: &NavState) {
         let (w, h) = (panel.width as usize, panel.height as usize);
         let picture = mini_picture(&map, w, h);
         let rows = picture.as_ref().map_or(0, Vec::len);
-        draw_under(frame, panel, panel_lines(&map, w, h - rows), picture);
+        let (lines, spots) = panel_view(&map, w, h - rows);
+        register(hits, Rect { height: (lines.len() as u16).min(panel.height), ..panel }, &spots, Control::Pad);
+        draw_under(frame, panel, lines, picture);
         return;
     }
 
@@ -504,13 +522,21 @@ pub(super) fn render_pads(frame: &mut Frame, area: Rect, nav: &NavState) {
     let body_w = body.width as usize;
     let picture = mini_picture(&map, body_w, body.height as usize);
     let body_h = (body.height as usize) - picture.as_ref().map_or(0, Vec::len);
-    let mut lines = panel_lines(&map, body_w, body_h.saturating_sub(2).max(1));
+    let (mut lines, spots) = panel_view(&map, body_w, body_h.saturating_sub(2).max(1));
+    register(hits, Rect { height: lines.len().min(body_h) as u16, ..body }, &spots, Control::Pad);
     let left = body_h.saturating_sub(lines.len());
     if left > 1 {
         lines.extend(side_list(&map, body_w, left));
     }
     lines.truncate(body_h);
     draw_under(frame, body, lines, picture);
+}
+
+/// The waveform's rows `span` of `body`, where the trim strip or the chop
+/// screen drew it, for the mouse to drag its markers along.
+fn register_wave(hits: &mut HitMap, body: Rect, span: std::ops::Range<usize>) {
+    let rows = Rect { y: body.y + span.start as u16, height: span.len() as u16, ..body };
+    hits.add(rows.intersection(body), Target::Wave);
 }
 
 /// The picture of the sound under the cursor, when the pane can spare the
@@ -631,6 +657,7 @@ pub(super) mod tests {
             source: None,
             rate: 44_100.0,
             chop: None,
+            song_bpm: 120.0,
         }
     }
 

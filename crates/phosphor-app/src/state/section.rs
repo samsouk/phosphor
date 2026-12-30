@@ -13,6 +13,17 @@
 //! same rule the recorder lives by. A note that starts inside and rings
 //! past the edge travels whole; a note that started before the brace is
 //! not this section's to take.
+//!
+//! The chord track travels with the notes: a section carries the chords
+//! that begin inside it, led by the one in force at its start, so a
+//! chorus pasted elsewhere brings its harmony along — and a track
+//! following the chord track plays the chorus there as it did here.
+//!
+//! Recordings are cut at the brace instead, the way a razor cuts audio in
+//! any DAW: what lies between the markers travels, every take with it, and
+//! a cut leaves the clip's outside parts where they were. Pasting audio
+//! never layers — two takes summed are not a take — so on an audio track
+//! both `p` and `P` clear the stretch the section lands on first.
 
 use phosphor_core::clip::{ClipEvent, NoteSnapshot};
 
@@ -22,20 +33,33 @@ use super::{Clip, NavState};
 /// section's start.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SectionTrack {
-    pub track_idx: usize,
+    /// The track, by identity (its mixer id), not by row: grouping,
+    /// ungrouping and undo add and take away rows between the lift and the
+    /// paste, and the music must land on the track it came from.
+    pub track_id: usize,
     pub notes: Vec<NoteSnapshot>,
     pub controls: Vec<ClipEvent>,
+    /// An audio track's recordings between the markers, cut at them, each
+    /// clip starting at its tick from the section's start.
+    pub audio: Vec<Clip>,
 }
 
 /// A lifted section: its length, every track's contents, and the set of
-/// tracks that were in scope when it was lifted. The scope matters to the
-/// replace paste: a track that was silent inside the brace pastes its
-/// silence — the section is a slab of time, not a sparse note bag.
+/// tracks (by mixer id) that were in scope when it was lifted. The scope
+/// matters to the replace paste: a track that was silent inside the brace
+/// pastes its silence — the section is a slab of time, not a sparse note
+/// bag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SectionClipboard {
     pub len_ticks: i64,
     pub tracks: Vec<SectionTrack>,
     pub scope: Vec<usize>,
+    /// The chord track's share, ticks from the section's start. Empty when
+    /// the song had no chords there.
+    pub chords: Vec<crate::chords::ChordPoint>,
+    /// The automation lanes' share, as the chords' is: a section moved or
+    /// stamped takes its curves along. See [`crate::envelope::sections`].
+    pub lanes: Vec<crate::envelope::sections::SectionLane>,
 }
 
 impl SectionClipboard {
@@ -45,53 +69,94 @@ impl SectionClipboard {
         self.tracks.iter().map(|t| t.notes.len()).sum()
     }
 
+    /// Pieces of recording held, for the flash line.
+    #[must_use]
+    pub fn recording_count(&self) -> usize {
+        self.tracks.iter().map(|t| t.audio.len()).sum()
+    }
+
+    /// Lanes whose curve moves inside the stretch, for the flash line. A
+    /// lane that only holds a value across it rides along, uncounted.
+    #[must_use]
+    pub fn moving_lanes(&self) -> usize {
+        self.lanes.iter().filter(|l| !l.flat).count()
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tracks.iter().all(|t| t.notes.is_empty() && t.controls.is_empty())
+        self.chords.is_empty()
+            && self.moving_lanes() == 0
+            && self.tracks.iter().all(|t| t.notes.is_empty() && t.controls.is_empty() && t.audio.is_empty())
     }
 }
 
+/// Whether a row holds music a section carries: an instrument or audio
+/// track wired to the engine. A group's or a bus's clips are never heard.
+fn holds_music(track: &super::TrackState) -> bool {
+    track.mixer_id.is_some() && !track.is_group() && !track.is_bus()
+}
+
 impl NavState {
+    /// The row of the track with mixer id `id`, if it is one a section
+    /// lands on.
+    fn music_row(&self, id: usize) -> Option<usize> {
+        self.tracks.iter().position(|t| t.mixer_id == Some(id)).filter(|&i| holds_music(&self.tracks[i]))
+    }
+
     /// Lift the contents of `[start, end)` from every instrument track.
     #[must_use]
     pub fn yank_section(&self, start: i64, end: i64) -> SectionClipboard {
         let mut tracks = Vec::new();
-        for (track_idx, track) in self.tracks.iter().enumerate() {
-            if track.mixer_id.is_none() {
-                continue;
-            }
+        for track in self.tracks.iter() {
+            let Some(track_id) = track.mixer_id.filter(|_| holds_music(track)) else { continue };
             let mut notes = Vec::new();
             let mut controls = Vec::new();
+            let audio: Vec<Clip> = track
+                .clips
+                .iter()
+                .filter_map(|c| super::audio_clip::cut(c, start, end, &self.tempo))
+                .map(|mut piece| {
+                    piece.start_tick -= start;
+                    piece
+                })
+                .collect();
+            // What each clip plays, repeats and all: a looped clip's
+            // section is the music heard there.
             for clip in &track.clips {
-                for n in &clip.notes {
+                for mut n in clip.tiled_notes() {
                     let abs = clip.start_tick + n.start_tick;
                     if abs >= start && abs < end {
-                        let mut n = *n;
                         n.start_tick = abs - start;
                         notes.push(n);
                     }
                 }
-                for e in &clip.controls {
+                let mut lift = |mut e: ClipEvent| {
                     let abs = clip.start_tick + e.tick;
                     if abs >= start && abs < end {
-                        let mut e = *e;
                         e.tick = abs - start;
                         controls.push(e);
                     }
+                };
+                // A clip that does not loop is lifted as it always was,
+                // every controller it holds; a looped one as it plays.
+                if clip.loop_ticks.is_some() {
+                    clip.tiled_controls().for_each(&mut lift);
+                } else {
+                    clip.controls.iter().copied().for_each(&mut lift);
                 }
             }
-            if !notes.is_empty() || !controls.is_empty() {
-                tracks.push(SectionTrack { track_idx, notes, controls });
+            if !notes.is_empty() || !controls.is_empty() || !audio.is_empty() {
+                tracks.push(SectionTrack { track_id, notes, controls, audio });
             }
         }
-        let scope = self
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.mixer_id.is_some())
-            .map(|(i, _)| i)
-            .collect();
-        SectionClipboard { len_ticks: (end - start).max(1), tracks, scope }
+        let scope = self.tracks.iter().filter(|t| holds_music(t)).filter_map(|t| t.mixer_id).collect();
+        SectionClipboard {
+            len_ticks: (end - start).max(1),
+            tracks,
+            scope,
+            chords: self.chords.lift(start, end),
+            lanes: self.yank_lanes(start, end),
+        }
     }
 
     /// Remove the contents of `[start, end)` from every instrument track,
@@ -99,11 +164,13 @@ impl NavState {
     /// an emptied clip is still the container the player laid down.
     /// Returns the indices of the tracks that changed.
     pub fn remove_section(&mut self, start: i64, end: i64) -> Vec<usize> {
+        self.chords.clear(start, end);
+        self.remove_lanes(start, end);
         let indices: Vec<usize> = self
             .tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.mixer_id.is_some())
+            .filter(|(_, t)| holds_music(t))
             .map(|(i, _)| i)
             .collect();
         indices
@@ -124,23 +191,57 @@ impl NavState {
     /// existing clips are absorbed into one union clip, keeping the
     /// clips-never-overlap invariant the whole timeline leans on.
     pub fn paste_section(&mut self, section: &SectionClipboard, at: i64, replace: bool) -> Vec<usize> {
+        // The chords go down over a cleared span, on a merge too: two
+        // harmonies cannot sound at once the way two parts can, and the
+        // lifted chords — led by the one in force at the section's start —
+        // are the whole of the stretch's harmony. A replace of a section
+        // that had none stamps that too: the stretch is left with no
+        // chords of its own, not the old ones under new notes.
+        if replace || !section.chords.is_empty() {
+            self.chords.clear(at, at + section.len_ticks);
+            self.chords.lay(&section.chords, at);
+        }
+        // The curves go down with a replace — a slab of time — and a layer
+        // leaves the lanes it lands on as they are.
+        if replace {
+            self.paste_lanes(&section.lanes, at, section.len_ticks);
+        }
         let mut touched = Vec::new();
         if replace {
-            for &track_idx in &section.scope {
-                if self.tracks.get(track_idx).is_some_and(|t| t.mixer_id.is_some()) {
-                    let cleared = self
-                        .remove_section_on(track_idx, at, at + section.len_ticks);
-                    if cleared && !touched.contains(&track_idx) {
-                        touched.push(track_idx);
-                    }
+            for &id in &section.scope {
+                let Some(track_idx) = self.music_row(id) else { continue };
+                let cleared = self.remove_section_on(track_idx, at, at + section.len_ticks);
+                if cleared && !touched.contains(&track_idx) {
+                    touched.push(track_idx);
                 }
             }
         }
         for part in &section.tracks {
-            let Some(track) = self.tracks.get_mut(part.track_idx) else { continue };
-            if track.mixer_id.is_none() {
+            // The track it was lifted from, wherever its row is now; one
+            // deleted since takes nothing.
+            let Some(track_idx) = self.music_row(part.track_id) else { continue };
+            // Each part goes only where it can play: a recording on a synth
+            // or notes on an audio track would be kept and never heard.
+            let audio_track = self.tracks[track_idx].is_audio();
+            // Recordings first: they clear what they land on, layering or
+            // not, and go down as the clips they were cut into.
+            if !part.audio.is_empty() && audio_track {
+                self.remove_section_on(track_idx, at, at + section.len_ticks);
+                let track = &mut self.tracks[track_idx];
+                for piece in &part.audio {
+                    let mut piece = piece.clone();
+                    piece.start_tick += at;
+                    track.clips.push(piece);
+                }
+                track.order_clips();
+                if !touched.contains(&track_idx) {
+                    touched.push(track_idx);
+                }
+            }
+            if (part.notes.is_empty() && part.controls.is_empty()) || audio_track {
                 continue;
             }
+            let track = &mut self.tracks[track_idx];
             // The pasted span must cover every note it carries, tail
             // included — a note that rings past the section edge needs a
             // clip long enough to hold it.
@@ -158,7 +259,7 @@ impl NavState {
             let mut union_start = span.0;
             let mut union_end = span.1;
             let mut absorbed_notes: Vec<NoteSnapshot> = Vec::new();
-            let mut absorbed_hidden: Vec<(i64, i64, u8, u8)> = Vec::new();
+            let mut absorbed_hidden: Vec<NoteSnapshot> = Vec::new();
             let mut absorbed_controls: Vec<ClipEvent> = Vec::new();
             let overlaps = |c: &Clip, s: i64, e: i64| c.start_tick < e && c.start_tick + c.length_ticks > s;
             for c in track.clips.iter() {
@@ -167,17 +268,22 @@ impl NavState {
                     union_end = union_end.max(c.start_tick + c.length_ticks);
                 }
             }
+            // A looped clip the paste lands on is laid out first: the
+            // union is one clip of real notes.
+            track.clips.iter_mut().filter(|c| overlaps(c, span.0, span.1)).for_each(|c| c.unroll());
             track.clips.retain(|c| {
                 if !overlaps(c, span.0, span.1) {
                     return true;
                 }
                 for n in &c.notes {
-                    let mut n = *n;
+                    let mut n = n.clone();
                     n.start_tick += c.start_tick - union_start;
                     absorbed_notes.push(n);
                 }
-                for &(t, d, note, vel) in &c.hidden_notes {
-                    absorbed_hidden.push((t + c.start_tick - union_start, d, note, vel));
+                for n in &c.hidden_notes {
+                    let mut n = n.clone();
+                    n.start_tick += c.start_tick - union_start;
+                    absorbed_hidden.push(n);
                 }
                 for e in &c.controls {
                     let mut e = *e;
@@ -189,7 +295,7 @@ impl NavState {
 
             // The pasted material, in union coordinates.
             for n in &part.notes {
-                let mut n = *n;
+                let mut n = n.clone();
                 n.start_tick += at - union_start;
                 absorbed_notes.push(n);
             }
@@ -211,10 +317,16 @@ impl NavState {
                 notes: absorbed_notes,
                 hidden_notes: absorbed_hidden,
                 controls: absorbed_controls,
+                audio: None,
+                loop_ticks: None,
+                link: None,
             });
-            track.clips.sort_by_key(|c| c.start_tick);
-            if !touched.contains(&part.track_idx) {
-                touched.push(part.track_idx);
+            // In time order and numbered so: the clips' labels are their
+            // numbers, and a paste that sorted without renumbering read
+            // 1, 3, 4, 2 along the lane after a section swap.
+            track.order_clips();
+            if !touched.contains(&track_idx) {
+                touched.push(track_idx);
             }
         }
         touched
@@ -223,9 +335,36 @@ impl NavState {
     /// [`Self::remove_section`]'s single-track half. Returns whether
     /// anything went.
     fn remove_section_on(&mut self, track_idx: usize, start: i64, end: i64) -> bool {
+        let map = std::sync::Arc::clone(&self.tempo);
         let Some(track) = self.tracks.get_mut(track_idx) else { return false };
         let mut changed = false;
+        // A recording across the brace is cut at its edges: what is outside
+        // stays where it was, what is inside goes.
+        let crossed = |c: &Clip| c.audio.is_some() && c.start_tick < end && start < c.start_tick + c.length_ticks;
+        if track.clips.iter().any(crossed) {
+            let mut kept = Vec::with_capacity(track.clips.len() + 1);
+            for clip in std::mem::take(&mut track.clips) {
+                if crossed(&clip) {
+                    let clip_end = clip.start_tick + clip.length_ticks;
+                    kept.extend(super::audio_clip::cut(&clip, clip.start_tick, start, &map));
+                    kept.extend(super::audio_clip::cut(&clip, end, clip_end, &map));
+                } else {
+                    kept.push(clip);
+                }
+            }
+            for (i, c) in kept.iter_mut().enumerate() {
+                c.number = i + 1;
+            }
+            track.clips = kept;
+            changed = true;
+        }
         for clip in &mut track.clips {
+            // The scissors cut what is heard: a looped clip they reach has
+            // its repeats laid out as notes before any are taken.
+            let unrolled = clip.loop_ticks.is_some() && clip.start_tick < end && start < clip.start_tick + clip.length_ticks;
+            if unrolled {
+                clip.unroll();
+            }
             let before = clip.notes.len() + clip.controls.len();
             clip.notes.retain(|n| {
                 let abs = clip.start_tick + n.start_tick;
@@ -235,7 +374,10 @@ impl NavState {
                 let abs = clip.start_tick + e.tick;
                 abs < start || abs >= end
             });
-            if clip.notes.len() + clip.controls.len() != before {
+            // A linked copy the scissors cut is a clip of its own: the cut
+            // is this place's, not every copy's.
+            if unrolled || clip.notes.len() + clip.controls.len() != before {
+                clip.link = None;
                 changed = true;
             }
         }
@@ -276,11 +418,14 @@ mod tests {
             notes,
             hidden_notes: Vec::new(),
             controls: Vec::new(),
+            audio: None,
+            loop_ticks: None,
+            link: None,
         }
     }
 
     fn note(pitch: u8, start_tick: i64) -> NoteSnapshot {
-        NoteSnapshot { note: pitch, velocity: 100, start_tick, duration_ticks: 240, muted: false }
+        NoteSnapshot::new(pitch, 100, start_tick, 240)
     }
 
     /// The onset rule: a note starting inside travels (tail and all), a
@@ -290,9 +435,9 @@ mod tests {
         let mut nav = nav_with_two_tracks();
         nav.tracks[0].clips.push(clip(0, BAR * 2, vec![
             // Starts before the section, rings into it: stays.
-            NoteSnapshot { note: 48, velocity: 100, start_tick: 0, duration_ticks: BAR, muted: false },
+            NoteSnapshot::new(48, 100, 0, BAR),
             // Starts inside: travels, whole.
-            NoteSnapshot { note: 60, velocity: 100, start_tick: BAR / 2, duration_ticks: BAR, muted: false },
+            NoteSnapshot::new(60, 100, BAR / 2, BAR),
         ]));
         let s = nav.yank_section(BAR / 4, BAR);
         assert_eq!(s.note_count(), 1);
@@ -391,9 +536,7 @@ mod tests {
     #[test]
     fn a_ringing_tail_gets_room() {
         let mut nav = nav_with_two_tracks();
-        nav.tracks[0].clips.push(clip(0, BAR * 2, vec![NoteSnapshot {
-            note: 60, velocity: 100, start_tick: 100, duration_ticks: BAR, muted: false,
-        }]));
+        nav.tracks[0].clips.push(clip(0, BAR * 2, vec![NoteSnapshot::new(60, 100, 100, BAR)]));
         let s = nav.yank_section(0, BAR / 4);
         let _ = nav.paste_section(&s, BAR * 4, false);
         let pasted = nav.tracks[0].clips.iter().find(|c| c.start_tick == BAR * 4).unwrap();
@@ -452,5 +595,101 @@ mod tests {
             nav.tracks[1].clips.iter().any(|c| !c.notes.is_empty()),
             "the merge paste erased a track it carried nothing for"
         );
+    }
+
+    /// An audio track whose one clip holds two takes of two bars, on a
+    /// track that is live.
+    fn nav_with_a_recording() -> NavState {
+        use crate::state::{AudioClip, AudioTake};
+        let take = |v: f32| AudioTake {
+            path: "t.wav".into(),
+            pcm: Some(std::sync::Arc::new(phosphor_plugin::sample::SamplePcm {
+                data: vec![v; 400_000],
+                channels: 1,
+                sample_rate: 48_000.0,
+            })),
+            skip: 0,
+        };
+        let mut audio = AudioClip::of_take(take(0.1));
+        audio.stack(take(0.2), 0, 0, &phosphor_core::tempo_map::TempoMap::default());
+        let mut track = crate::state::TrackState::new("vox", 0, true, phosphor_core::project::TrackKind::Audio, vec![]);
+        track.mixer_id = Some(0);
+        track.clips.push(Clip::of_audio(0, BAR * 2, audio));
+        let mut nav = NavState::new(Vec::new());
+        nav.tracks.push(track);
+        nav
+    }
+
+    /// Recordings are cut at the brace: the inside travels with every take,
+    /// the outside stays where it was, and nothing moves in time.
+    #[test]
+    fn the_scissors_cut_recordings_at_the_brace() {
+        let mut nav = nav_with_a_recording();
+        let section = nav.yank_section(BAR, BAR * 3);
+        assert_eq!(section.recording_count(), 1);
+        let piece = &section.tracks[0].audio[0];
+        assert_eq!((piece.start_tick, piece.length_ticks), (0, BAR));
+        let audio = piece.audio.as_ref().unwrap();
+        assert_eq!(audio.takes.len(), 2, "a take was left behind");
+        // A bar at 120 is two seconds: the piece plays from there.
+        assert_eq!(audio.engine().unwrap().source_start, 96_000);
+
+        assert_eq!(nav.remove_section(BAR, BAR * 3), vec![0]);
+        let left = &nav.tracks[0].clips;
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].start_tick, left[0].length_ticks), (0, BAR));
+        assert_eq!(left[0].audio.as_ref().unwrap().engine().unwrap().source_start, 0);
+    }
+
+    /// A pasted recording clears what it lands on — layering or not — and
+    /// is never folded into the clip under it.
+    #[test]
+    fn a_pasted_recording_replaces_and_never_merges() {
+        let mut nav = nav_with_a_recording();
+        let section = nav.yank_section(0, BAR);
+        let landed = nav.paste_section(&section, BAR, false);
+        assert_eq!(landed, vec![0]);
+        let clips = &nav.tracks[0].clips;
+        let spans: Vec<(i64, i64)> = clips.iter().map(|c| (c.start_tick, c.length_ticks)).collect();
+        assert_eq!(spans, vec![(0, BAR), (BAR, BAR)], "the paste merged into the clip under it");
+        // The pasted piece plays the song's first bar again, both takes
+        // with it, in place of the old clip's second bar.
+        assert_eq!(clips[1].audio.as_ref().unwrap().engine().unwrap().source_start, 0);
+        assert!(clips.iter().all(|c| c.audio.as_ref().unwrap().takes.len() == 2));
+        for (i, c) in clips.iter().enumerate() {
+            assert_eq!(c.number, i + 1);
+        }
+    }
+
+    /// Tracks reordered between the lift and the paste: a recording lands
+    /// only on an audio track, notes only on an instrument track.
+    #[test]
+    fn a_section_part_pastes_only_where_it_can_play() {
+        let mut nav = nav_with_a_recording();
+        let mut synth = nav_with_two_tracks().tracks.remove(0);
+        synth.clips.push(clip(0, BAR, vec![note(60, 0)]));
+        nav.tracks.push(synth);
+        let section = nav.yank_section(0, BAR);
+        nav.tracks.swap(0, 1);
+        let _ = nav.paste_section(&section, BAR * 8, false);
+        assert!(nav.tracks[0].clips.iter().all(|c| c.audio.is_none()), "a recording landed on a synth");
+        assert!(nav.tracks[1].clips.iter().all(|c| c.notes.is_empty()), "notes landed on an audio track");
+    }
+
+    /// A replace of a section with no chords clears the chords it lands
+    /// on; a merge leaves them.
+    #[test]
+    fn a_chordless_section_stamped_clears_the_chords_under_it() {
+        let mut nav = nav_with_two_tracks();
+        nav.tracks[0].clips.push(clip(0, BAR, vec![note(60, 0)]));
+        let section = nav.yank_section(0, BAR);
+        assert!(section.chords.is_empty());
+        let am = crate::chords::parse("Am").unwrap();
+        nav.chords = crate::chords::ChordTrack::new(vec![crate::chords::ChordPoint { tick: BAR * 4, chord: am }]);
+        let _ = nav.paste_section(&section, BAR * 4, false);
+        assert_eq!(nav.chords.chord_at(BAR * 4), am, "a merge took the chords away");
+        let _ = nav.paste_section(&section, BAR * 4, true);
+        assert_eq!(nav.chords.chord_at(BAR * 4), None, "the old chords stayed under the stamp");
+        assert_eq!(nav.chords.chord_at(BAR * 5), am, "the chord after the stamp went too");
     }
 }

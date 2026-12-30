@@ -22,14 +22,36 @@ use phosphor_plugin::MidiEvent;
 use crate::fx::FxParamInfo;
 
 mod arp;
+mod book;
 mod chord;
+mod chordulator;
+mod follow;
+mod hand_keys;
+pub mod tonnetz;
 
+pub use hand_keys::{HandKeys, HandKeysCell};
+pub use tonnetz::Tonnetz;
 pub use arp::{Arpeggiator, ARP_PARAMS, RATE_LABELS, STYLE_LABELS};
-pub use chord::{ChordDevice, UserChord, CHORD_PARAMS, LEARNED_QUALITY, COLOR_LABELS, MAX_USER_CHORDS, MODE_LABELS, NOTE_NAMES, PROG_LABELS, QUALITIES, SCALE_LABELS, VOICING_LABELS};
+pub use chordulator::{
+    Chordulator, Heard, CATCH_MS, CHORDULATOR_FIT_PARAM, CHORDULATOR_PARAMS, CHORDULATOR_SPLIT_PARAM, FIT_LABELS, HOLD_LABELS, LEFT_LABELS,
+};
+pub use follow::{Follow, Follower};
+pub use chord::{factory_progression, ChordDevice, UserChord, CHORD_KEY_PARAM, CHORD_PARAMS, KEY_LABELS, LEARNED_QUALITY, COLOR_LABELS, MAX_USER_CHORDS, MODE_LABELS, NOTE_NAMES, PROG_LABELS, QUALITIES, SCALE_LABELS, VOICING_LABELS};
 
-/// How many MIDI effects one track holds. Two is the canonical chain —
-/// a chord device feeding an arpeggiator — and what fits on the panel.
-pub const MAX_MIDI_FX_SLOTS: usize = 2;
+/// How many MIDI effects one track holds: one of each, in the canonical
+/// chain — a chord device feeding the chordulator, the Tonnetz, then an
+/// arpeggiator.
+pub const MAX_MIDI_FX_SLOTS: usize = 4;
+
+/// A one-off instruction from a MIDI effect's panel: play state, not a
+/// setting, so nothing is saved and nothing is undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiFxCue {
+    /// Stop what is sounding — a latched chord.
+    Silence,
+    /// Back to where the device starts: the Tonnetz's start chord.
+    Home,
+}
 
 /// How many events the layer's scratch buffer holds. An arpeggiator over a
 /// ten-finger chord at a fast rate multiplies the input; this is far past
@@ -37,9 +59,18 @@ pub const MAX_MIDI_FX_SLOTS: usize = 2;
 /// on the audio thread.
 pub const MIDI_FX_EVENT_CAPACITY: usize = 1024;
 
+/// The most events one block can hold, as a bitset in words: which ones a
+/// look-ahead took before their turn.
+const SEEN_WORDS: usize = MIDI_FX_EVENT_CAPACITY / 64;
+
+/// [`CATCH_MS`] in samples: how far apart keys meant together may land.
+fn catch_samples(sample_rate: f64) -> u64 {
+    (CATCH_MS / 1000.0 * sample_rate).round() as u64
+}
+
 /// What a MIDI effect is told about the block it is about to transform.
 #[derive(Clone, Copy)]
-pub struct MidiFxContext {
+pub struct MidiFxContext<'a> {
     /// Samples per second.
     pub sample_rate: f32,
     /// The transport's tempo, read once for this block.
@@ -54,9 +85,32 @@ pub struct MidiFxContext {
     pub block_start_tick: i64,
     /// Ticks per sample at this block's tempo.
     pub ticks_per_sample: f64,
+    /// The song's chord track. A chord device set to take its key from it
+    /// reads the chord under each note it plays; nothing else does.
+    pub chords: &'a crate::chord_map::ChordMap,
+    /// The song tick the block's first sample stands for — the playback
+    /// window's start, which after a loop wrap is the loop's start.
+    pub first_tick: i64,
+    /// Where in this block one of the track's clips begins, if one does: a
+    /// device whose state carries from note to note — the Tonnetz's walk —
+    /// starts again there, so a clip sounds the same wherever it is heard
+    /// from and however it is printed.
+    pub clip_start: Option<u32>,
 }
 
-impl MidiFxContext {
+impl MidiFxContext<'_> {
+    /// The chord-track chord in force at sample `offset` of this block.
+    #[must_use]
+    pub fn chord_at(&self, offset: u32) -> Option<crate::chord_map::ChordTones> {
+        if self.chords.nothing_to_follow() {
+            return None;
+        }
+        let tick = crate::pattern::tick_at_offset(self.first_tick, self.ticks_per_sample, offset);
+        self.chords.at(tick).copied()
+    }
+}
+
+impl MidiFxContext<'static> {
     /// A stopped-transport context, for tests and offline rendering.
     #[must_use]
     pub fn bare(sample_rate: f32, num_frames: u32) -> Self {
@@ -67,6 +121,9 @@ impl MidiFxContext {
             num_frames,
             block_start_tick: 0,
             ticks_per_sample: 0.0,
+            chords: &crate::chord_map::NO_CHORDS,
+            first_tick: 0,
+            clip_start: None,
         }
     }
 }
@@ -122,6 +179,34 @@ pub trait MidiEffect: Send {
     /// default no-op, because most effects have no notion of a chord list.
     /// Real-time: the effect copies into storage it already owns.
     fn set_progression(&mut self, _chords: &[chord::UserChord]) {}
+
+    /// The chord a left-hand device hears the player holding, packed for
+    /// the panel (see [`Heard::to_bits`]); zero for no chord, and from
+    /// every effect that listens to no left hand. Real-time.
+    fn left_hand(&self) -> u32 {
+        0
+    }
+
+    /// The keys around that chord, for the panel's keyboard (see
+    /// [`HandKeys`]); empty from every effect that listens to no left hand.
+    /// Real-time.
+    fn hand_keys(&self) -> HandKeys {
+        HandKeys::default()
+    }
+
+    /// Where a walking device's chord is and has been, packed for the
+    /// panel (see [`tonnetz::walk::Walk::to_bits`]); zero from every effect
+    /// that does not walk. Real-time.
+    fn walk_word(&self) -> u64 {
+        0
+    }
+
+    /// Take a cue from the panel, to act on at the start of the next
+    /// block: the offs it owes then go out through the chain, so a device
+    /// after this one — an arp holding these notes in its pool — hears
+    /// them. A default no-op: most effects have nothing to stop or go back
+    /// to. Real-time.
+    fn cue(&mut self, _cue: MidiFxCue) {}
 }
 
 /// One slot: an effect and its bypass.
@@ -136,6 +221,8 @@ pub fn build_midi_fx(name: &str) -> Option<Box<dyn MidiEffect>> {
     match name {
         "arp" => Some(Box::new(Arpeggiator::new())),
         "chord" => Some(Box::new(ChordDevice::new())),
+        "chordulator" => Some(Box::new(Chordulator::new())),
+        "tonnetz" => Some(Box::new(Tonnetz::new())),
         _ => None,
     }
 }

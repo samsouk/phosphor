@@ -6,7 +6,12 @@
 
 use std::fmt;
 
+pub mod curve;
+pub mod fnv;
+pub mod modtap;
+pub mod pad_tap;
 pub mod sample;
+pub mod wavetable;
 
 /// Plugin category — determines where it appears in the UI and how it's routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +60,44 @@ pub struct MidiEvent {
     pub data2: u8,
 }
 
+/// Where the song is, for the block about to be rendered: what a plugin
+/// that syncs to the host — an arpeggiator, a tempo-locked LFO, a delay set
+/// in note values — needs to know.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransportInfo {
+    /// The tempo at the start of the block, through any changes the song has.
+    pub tempo_bpm: f64,
+    pub playing: bool,
+    /// The song position at the start of the block, in quarter notes.
+    pub beats: f64,
+    /// The same position in seconds.
+    pub seconds: f64,
+    /// The bar the block starts in, from zero, and where it began, in
+    /// quarter notes.
+    pub bar: i64,
+    pub bar_beats: f64,
+    /// The time signature in force at the start of the block: `beats_per_bar`
+    /// notes of value `1 / beat_unit` to the bar.
+    pub beats_per_bar: u8,
+    pub beat_unit: u8,
+}
+
+impl TransportInfo {
+    /// The same song, `seconds` further on: where a piece of a block that
+    /// starts that far in begins.
+    #[must_use]
+    pub fn ahead(&self, seconds: f64) -> Self {
+        Self { seconds: self.seconds + seconds, beats: self.beats + seconds * self.tempo_bpm / 60.0, ..*self }
+    }
+}
+
+impl Default for TransportInfo {
+    /// Stopped at the top of a 4/4 song at 120.
+    fn default() -> Self {
+        Self { tempo_bpm: 120.0, playing: false, beats: 0.0, seconds: 0.0, bar: 0, bar_beats: 0.0, beats_per_bar: 4, beat_unit: 4 }
+    }
+}
+
 /// Parameter descriptor for plugin parameters.
 #[derive(Debug, Clone)]
 pub struct ParameterInfo {
@@ -85,6 +128,25 @@ pub trait Plugin: Send {
         midi_events: &[MidiEvent],
     );
 
+    /// [`Plugin::process`], and beside the mix each pad `taps` asks for on
+    /// its own — what a compressor keyed off one pad of this instrument
+    /// hears (see [`pad_tap`]). Called only while some pad is asked for;
+    /// every other block is a plain `process`.
+    ///
+    /// The default renders the mix and leaves the taps silent: an
+    /// instrument with no pads has none to give. Real-time contract is
+    /// `process`'s — the taps arrive cleared and sized, and only `add`
+    /// and `scale` are called on them.
+    fn process_with_taps(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        midi_events: &[MidiEvent],
+        _taps: &mut pad_tap::PadTaps,
+    ) {
+        self.process(inputs, outputs, midi_events);
+    }
+
     /// Number of parameters this plugin exposes.
     fn parameter_count(&self) -> usize;
 
@@ -97,8 +159,34 @@ pub trait Plugin: Send {
     /// Set parameter value. Clamped to 0.0..1.0.
     fn set_parameter(&mut self, index: usize, value: f32);
 
+    /// Move control `index` to `value` for now, on behalf of an LFO: the
+    /// setting the player chose stays theirs, and the LFO moves the sound
+    /// around it. The same as [`Plugin::set_parameter`] for an instrument
+    /// whose own copy of its controls nothing reads back — every built-in.
+    /// A hosted plugin keeps its setting and sends a modulation where its
+    /// standard has one.
+    fn modulate_parameter(&mut self, index: usize, value: f32) {
+        self.set_parameter(index, value);
+    }
+
     /// Reset internal state (clear delay lines, reset envelopes, etc).
     fn reset(&mut self);
+
+    /// Where the song is, told just before each [`Plugin::process`]. A
+    /// default no-op: the built-in instruments are told the tempo another
+    /// way, and only a hosted plugin passes this on.
+    fn transport(&mut self, _transport: &TransportInfo) {}
+
+    /// Samples of delay this instrument adds between a note and its sound.
+    /// Zero for everything built in.
+    fn latency(&self) -> usize {
+        0
+    }
+
+    /// The mix is done with this instrument: called on the audio thread
+    /// before it is sent away to be dropped, for whatever must stop there —
+    /// a hosted plugin's processing. A no-op for every instrument built in.
+    fn release(&mut self) {}
 
     /// Hand a sampler one pad's configuration and layers. A default no-op,
     /// because most instruments have no notion of a pad.
@@ -136,14 +224,15 @@ pub trait Plugin: Send {
     /// sounds through this instrument, so it is rendered once per block
     /// however many phrases are running.
     ///
-    /// The box travels exactly as `MixerCommand::SetInstrument`'s does. It
-    /// is built on the UI thread because that is the only thread allowed to
-    /// allocate, the implementation calls `init` on it because that is where
-    /// its voices are built, and the child it replaces is dropped — freed —
-    /// on the audio thread. That last part is the accepted `SetInstrument`
-    /// precedent: the command that carries it is charged the heavy rate
-    /// precisely so the callback's budget has already paid for the free.
-    fn set_sampler_child(&mut self, _child: Option<Box<dyn Plugin>>) {}
+    /// Real-time contract: the child arrives started — built and `init`ed
+    /// on the sending side at the engine's rate and largest block, as an
+    /// instrument is — so taking it is a pointer move. The child it
+    /// replaces is handed back rather than dropped, so the caller can send
+    /// it home to be freed off the audio thread. An instrument with no
+    /// notion of a child hands back the one it was given.
+    fn set_sampler_child(&mut self, child: Option<Box<dyn Plugin>>) -> Option<Box<dyn Plugin>> {
+        child
+    }
 
     /// Turn one control on a sampler's child instrument.
     ///
@@ -155,6 +244,43 @@ pub trait Plugin: Send {
     /// that already exists, which is why nothing here is charged the
     /// allocator's rate.
     fn set_sampler_child_param(&mut self, _index: usize, _value: f32) {}
+
+    /// Give oscillator `osc` of a wavetable instrument the table it plays.
+    ///
+    /// Real-time contract: the table arrives built — every level of every
+    /// frame worked out on the sending side — so taking it is a pointer
+    /// move. The table it replaces is handed back rather than dropped (the
+    /// instrument may keep the one it is fading out until the next swap),
+    /// so the caller can send it home to be freed off the audio thread. An
+    /// instrument with no oscillator `osc` hands back the one it was given.
+    fn set_wavetable(
+        &mut self,
+        _osc: usize,
+        table: std::sync::Arc<wavetable::Wavetable>,
+    ) -> Option<std::sync::Arc<wavetable::Wavetable>> {
+        Some(table)
+    }
+
+    /// Give an instrument with a modulation matrix the tap it publishes its
+    /// live modulation into (see [`modtap`]).
+    ///
+    /// Real-time contract is [`Plugin::set_wavetable`]'s: a pointer moved
+    /// in, and the tap it replaces handed back to be freed by the caller,
+    /// off the audio thread. An instrument with no matrix hands back the
+    /// one it was given.
+    fn set_mod_tap(&mut self, tap: std::sync::Arc<modtap::ModTap>) -> Option<std::sync::Arc<modtap::ModTap>> {
+        Some(tap)
+    }
+
+    /// Give an instrument with drawable LFOs their curves, one an LFO.
+    ///
+    /// Real-time contract is [`Plugin::set_wavetable`]'s: a pointer moved
+    /// in, the curves it replaces handed back to be freed by the caller.
+    /// An instrument with no such LFOs, or a different number of them,
+    /// hands back the ones it was given.
+    fn set_lfo_curves(&mut self, curves: std::sync::Arc<[curve::Curve]>) -> Option<std::sync::Arc<[curve::Curve]>> {
+        Some(curves)
+    }
 
     /// Hand a sampler one pad's phrase layers, whole.
     ///

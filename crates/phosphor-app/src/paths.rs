@@ -93,8 +93,74 @@ pub const SESSION_DOT_EXT: &str = ".phos";
 ///
 /// `None` is not a path to fall back on — there genuinely is nowhere to write
 /// — so callers say so rather than writing relative to the working directory.
+///
+/// Every read and write of the player's folder comes through here, so this
+/// is where tests are kept out of it: built for tests — this crate's own,
+/// or any crate's that turns on the `test-home` feature, as the front end's
+/// do — an unset override answers a scratch folder of the test run's own,
+/// never the player's. A test that names a folder with [`OVERRIDE_VAR`]
+/// still gets that folder.
 pub fn app_dir() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-home"))]
+    if std::env::var_os(OVERRIDE_VAR).is_none() {
+        return Some(test_home());
+    }
+    app_dir_from_environment()
+}
+
+/// The folder the environment names — what [`app_dir`] answers outside a
+/// test build.
+pub fn app_dir_from_environment() -> Option<PathBuf> {
     app_dir_in(NATIVE, |key| std::env::var(key).ok())
+}
+
+/// The scratch folder a test build uses in place of the player's: one per
+/// test process, under the system's temporary folder.
+#[cfg(any(test, feature = "test-home"))]
+pub fn test_home() -> PathBuf {
+    std::env::temp_dir().join(format!("phosphor-test-home-{}", std::process::id()))
+}
+
+/// A folder of a test's own under the system's temporary folder: made
+/// empty when it is asked for and taken away, with everything in it, when
+/// the guard goes — at the end of the test, passed or failed — so a run of
+/// the suite leaves nothing on the disk behind it.
+#[cfg(any(test, feature = "test-home"))]
+#[derive(Debug)]
+pub struct ScratchDir(PathBuf);
+
+#[cfg(any(test, feature = "test-home"))]
+impl ScratchDir {
+    /// `<temp>/<name>-<this process>`, empty.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+#[cfg(any(test, feature = "test-home"))]
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-home"))]
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-home"))]
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// [`app_dir`] with the platform and the environment supplied.
@@ -102,11 +168,7 @@ pub fn app_dir() -> Option<PathBuf> {
 /// The whole rule is in here, as a function of its inputs, so both platforms'
 /// answers can be asserted from any machine.
 pub fn app_dir_in(convention: Convention, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let var = |key: &str| {
-        env(key)
-            .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from)
-    };
+    let var = |key: &str| env_path(&env, key);
 
     if let Some(dir) = var(OVERRIDE_VAR) {
         return Some(dir);
@@ -118,6 +180,12 @@ pub fn app_dir_in(convention: Convention, env: impl Fn(&str) -> Option<String>) 
             .or_else(|| var("USERPROFILE").map(|p| p.join("AppData").join("Roaming")))
             .map(|p| p.join(WINDOWS_DIR)),
     }
+}
+
+/// An environment variable naming a folder. Empty or all-whitespace counts
+/// as unset — see this module's header for the `HOME=""` that taught it.
+fn env_path(env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> {
+    env(key).filter(|value| !value.trim().is_empty()).map(PathBuf::from)
 }
 
 /// Where user preset banks live — `<app dir>/presets`.
@@ -138,10 +206,40 @@ pub fn samples_dir() -> Option<PathBuf> {
     app_dir().map(|dir| dir.join("samples"))
 }
 
+/// The player's MIDI learn map — `<app dir>/midi-map.json`. A preference of
+/// this machine and the controllers plugged into it, so it lives beside the
+/// presets rather than in any session. See [`crate::midi_learn`].
+pub fn midi_map_file() -> Option<PathBuf> {
+    app_dir().map(|dir| dir.join("midi-map.json"))
+}
+
 /// Where the player's own drum kits live — `<app dir>/kits`, one file per
 /// kit and a samples folder beside each. See [`crate::kits`].
 pub fn kits_dir() -> Option<PathBuf> {
     app_dir().map(|dir| dir.join("kits"))
+}
+
+/// Where exports go until the player picks somewhere else: a `Phosphor`
+/// folder in their music folder, where they will look for it.
+///
+/// The music folder is `XDG_MUSIC_DIR` when the environment names one (a
+/// Linux desktop's own setting), otherwise `~/Music` — which is the
+/// platform's own on macOS — and `%USERPROFILE%\Music` on Windows. Never
+/// inside the application folder: a song the player made does not belong
+/// somewhere hidden.
+#[must_use]
+pub fn export_dir() -> Option<PathBuf> {
+    export_dir_in(NATIVE, |key| std::env::var(key).ok())
+}
+
+/// [`export_dir`] with the platform and the environment supplied.
+pub fn export_dir_in(convention: Convention, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let var = |key: &str| env_path(&env, key);
+    let music = match convention {
+        Convention::Unix => var("XDG_MUSIC_DIR").or_else(|| Some(var("HOME")?.join("Music"))),
+        Convention::Windows => Some(var("USERPROFILE")?.join("Music")),
+    }?;
+    Some(music.join("Phosphor"))
 }
 
 /// Where to look for a sample the player named in the pad prompt.
@@ -256,14 +354,22 @@ pub fn sample_browse_dir() -> PathBuf {
 
 /// `wanted`, made if it is missing, and somewhere that exists either way.
 ///
-/// The working directory is the fallback rather than an error: a picker
-/// has to open on *something*, and the directory the process was started
-/// in is at least a place the player can walk out of.
-fn browse_dir(wanted: PathBuf) -> PathBuf {
+/// A folder that cannot be made — a read-only disk, a path through a file —
+/// opens on the nearest folder above it that does exist, and failing even
+/// that on the working directory rather than an error: a picker has to open
+/// on *something*, and a place the player can walk out of is better than a
+/// list that says it could not be read.
+#[must_use]
+pub fn browse_dir(wanted: PathBuf) -> PathBuf {
     if wanted.is_dir() || std::fs::create_dir_all(&wanted).is_ok() {
         return wanted;
     }
-    std::env::current_dir().unwrap_or(wanted)
+    wanted
+        .ancestors()
+        .find(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or(wanted)
 }
 
 // ── Saving ──
@@ -280,31 +386,78 @@ pub fn save_target(input: &str) -> PathBuf {
     save_target_in(input, &sessions_home())
 }
 
-/// `path` carrying the extension every session file has.
+/// `path` carrying the extension every session file has — see
+/// [`with_extension_for`], which says what counts as an extension to
+/// replace.
 ///
-/// The rule in one place: a name typed without an extension gets one, and a
-/// name typed with the wrong one is corrected — `mysong.txt` saves as
-/// `mysong.phos`. The picker needs the same answer the saver reaches, because
-/// it is the picker that asks "overwrite?" before the saver ever runs, and a
-/// question asked about a different path than the one written is worse than
-/// no question.
-///
-/// The extension already there is compared without case, the way the
-/// picker's own listing compares it: `MYJAM.PHOS` is a session file to every
-/// other part of this application, and renaming it out from under the player
-/// on the way to disk is a surprise nobody asked for.
+/// The picker needs the same answer the saver reaches, because it is the
+/// picker that asks "overwrite?" before the saver ever runs, and a question
+/// asked about a different path than the one written is worse than no
+/// question.
 #[must_use]
 pub fn with_session_extension(path: PathBuf) -> PathBuf {
-    if is_session_file(&path) {
+    with_extension_for(path, SESSION_EXT, &[SESSION_EXT])
+}
+
+/// `path` ending in `.ext`: the one naming rule for every file the player
+/// names here — a session, an export.
+///
+/// * Already `.ext`, in any case, it is left alone: `MYJAM.PHOS` is a
+///   session file to every other part of this application, and renaming it
+///   on the way to disk is a surprise nobody asked for.
+/// * A trailing extension this purpose knows (`known`), or one that is all
+///   letters — `mysong.txt` — was typed as an extension and is replaced.
+/// * Anything else after the last dot is part of the name: `mix v1.2` is
+///   `mix v1.2.phos`, `2026.12.15` is `2026.12.15.wav`.
+/// * A name that is only the extension (`.wav`) is left as typed rather
+///   than doubled.
+#[must_use]
+pub fn with_extension_for(path: PathBuf, ext: &str, known: &[&str]) -> PathBuf {
+    if has_extension(&path, ext) {
         return path;
     }
-    path.with_extension(SESSION_EXT)
+    let bare = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&format!(".{ext}")));
+    if bare {
+        return path;
+    }
+    let replace = path.extension().is_some_and(|e| {
+        let e = e.to_string_lossy();
+        known.iter().any(|k| e.eq_ignore_ascii_case(k)) || e.chars().all(|c| c.is_ascii_alphabetic())
+    });
+    if replace {
+        return path.with_extension(ext);
+    }
+    let mut name = path.into_os_string();
+    name.push(".");
+    name.push(ext);
+    PathBuf::from(name)
 }
 
 /// Whether `path` already ends in the session extension, in any case.
 #[must_use]
 pub fn is_session_file(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(SESSION_EXT))
+    has_extension(path, SESSION_EXT)
+}
+
+/// Whether `path` already ends in `ext`, in any case.
+#[must_use]
+pub fn has_extension(path: &Path, ext: &str) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// A name the player gave — a plugin's, a track's — as part of a file
+/// name: letters, digits, spaces and a few marks; anything a file system
+/// might refuse becomes a dash.
+#[must_use]
+pub fn file_safe(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || " -_+.".contains(c) { c } else { '-' })
+        .take(40)
+        .collect();
+    safe.trim().to_string()
 }
 
 /// [`save_target`] with the sessions folder supplied.
@@ -391,6 +544,27 @@ pub fn find_session_in(input: &Path, app: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exports go into the player's music folder, by each platform's rule.
+    #[test]
+    fn exports_go_to_the_music_folder() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_string())
+        };
+        assert_eq!(
+            export_dir_in(Convention::Unix, env(&[("HOME", "/home/a")])),
+            Some(PathBuf::from("/home/a/Music/Phosphor"))
+        );
+        assert_eq!(
+            export_dir_in(Convention::Unix, env(&[("HOME", "/home/a"), ("XDG_MUSIC_DIR", "/data/tunes")])),
+            Some(PathBuf::from("/data/tunes/Phosphor"))
+        );
+        assert_eq!(
+            export_dir_in(Convention::Windows, env(&[("USERPROFILE", "C:\\Users\\a")])),
+            Some(PathBuf::from("C:\\Users\\a").join("Music").join("Phosphor"))
+        );
+        assert_eq!(export_dir_in(Convention::Unix, env(&[])), None);
+    }
 
     /// An environment with exactly these variables in it and nothing else.
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -548,12 +722,17 @@ mod tests {
                 "{typed} did not come out as a session file",
             );
         }
-        // A dot inside a name is not an extension anybody typed: `.phos` goes
-        // on the end of the last component, which is what `Path` calls one.
-        assert_eq!(
-            with_session_extension(PathBuf::from("take 2.1")),
-            PathBuf::from("take 2.phos"),
-        );
+        // A dot inside a name is not an extension anybody typed: what
+        // follows it is part of the name, so `.phos` goes after it. (It used
+        // to replace it — `take 2.1` saved as `take 2.phos`.)
+        for (typed, wanted) in [
+            ("take 2.1", "take 2.1.phos"),
+            ("mix v1.2", "mix v1.2.phos"),
+            ("2026.12.15", "2026.12.15.phos"),
+            (".phos", ".phos"),
+        ] {
+            assert_eq!(with_session_extension(PathBuf::from(typed)), PathBuf::from(wanted));
+        }
         // A shouted extension is still the extension — the picker lists it,
         // so the saver must not quietly rename it.
         assert_eq!(
@@ -765,25 +944,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The real `app_dir` reads the real variables, and the derived
-    /// directories hang off it where they always have.
+    /// The real lookup reads the real variables, and the derived
+    /// directories hang off the application folder where they always have.
+    /// (A test build's `app_dir` answers its scratch folder instead, so the
+    /// lookup is asked directly and the derived folders against `app_dir`.)
     #[test]
     #[cfg(unix)]
     fn the_process_environment_reaches_app_dir() {
         with_env(&[("HOME", "/home/pinned")], || {
-            assert_eq!(app_dir(), Some(PathBuf::from("/home/pinned/.phosphor")));
-            assert_eq!(
-                preset_dir(),
-                Some(PathBuf::from("/home/pinned/.phosphor/presets"))
-            );
-            assert_eq!(
-                session_dir(),
-                Some(PathBuf::from("/home/pinned/.phosphor/sessions"))
-            );
+            assert_eq!(app_dir_from_environment(), Some(PathBuf::from("/home/pinned/.phosphor")));
+            let home = app_dir().unwrap();
+            assert_eq!(preset_dir(), Some(home.join("presets")));
+            assert_eq!(session_dir(), Some(home.join("sessions")));
             assert_eq!(
                 crate::preset::default_dir(),
-                Some(PathBuf::from("/home/pinned/.phosphor/presets")),
-                "the preset bank moved out of ~/.phosphor/presets"
+                Some(home.join("presets")),
+                "the preset bank moved out of <app dir>/presets"
             );
         });
     }
@@ -793,9 +969,21 @@ mod tests {
     #[test]
     fn an_unset_process_environment_gives_no_directory() {
         with_env(&[], || {
-            assert_eq!(app_dir(), None);
-            assert_eq!(preset_dir(), None);
-            assert_eq!(crate::preset::default_dir(), None);
+            assert_eq!(app_dir_from_environment(), None);
+        });
+    }
+
+    /// A test build never answers the player's folder: with the override
+    /// unset, the application folder is the test run's scratch folder,
+    /// whatever the home directory says; named, the override still wins.
+    #[test]
+    fn a_test_build_keeps_out_of_the_players_folder() {
+        with_env(&[("HOME", "/home/player"), ("APPDATA", "C:\\Users\\player\\AppData\\Roaming")], || {
+            assert_eq!(app_dir(), Some(test_home()));
+            assert_eq!(preset_dir(), Some(test_home().join("presets")));
+        });
+        with_env(&[(OVERRIDE_VAR, "/tmp/pinned-phosphor")], || {
+            assert_eq!(app_dir(), Some(PathBuf::from("/tmp/pinned-phosphor")));
         });
     }
 

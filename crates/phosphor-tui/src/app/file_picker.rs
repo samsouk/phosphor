@@ -45,9 +45,11 @@
 //! # Where the picker opens
 //!
 //! On the folder it was last in, for the life of the run, and on
-//! [`phosphor_app::paths::sessions_home`] the first time. Two folders are
-//! remembered, not one: projects and samples are different places and a
-//! player moving between them is not asking for either to follow the other.
+//! [`phosphor_app::paths::sessions_home`] the first time. Three folders are
+//! remembered, not one: projects, samples and imports are different places
+//! and a player moving between them is not asking for either to follow the
+//! other — an import from the sounds folder must not send a new song's
+//! first save there.
 //! Save As after an Open therefore starts where the player just was, which
 //! is the only folder they have any reason to expect.
 
@@ -78,6 +80,18 @@ impl App {
         let dir = self.projects_dir();
         crate::debug_log::user(&format!("file picker: sessions in {}", dir.display()));
         self.nav.file_picker.show(PickerPurpose::OpenSession, dir, None);
+        // The open song's own row is where the cursor starts: a habitual
+        // Enter, Enter used to walk into its saved versions and come out
+        // with an old one.
+        self.focus_open_session();
+    }
+
+    /// Land the picker's cursor on the open session's own row, when it is
+    /// in the folder shown.
+    fn focus_open_session(&mut self) {
+        if let Some(name) = self.session_path.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()) {
+            self.nav.file_picker.focus_named(&name);
+        }
     }
 
     /// Space+S, and Ctrl+S on a session that has never been saved: the same
@@ -89,7 +103,12 @@ impl App {
     /// change it, and could not see what was already in there to avoid
     /// naming over it.
     pub(crate) fn open_save_picker(&mut self) {
-        let dir = self.projects_dir();
+        // An open song is saved beside itself unless the player walks
+        // elsewhere: the name offered below is its own, and Enter on it must
+        // write over that file — not a copy in whatever folder an import
+        // was last browsed in.
+        let own = self.session_path.as_deref().and_then(std::path::Path::parent).filter(|d| d.is_dir());
+        let dir = own.map_or_else(|| self.projects_dir(), std::path::Path::to_path_buf);
         crate::debug_log::user(&format!("file picker: saving into {}", dir.display()));
         self.nav.file_picker.show(PickerPurpose::SaveSession, dir, None);
         // When a session is already open, its name is offered in the line:
@@ -97,18 +116,19 @@ impl App {
         // retype), and typing replaces it for a spin-off. This is the
         // common case — save what I just changed — and it should cost the
         // one key the player reached for.
-        if let Some(open) = self.session_path.clone() {
-            if let Some(stem) = open.file_stem().map(|s| s.to_string_lossy().into_owned()) {
-                self.nav.file_picker.suggest_name(&stem);
-            }
-            // And land the cursor on that session's own row when it is in
-            // the folder shown, so the file about to be saved over is the
-            // one highlighted — a player who reaches for the list should
-            // find their session there, not a neighbour to overwrite.
-            if let Some(name) = open.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                self.nav.file_picker.focus_named(&name);
-            }
+        // A song opened from a MIDI file has no file of its own yet, but
+        // it has a name: the MIDI file's.
+        if let Some(stem) = self.session_path.is_none().then(|| self.untitled_stem.clone()).flatten() {
+            self.nav.file_picker.suggest_name(&stem);
         }
+        if let Some(stem) = self.session_path.as_deref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()) {
+            self.nav.file_picker.suggest_name(&stem);
+        }
+        // And land the cursor on that session's own row when it is in the
+        // folder shown, so the file about to be saved over is the one
+        // highlighted — a player who reaches for the list should find their
+        // session there, not a neighbour to overwrite.
+        self.focus_open_session();
     }
 
     /// Remember where the picker is, so that the next one opens there.
@@ -118,10 +138,17 @@ impl App {
     /// and the folder the player walked to is theirs either way.
     fn remember_picker_dir(&mut self) {
         let dir = self.nav.file_picker.dir.clone();
-        if self.nav.file_picker.purpose.is_session() {
-            self.browse_sessions = Some(dir);
-        } else {
-            self.browse_samples = Some(dir);
+        match self.nav.file_picker.purpose {
+            // An import is remembered on its own: the sounds it fetches
+            // are often far from the songs, and a new song's first save
+            // belongs with the songs.
+            PickerPurpose::Import => self.browse_imports = Some(dir),
+            purpose if purpose.is_session() => self.browse_sessions = Some(dir),
+            // The export folder is remembered when a file is chosen in it —
+            // see `App::choose_export_target` — not on every folder walked
+            // through on the way.
+            PickerPurpose::Export(_) => {}
+            _ => self.browse_samples = Some(dir),
         }
     }
 
@@ -194,7 +221,7 @@ impl App {
             // The typed-path road, kept open for the paths a list cannot
             // reach. The picker closes: one thing on the screen at a time.
             // A name half typed goes with it rather than being dropped.
-            KeyCode::Char('/') => {
+            KeyCode::Char('/') if !matches!(self.nav.file_picker.purpose, PickerPurpose::Export(_)) => {
                 let purpose = self.nav.file_picker.purpose;
                 let folder = self.nav.file_picker.dir.display().to_string();
                 let name = self.nav.file_picker.name.clone();
@@ -203,11 +230,17 @@ impl App {
                 dbg::user("file picker: / \u{2192} type a path");
                 match purpose {
                     PickerPurpose::OpenSession => self.nav.input_modal.open_load_in(&folder),
+                    PickerPurpose::Import => self.nav.input_modal.open_import_path_in(&folder),
                     PickerPurpose::SaveSession => {
                         self.nav.input_modal.open_save_typed(&name, &folder);
                     }
                     PickerPurpose::LoadSample => self.open_sample_typed_prompt(),
                     PickerPurpose::ChopSample => self.open_chop_typed_prompt(),
+                    PickerPurpose::Loop => self.open_loop_typed_prompt(),
+                    PickerPurpose::ImportTable(_) => self.nav.input_modal.open_named(InputModalKind::TablePath, ""),
+                    // Not offered on the export picker's footer: the panel
+                    // is underneath, and the list walks to any folder.
+                    PickerPurpose::Export(_) => {}
                 }
             }
             // The way down a list that is being filtered, for hands that do
@@ -237,7 +270,11 @@ impl App {
                 // A separator is the one refusal worth a word: the player
                 // meant a folder, and there is a key for that.
                 if self.nav.file_picker.type_letter(ch) == TypedKey::Separator {
-                    self.flash("a name cannot hold a folder \u{00b7} / types a whole path");
+                    if matches!(self.nav.file_picker.purpose, PickerPurpose::Export(_)) {
+                        self.flash("a name cannot hold a folder \u{00b7} enter on a folder walks into it");
+                    } else {
+                        self.flash("a name cannot hold a folder \u{00b7} / types a whole path");
+                    }
                 }
             }
             _ => {}
@@ -255,7 +292,10 @@ impl App {
 
     /// Enter: descend into a folder, or answer with a file.
     fn choose_in_picker(&mut self) {
-        if self.nav.file_picker.purpose == PickerPurpose::SaveSession {
+        if matches!(self.nav.file_picker.purpose, PickerPurpose::Export(_)) {
+            return self.enter_in_export_picker();
+        }
+        if self.nav.file_picker.purpose.names_a_file() {
             return self.enter_in_save_picker();
         }
         let Some(entry) = self.nav.file_picker.selected() else { return };
@@ -269,12 +309,15 @@ impl App {
         let path = path.display().to_string();
         crate::debug_log::user(&format!("file picker: chose {path}"));
         match purpose {
-            PickerPurpose::OpenSession => self.do_load(&path),
+            PickerPurpose::OpenSession => self.request_open(&path),
+            PickerPurpose::Import => self.do_import(&path),
             PickerPurpose::LoadSample => self.do_load_sample(&path),
             PickerPurpose::ChopSample => self.do_chop_file(&path),
+            PickerPurpose::Loop => self.add_loop_file(&path),
+            PickerPurpose::ImportTable(_) => self.import_table_file(std::path::Path::new(&path)),
             // Answered at the top of this function: a file row in the save
-            // picker is a name to take, not a file to open.
-            PickerPurpose::SaveSession => {}
+            // pickers is a name to take, not a file to open.
+            PickerPurpose::SaveSession | PickerPurpose::Export(_) => {}
         }
     }
 
@@ -305,12 +348,39 @@ impl App {
         }
     }
 
+    /// Enter in the export picker: the row under the cursor decides. The
+    /// "here" row takes the folder on the screen and the name in the line;
+    /// a folder is walked into with the name kept; a file lends its name
+    /// and the cursor goes back to "here", so a second Enter uses it.
+    ///
+    /// Nothing is overwritten from here: the name is only a name until the
+    /// export runs, and that is where the question is asked — once, about
+    /// the files the render is about to replace.
+    fn enter_in_export_picker(&mut self) {
+        if self.nav.file_picker.on_here() {
+            return match self.nav.file_picker.save_path() {
+                Some(target) => self.choose_export_target(target),
+                None => self.flash("type a name \u{00b7} then enter exports here"),
+            };
+        }
+        let Some(entry) = self.nav.file_picker.selected() else { return };
+        let (is_dir, path) = (entry.is_dir, entry.path.clone());
+        if is_dir {
+            self.picker_go(path);
+        } else if self.nav.file_picker.adopt_selected_name() {
+            self.nav.file_picker.to_here();
+            let name = self.nav.file_picker.name.clone();
+            self.flash(format!("name: {name} \u{00b7} enter exports here"));
+        }
+    }
+
     /// Write what the name line and the folder add up to, asking first when
     /// something of that name is already there.
     fn commit_picker_save(&mut self) {
         let Some(path) = self.nav.file_picker.save_path() else {
             return self.flash("type a name \u{00b7} or enter on a folder to go in");
         };
+
         // Saving over the session you already have open is not clobbering
         // someone's work — it is the point of saving. The overwrite question
         // is for a *different* existing file, so a name that resolves to the

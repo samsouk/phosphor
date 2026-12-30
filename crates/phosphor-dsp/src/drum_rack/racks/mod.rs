@@ -18,10 +18,28 @@ pub mod kit_sdsv;
 pub mod kit_727;
 pub mod kit_cr78;
 
-// The three acoustic kits share one engine, because they are three sets of
-// drums and not three synthesis methods.
-pub mod acoustic;
-pub mod acoustic_voice;
-pub mod kit_jazz;
-pub mod kit_funk;
-pub mod kit_studio;
+// The sampler-era kits: a recording per sound, played through one machine
+// stage they share, in the room the recording was made in.
+pub mod sampler_era;
+pub mod room;
+pub mod shapes;
+pub mod kit_basement;
+#[cfg(test)]
+mod kit_basement_tests;
+
+// The modal bank, the snare's wires and the plate and membrane modes the
+// produced kits are built from.
+pub mod modal;
+// The produced kits, on the studio chain they share. Platinum Era:
+// eighty-eight produced, mastered sounds in five families, a file for each
+// family (two for the snares).
+pub mod stage;
+#[cfg(test)]
+mod produced_tests;
+pub mod platinum;
+// Platinum Backline: eighty-eight 808s, toms, percussion and metals in
+// eleven families, on the same stage.
+pub mod backline;
+// Lo-Fi: forty-seven dusty, warm sounds in seven families, on the same
+// stage.
+pub mod lofi;

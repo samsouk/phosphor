@@ -19,6 +19,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use tracing;
 
+use crate::cue::{route_block, CueOut};
+// The fold lives with the cue's routing now; its tests stayed here.
+#[cfg(test)]
+use crate::cue::fold_stereo_into;
 use crate::AudioRequest;
 
 /// The largest block we will pre-allocate for, however large a device claims
@@ -209,6 +213,9 @@ pub struct CpalBackend {
     config: StreamConfig,
     sample_format: SampleFormat,
     format: StreamFormat,
+    /// The most outputs any of the device's formats offers — what says
+    /// whether the cue can go to outputs 3/4 on it.
+    most_outputs: u16,
 }
 
 impl CpalBackend {
@@ -219,28 +226,44 @@ impl CpalBackend {
     /// Read [`CpalBackend::format`] afterwards to find out what the device
     /// settled on, and build the engine from that.
     pub fn new(request: AudioRequest) -> Result<Self> {
+        Self::open(request, false, None)
+    }
+
+    /// [`CpalBackend::new`] on the output called `device` — the system's
+    /// default for `None` — with `cue_outputs` asking for four outputs or
+    /// more when the device has them and its default is fewer — the cue on
+    /// outputs 3/4 (see [`crate::cue`]). Asked for only when the player
+    /// chose that route: a device opened wider than its default is a change
+    /// nobody else asked for.
+    pub fn open(request: AudioRequest, cue_outputs: bool, device: Option<&str>) -> Result<Self> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .context("no audio output device found")?;
+        let device = match device {
+            Some(name) => crate::devices::find(&host, name, false).with_context(|| format!("{name} is not plugged in"))?,
+            None => host.default_output_device().context("no audio output device found")?,
+        };
 
         let name = device.name().unwrap_or_else(|_| "unknown".into());
         tracing::info!("Audio device: {name}");
 
         let default = device.default_output_config()?;
-        let channels = default.channels();
         let sample_format = default.sample_format();
+        let offered: Vec<_> = device.supported_output_configs().map(Iterator::collect).unwrap_or_default();
+        // Only a width the hardware really has can carry the cue apart from
+        // the main; see `widths_are_real`.
+        let real = widths_are_real(cfg!(target_os = "linux"), &name);
+        let widths = || {
+            offered
+                .iter()
+                .filter(|c| real && c.sample_format() == sample_format)
+                .map(cpal::SupportedStreamConfigRange::channels)
+        };
+        let most_outputs = widths().max().unwrap_or(0).max(default.channels());
+        let channels = if cue_outputs { wide_enough(default.channels(), widths()) } else { default.channels() };
 
-        // Only ranges matching the default channel count and sample format are
+        // Only ranges matching the channel count and sample format are
         // candidates; see `resolve_sample_rate`.
-        let candidates: Vec<_> = device
-            .supported_output_configs()
-            .map(|configs| {
-                configs
-                    .filter(|c| c.channels() == channels && c.sample_format() == sample_format)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let candidates: Vec<_> =
+            offered.into_iter().filter(|c| c.channels() == channels && c.sample_format() == sample_format).collect();
 
         let offered_rates: Vec<(u32, u32)> = candidates
             .iter()
@@ -316,83 +339,60 @@ impl CpalBackend {
             config,
             sample_format,
             format,
+            most_outputs,
         })
     }
 
     /// Start the audio stream, calling `callback` for each buffer.
-    /// The callback receives an interleaved f32 buffer: [L, R, L, R, ...]
+    /// The callback receives the main mix's interleaved f32 buffer:
+    /// [L, R, L, R, ...], the cue's beside it in the same shape (see
+    /// [`crate::cue`]), and how long until that buffer is heard, as the
+    /// device predicts it — what an input's round trip is measured against.
     ///
     /// The engine's contract is stereo, whatever the device says: on a
-    /// device with any other channel count the callback renders into a
-    /// stereo scratch and [`fold_stereo_into`] carries it to the device's
-    /// frame. The engine must never see the device's channel count —
-    /// everything downstream divides by two to turn samples into frames,
-    /// and a block that is not stereo-shaped bends *time*, not just the
-    /// channel map.
-    pub fn start<F>(&mut self, mut callback: F) -> Result<()>
+    /// device with any other channel count, or with the cue routed, the
+    /// callback renders into a stereo scratch and [`route_block`] carries
+    /// it to the device's frame. The engine must never see the device's
+    /// channel count — everything downstream divides by two to turn
+    /// samples into frames, and a block that is not stereo-shaped bends
+    /// *time*, not just the channel map. A stereo device with the cue off
+    /// is rendered straight into, as it always was.
+    pub fn start<F>(&mut self, cue: std::sync::Arc<CueOut>, mut callback: F) -> Result<()>
     where
-        F: FnMut(&mut [f32]) + Send + 'static,
+        F: FnMut(&mut [f32], &mut [f32], std::time::Duration) + Send + 'static,
     {
         let config = self.config.clone();
         let channels = self.format.channels as usize;
         let max_frames = self.format.max_buffer_frames as usize;
         let scratch_len = max_frames * channels;
+        // The bridge's scratch — the main and the cue as the engine makes
+        // them — allocated here and never in the callback.
+        let mut bridge = Bridge { main: vec![0.0f32; max_frames * 2], cue: vec![0.0f32; max_frames * 2], channels, cue_out: cue };
 
         let stream = match self.sample_format {
-            SampleFormat::F32 => {
-                // The bridge scratch, allocated here and never in the
-                // callback. Unused (and empty of cost) on the stereo
-                // devices that are nearly every device.
-                let mut stereo_buf = vec![0.0f32; max_frames * 2];
-                self.device.build_output_stream(
-                    &config,
-                    move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        if channels == 2 {
-                            callback(data);
-                            return;
-                        }
-                        let frames = data.len() / channels.max(1);
-                        let need = frames * 2;
-                        if stereo_buf.len() < need {
-                            stereo_buf.resize(need, 0.0);
-                        }
-                        let stereo = &mut stereo_buf[..need];
-                        stereo.fill(0.0);
-                        callback(stereo);
-                        fold_stereo_into(stereo, data, channels);
-                    },
-                    |err| tracing::error!("Audio stream error: {err}"),
-                    None,
-                )?
-            }
+            SampleFormat::F32 => self.device.build_output_stream(
+                &config,
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    bridge.render(data, heard_in(info), &mut callback);
+                },
+                |err| tracing::error!("Audio stream error: {err}"),
+                None,
+            )?,
             SampleFormat::I16 => {
                 // Allocated here, not per callback: the conversion buffer used
                 // to be a `vec!` inside the closure, which is a heap
                 // allocation on the audio thread every single block.
                 let mut float_buf = vec![0.0f32; scratch_len];
-                let mut stereo_buf = vec![0.0f32; max_frames * 2];
                 self.device.build_output_stream(
                     &config,
-                    move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                    move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
                         let n = data.len();
                         if float_buf.len() < n {
                             float_buf.resize(n, 0.0);
                         }
                         let float_buf = &mut float_buf[..n];
-                        if channels == 2 {
-                            float_buf.fill(0.0);
-                            callback(float_buf);
-                        } else {
-                            let frames = n / channels.max(1);
-                            let need = frames * 2;
-                            if stereo_buf.len() < need {
-                                stereo_buf.resize(need, 0.0);
-                            }
-                            let stereo = &mut stereo_buf[..need];
-                            stereo.fill(0.0);
-                            callback(stereo);
-                            fold_stereo_into(stereo, float_buf, channels);
-                        }
+                        float_buf.fill(0.0);
+                        bridge.render(float_buf, heard_in(info), &mut callback);
                         for (out, &inp) in data.iter_mut().zip(float_buf.iter()) {
                             *out = (inp * f32::from(i16::MAX)) as i16;
                         }
@@ -418,35 +418,90 @@ impl CpalBackend {
     }
 }
 
-/// Carry a stereo block into a device frame of any width.
-///
-/// Mono folds the pair at half gain each, which keeps a centred sound at
-/// the level it had on either speaker. Wider devices get the pair on
-/// their first two channels and silence on the rest — a surround device
-/// asked to play a stereo DAW is fronts-plus-nothing, not a guess at a
-/// downmix nobody chose. Lengths are taken as they come: the loops walk
-/// whole frames and a ragged tail sample is left as the fill it carries.
-fn fold_stereo_into(stereo: &[f32], data: &mut [f32], channels: usize) {
-    match channels {
-        0 => {}
-        1 => {
-            for (out, pair) in data.iter_mut().zip(stereo.chunks_exact(2)) {
-                *out = (pair[0] + pair[1]) * 0.5;
-            }
+/// How long until the block this callback fills is heard: the device's own
+/// prediction, or nothing when it makes none.
+fn heard_in(info: &cpal::OutputCallbackInfo) -> std::time::Duration {
+    let stamp = info.timestamp();
+    stamp.playback.duration_since(&stamp.callback).unwrap_or_default()
+}
+
+/// Whether the channel counts a device offers are outputs it has. On
+/// Linux the usual devices — `default`, `pipewire`, `pulse`, a `plug` —
+/// offer anything from 1 to 32 and mix whatever they are given down to
+/// the speakers, so a "4-channel" stream there plays outputs 3 and 4 out
+/// of the speakers: the cue in the room. Only a `hw:` device is its
+/// hardware; any other is trusted for its own default width alone.
+fn widths_are_real(linux: bool, device_name: &str) -> bool {
+    !linux || device_name.starts_with("hw:")
+}
+
+/// The channel count to open for the cue on outputs 3/4: the default when
+/// it already has four, else the fewest of four or more the device offers
+/// in its own sample format, else the default — the setup card then says
+/// the device has too few.
+fn wide_enough(default: u16, offered: impl Iterator<Item = u16>) -> u16 {
+    if default >= 4 {
+        return default;
+    }
+    offered.filter(|&c| c >= 4).min().unwrap_or(default)
+}
+
+/// `attempt` wide, for the cue on outputs 3/4, and — when that was asked
+/// for and fails — once more as the device is, so a saved setting can
+/// never leave the whole application silent. Answers the result and
+/// whether it fell back.
+pub fn wide_or_as_is<T, E: std::fmt::Display>(wide: bool, mut attempt: impl FnMut(bool) -> Result<T, E>) -> (Result<T, E>, bool) {
+    match attempt(wide) {
+        Err(e) if wide => {
+            tracing::warn!("Failed to open the output wide for the cue: {e}");
+            (attempt(false), true)
         }
-        _ => {
-            for (frame, pair) in data.chunks_exact_mut(channels).zip(stereo.chunks_exact(2)) {
-                frame[0] = pair[0];
-                frame[1] = pair[1];
-                for extra in &mut frame[2..] {
-                    *extra = 0.0;
-                }
-            }
+        result => (result, false),
+    }
+}
+
+/// What sits between the device's frame and the engine's stereo blocks.
+struct Bridge {
+    main: Vec<f32>,
+    cue: Vec<f32>,
+    channels: usize,
+    cue_out: std::sync::Arc<CueOut>,
+}
+
+impl Bridge {
+    /// One device block: the engine's main and cue, carried to `data`.
+    fn render<F>(&mut self, data: &mut [f32], heard_in: std::time::Duration, callback: &mut F)
+    where
+        F: FnMut(&mut [f32], &mut [f32], std::time::Duration),
+    {
+        let channels = self.channels.max(1);
+        let need = data.len() / channels * 2;
+        // A driver past its own stated maximum: one allocation is a glitch,
+        // the alternative is a panic on the audio thread.
+        if self.cue.len() < need {
+            self.cue.resize(need, 0.0);
+            self.main.resize(need, 0.0);
         }
+        let route = self.cue_out.route();
+        if channels == 2 && route == crate::cue::CueRoute::Off {
+            // No cue to hear: none is asked for, so none is copied.
+            callback(data, &mut self.cue[..0], heard_in);
+            return;
+        }
+        let cue = &mut self.cue[..need];
+        let main = &mut self.main[..need];
+        main.fill(0.0);
+        callback(main, cue, heard_in);
+        route_block(main, cue, data, channels, route, self.cue_out.mix());
     }
 }
 
 impl CpalBackend {
+    /// The most outputs the device offers in any of its formats.
+    pub fn most_outputs(&self) -> u16 {
+        self.most_outputs
+    }
+
     /// The format the device granted. Build the engine from this, not from
     /// what was requested.
     pub fn format(&self) -> StreamFormat {
@@ -470,6 +525,11 @@ impl CpalBackend {
 
     pub fn channels(&self) -> u16 {
         self.format.channels
+    }
+
+    /// The output device's name, as the system calls it.
+    pub fn device_name(&self) -> String {
+        self.device.name().unwrap_or_else(|_| "unknown".into())
     }
 }
 
@@ -515,6 +575,36 @@ mod tests {
         fold_stereo_into(&stereo, &mut ragged, 4);
         assert_eq!(&ragged[0..4], &[0.5, 0.5, 0.0, 0.0]);
         assert_eq!(ragged[4], 9.0);
+    }
+
+    /// The cue on outputs 3/4 opens the fewest outputs that have them, and
+    /// leaves a device that already has them, or cannot, as it is.
+    #[test]
+    fn the_cue_opens_four_outputs_only_where_there_are_four() {
+        assert_eq!(wide_enough(2, [2, 4, 8, 1].into_iter()), 4);
+        assert_eq!(wide_enough(6, [2, 4].into_iter()), 6);
+        assert_eq!(wide_enough(2, [1, 2].into_iter()), 2);
+        // On Linux a mixing device's long list of widths is not believed:
+        // with none, a stereo default stays stereo.
+        assert!(!widths_are_real(true, "default") && !widths_are_real(true, "pipewire"));
+        assert!(widths_are_real(true, "hw:CARD=U192k,DEV=0") && widths_are_real(false, "default"));
+        assert_eq!(wide_enough(2, std::iter::empty()), 2);
+    }
+
+    /// A wide open that fails is tried once more as the device is, and
+    /// says so; a narrow one that fails is the failure it was.
+    #[test]
+    fn a_wide_open_that_fails_falls_back_to_the_device_as_it_is() {
+        let mut asked = Vec::new();
+        let (got, fell) = wide_or_as_is(true, |w| {
+            asked.push(w);
+            if w { Err("busy") } else { Ok(2) }
+        });
+        assert_eq!((got, fell, asked), (Ok(2), true, vec![true, false]));
+        let (got, fell) = wide_or_as_is(false, |_| Err::<u16, _>("gone"));
+        assert_eq!((got, fell), (Err("gone"), false));
+        let (got, fell) = wide_or_as_is(true, |_| Ok::<_, &str>(4));
+        assert_eq!((got, fell), (Ok(4), false));
     }
 
     /// The device this was developed against: MacBook Pro Speakers, sitting at

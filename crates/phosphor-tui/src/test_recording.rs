@@ -27,7 +27,7 @@ mod tests {
     }
 
     fn note(pitch: u8, start_tick: i64) -> NoteSnapshot {
-        NoteSnapshot { note: pitch, velocity: 100, start_tick, duration_ticks: 384, muted: false }
+        NoteSnapshot::new(pitch, 100, start_tick, 384)
     }
 
     /// One committed pass on `track_idx`, as the audio thread reports it.
@@ -40,7 +40,50 @@ mod tests {
             event_count: notes.len() * 2,
             notes,
             controls: Vec::new(),
+            played: true,
         }
+    }
+
+    /// The highest clip index a batch of commands removes on `track_id`.
+    fn removed_up_to(commands: &[MixerCommand], id: usize) -> Option<usize> {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                MixerCommand::RemoveClip { track_id, clip_index } if *track_id == id => Some(*clip_index),
+                _ => None,
+            })
+            .max()
+    }
+
+    /// A take the engine did not play early is not counted among its
+    /// clips: landing it rebuilds exactly the clips the engine holds, and
+    /// leaves alone the next take it is playing early, which arrives after.
+    #[test]
+    fn an_unplayed_take_does_not_take_a_played_one_off_the_engine() {
+        let mut app = app();
+        let ti = add_synth_track(&mut app);
+        let id = app.nav.tracks[ti].mixer_id.unwrap();
+        app.engine.transport.set_loop_bars(1, 1);
+        app.engine.transport.start_loop_record();
+        let _ = app.drain_mixer_commands();
+
+        // The engine holds no clip yet but the later take's raw one, at
+        // index 0; the first take was not played early.
+        let first = ClipSnapshot { played: false, ..take(&app, ti, 0, vec![note(60, 0)]) };
+        app.receive_take(first, true);
+        let sent = app.drain_mixer_commands();
+        assert_eq!(removed_up_to(&sent, id), None, "the played take's clip was taken off the engine early");
+        // The take the engine never held arrives there, committed.
+        assert!(sent.iter().any(|c| matches!(c, MixerCommand::CreateClip { track_id, .. } if *track_id == id)), "the unplayed take never reached the engine");
+
+        let second = take(&app, ti, 4 * BAR, vec![note(62, 0)]);
+        app.receive_take(second, true);
+        let sent = app.drain_mixer_commands();
+        // Now the engine held the first take, as rebuilt, and the second's
+        // raw clip: both go, and the screen's two are built.
+        assert_eq!(removed_up_to(&sent, id), Some(1));
+        assert_eq!(app.nav.tracks[ti].clips.len(), 2);
+        app.engine.transport.stop_loop_record();
     }
 
     fn record_take(app: &mut App, track_idx: usize, start_tick: i64, notes: Vec<NoteSnapshot>) {
@@ -109,11 +152,12 @@ mod tests {
         );
     }
 
-    /// Clips cannot overlap — moving, stretching and trimming all stop at
-    /// the neighbour, and paste must obey the same law rather than stacking
-    /// two clips on the same bars to double-fire every note.
+    /// Clips never overlap: a paste onto bars a clip holds cuts that clip
+    /// away rather than stacking two clips on the same bars to double-fire
+    /// every note — the clip pasted wins, as a move's does, and one undo
+    /// gives the old one back.
     #[test]
-    fn paste_refuses_to_overlap_an_existing_clip() {
+    fn a_paste_replaces_what_it_lands_on() {
         let mut app = app();
         let first = add_synth_track(&mut app);
         app.create_instrument_track(InstrumentType::Juno60);
@@ -134,17 +178,17 @@ mod tests {
             app.nav.tracks[second].clips.len(), 1,
             "paste stacked a clip on top of an existing one"
         );
-        assert!(
-            status(&app).contains("overlap"),
-            "the refusal never said why: status was {:?}",
-            status(&app)
-        );
+        let pitches = |app: &App| app.nav.tracks[second].clips[0].notes.iter().map(|n| n.note).collect::<Vec<_>>();
+        assert_eq!(pitches(&app), vec![60], "the paste did not replace the clip it landed on");
+        assert!(status(&app).contains("replaced a clip"), "the bar never said what went: {:?}", status(&app));
+        app.perform_undo();
+        assert_eq!(pitches(&app), vec![48], "one undo did not give the old clip back");
     }
 
-    /// Duplicating a clip when the next clip sits flush against it has
-    /// nowhere to go, and must say so instead of overlapping the neighbour.
+    /// Duplicating a clip when the next clip sits flush against it covers
+    /// that neighbour, as Ctrl+D does in Live, and says so.
     #[test]
-    fn duplicate_refuses_when_the_neighbour_is_in_the_way() {
+    fn duplicate_covers_the_neighbour_in_its_way() {
         let mut app = app();
         let ti = add_synth_track(&mut app);
         record_take(&mut app, ti, 0, vec![note(60, 0)]);
@@ -152,15 +196,13 @@ mod tests {
         assert_eq!(app.nav.tracks[ti].clips.len(), 2, "the fixture needs two clips");
 
         app.duplicate_clip(0);
-        assert_eq!(
-            app.nav.tracks[ti].clips.len(), 2,
-            "duplicate overlapped the neighbouring clip"
-        );
-        assert!(
-            status(&app).contains("overlap"),
-            "the refusal never said why: status was {:?}",
-            status(&app)
-        );
+        let clips = &app.nav.tracks[ti].clips;
+        assert_eq!(clips.len(), 2, "duplicate overlapped the neighbouring clip");
+        assert_eq!(clips[1].notes[0].note, 60, "the copy did not take the neighbour's place");
+        assert!(status(&app).contains("replaced a clip"), "the bar never said what went: {:?}", status(&app));
+        assert_eq!(app.nav.track_element, TrackElement::Clip(1), "the copy is not selected");
+        app.perform_undo();
+        assert_eq!(app.nav.tracks[ti].clips[1].notes[0].note, 64);
     }
 
     /// A duplicate with clear road lands right after its source.
@@ -217,7 +259,8 @@ mod tests {
     }
 
     /// Half an arrangement is not an arrangement: if any clip is blocked on
-    /// the target, nothing lands.
+    /// the target — by a linked copy, the one clip a landing never cuts —
+    /// nothing lands. A plain clip in the way is cut away.
     #[test]
     fn an_arrangement_paste_is_all_or_nothing() {
         let mut app = app();
@@ -233,16 +276,27 @@ mod tests {
         app.nav.track_cursor = second;
         record_take(&mut app, second, BAR * 2, vec![note(48, 0)]);
 
+        // A plain clip there: the arrangement lands whole over it.
         app.nav.track_cursor = first;
         app.yank_all_clips();
         app.nav.track_cursor = second;
         app.paste_clip_to_track();
+        let pitches = |app: &App| app.nav.tracks[second].clips.iter().map(|c| c.notes[0].note).collect::<Vec<_>>();
+        assert_eq!(pitches(&app), vec![60, 64], "the arrangement did not land whole");
+        app.perform_undo();
+        assert_eq!(pitches(&app), vec![48]);
 
+        // Linked to a copy: the whole paste is refused, in words.
+        let mut copy = app.nav.tracks[second].clips[0].clone();
+        copy.start_tick = BAR * 6;
+        app.nav.tracks[second].clips.push(copy);
+        app.nav.tracks[second].clips.iter_mut().for_each(|c| c.link = Some(9));
+        app.paste_clip_to_track();
         assert_eq!(
-            app.nav.tracks[second].clips.len(), 1,
+            app.nav.tracks[second].clips.len(), 2,
             "a blocked arrangement paste landed partially"
         );
-        assert!(status(&app).contains("no room"), "the refusal never said why");
+        assert!(status(&app).contains("linked clip 1 is in the way"), "the refusal never said why: {:?}", status(&app));
     }
 
     /// The bus strips carry effects, not clips. A paste aimed at one must
@@ -344,9 +398,9 @@ mod tests {
         // Two overdub passes of the same hat, a few ticks apart, plus an
         // innocent bystander on another pitch.
         record_take(&mut app, ti, 0, vec![
-            NoteSnapshot { note: 42, velocity: 60, start_tick: 922, duration_ticks: 77, muted: false },
-            NoteSnapshot { note: 42, velocity: 110, start_tick: 998, duration_ticks: 77, muted: false },
-            NoteSnapshot { note: 60, velocity: 100, start_tick: 1920, duration_ticks: 384, muted: false },
+            NoteSnapshot::new(42, 60, 922, 77),
+            NoteSnapshot::new(42, 110, 998, 77),
+            NoteSnapshot::new(60, 100, 1920, 384),
         ]);
         app.nav.open_clip_view(ti, 0);
         app.nav.clip_view.piano_roll.total_beats = 4;
@@ -411,6 +465,9 @@ mod tests {
             notes: vec![note(72, 0), note(74, 7680)],
             hidden_notes: Vec::new(),
             controls: Vec::new(),
+            audio: None,
+            loop_ticks: None,
+            link: None,
         });
 
         // A new take is recorded over bars 1–5 (ticks 0 .. 4*BAR).
@@ -424,6 +481,7 @@ mod tests {
             event_count: 2,
             notes: vec![note(60, 0)],
             controls: Vec::new(),
+            played: true,
         };
         app.nav.receive_clip_snapshot(snap, true);
         app.engine.transport.stop_loop_record();
@@ -481,11 +539,12 @@ mod tests {
             length_ticks: BAR,
             event_count: 6,
             notes: vec![
-                NoteSnapshot { note: 60, velocity: 90, start_tick: 77, duration_ticks: 192, muted: false },
-                NoteSnapshot { note: 60, velocity: 120, start_tick: 883, duration_ticks: 192, muted: false },
-                NoteSnapshot { note: 60, velocity: 40, start_tick: 1037, duration_ticks: 192, muted: false },
+                NoteSnapshot::new(60, 90, 77, 192),
+                NoteSnapshot::new(60, 120, 883, 192),
+                NoteSnapshot::new(60, 40, 1037, 192),
             ],
             controls: Vec::new(),
+            played: true,
         };
         app.nav.receive_clip_snapshot(snap, true);
         app.engine.transport.stop_loop_record();
@@ -503,7 +562,7 @@ mod tests {
         // Off means untouched.
         app.nav.clip_view.piano_roll.record_quantize = None;
         record_take(&mut app, ti, BAR * 2, vec![
-            NoteSnapshot { note: 62, velocity: 90, start_tick: 77, duration_ticks: 192, muted: false },
+            NoteSnapshot::new(62, 90, 77, 192),
         ]);
         let free = app.nav.tracks[ti].clips.iter()
             .flat_map(|c| c.notes.iter())
@@ -603,11 +662,12 @@ mod tests {
             event_count: notes.len() * 2 + controls.len(),
             notes,
             controls,
+            played: true,
         }
     }
 
     fn cc(tick: i64, controller: u8, value: u8) -> ClipEvent {
-        ClipEvent { tick, status: 0xB0, data1: controller, data2: value }
+        ClipEvent::new(tick, 0xB0, controller, value)
     }
 
     /// The regression the whole feature exists to kill: a recorded wheel
@@ -847,6 +907,9 @@ mod tests {
                 start_tick: 0, length_ticks: BAR,
                 notes: Vec::new(), hidden_notes: Vec::new(),
                 controls: Vec::new(),
+                audio: None,
+                loop_ticks: None,
+                link: None,
             });
         }
 

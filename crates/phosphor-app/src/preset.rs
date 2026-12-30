@@ -132,6 +132,23 @@ pub struct Preset {
     /// The format version that wrote this preset. Absent in version 1 files.
     #[serde(default = "legacy_version")]
     pub version: u32,
+    /// What the instrument keeps beyond its knobs, where it keeps anything:
+    /// absent for every other instrument and every preset written before,
+    /// so those files are byte for byte as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<PresetExtra>,
+}
+
+/// A preset's state beyond its knobs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PresetExtra {
+    /// A wavetable synth's drawn LFO curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfo_curves: Option<crate::wavetable::saved::SavedCurves>,
+    /// A wavetable synth's own tables, by name and id: kept in the library
+    /// when the preset is saved, found there when it is loaded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<crate::wavetable::saved::SavedTable>,
 }
 
 /// A preset that passed [`Preset::check`], with its selectors put back.
@@ -150,6 +167,11 @@ pub struct LoadedPreset {
     pub clamped: Vec<(usize, usize, usize)>,
     /// Whether this preset predates positional selectors.
     pub legacy_selectors: bool,
+    /// The retired drum kit the preset named, now LinnDrum — see
+    /// [`crate::discrete::retire`].
+    pub retired_kit: Option<&'static str>,
+    /// What the instrument keeps beyond its knobs, as the preset holds it.
+    pub extra: Option<PresetExtra>,
 }
 
 /// What `store` did with a name that may or may not have been in the bank.
@@ -162,29 +184,8 @@ pub enum StoreOutcome {
 
 // ── Parameter layout ──
 
-/// The parameter names for an instrument, in panel order.
-///
-/// The sampler's flat panel is only its globals — level and velocity
-/// depth. Everything per-pad travels outside the parameter system, the
-/// way the sequencer's patterns do.
-pub fn param_names(instrument: InstrumentType) -> &'static [&'static str] {
-    match instrument {
-        InstrumentType::Synth => &phosphor_dsp::synth::PARAM_NAMES,
-        InstrumentType::Sampler => &phosphor_dsp::sampler::PARAM_NAMES,
-        InstrumentType::DrumRack => &phosphor_dsp::drum_rack::PARAM_NAMES,
-        InstrumentType::DX7 => &phosphor_dsp::dx7::PARAM_NAMES,
-        InstrumentType::Jupiter8 => &phosphor_dsp::jupiter::PARAM_NAMES,
-        InstrumentType::Odyssey => &phosphor_dsp::odyssey::PARAM_NAMES,
-        InstrumentType::Juno60 => &phosphor_dsp::juno::PARAM_NAMES,
-        InstrumentType::Rhodes => &phosphor_dsp::rhodes::PARAM_NAMES,
-        InstrumentType::LittlePhatty => &phosphor_dsp::phatty::PARAM_NAMES,
-        InstrumentType::Prophet6 => &phosphor_dsp::prophet6::PARAM_NAMES,
-        InstrumentType::Teo5 => &phosphor_dsp::teo5::PARAM_NAMES,
-        // Nothing to save: a sequencer track's presets are its child's, and
-        // its own settings are pattern data in the session.
-        InstrumentType::Sequencer => &[],
-    }
-}
+/// The parameter names for an instrument — see [`crate::param_names`].
+pub use crate::param_names::param_names;
 
 /// A fingerprint of an instrument's parameter layout.
 ///
@@ -204,18 +205,13 @@ pub fn param_names(instrument: InstrumentType) -> &'static [&'static str] {
 /// FNV-1a rather than `DefaultHasher`, whose algorithm the standard library
 /// explicitly reserves the right to change; this value goes in a file.
 pub fn layout_fingerprint(instrument: InstrumentType) -> String {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    let mut hash = OFFSET;
-    for name in param_names(instrument) {
+    let mut hash = phosphor_plugin::fnv::Fnv1a::new();
+    for name in param_names(instrument).iter() {
         // The separator keeps ["ab", "c"] from hashing as ["a", "bc"].
-        for byte in name.bytes().chain(std::iter::once(0xff)) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(PRIME);
-        }
+        hash.eat(name.as_bytes());
+        hash.eat(&[0xff]);
     }
-    format!("{hash:016x}")
+    format!("{:016x}", hash.finish())
 }
 
 /// How many parameters this instrument's panel has.
@@ -241,13 +237,22 @@ pub fn defaults(instrument: InstrumentType) -> Vec<f32> {
         InstrumentType::Jupiter8 => phosphor_dsp::jupiter::PARAM_DEFAULTS.to_vec(),
         InstrumentType::Odyssey => phosphor_dsp::odyssey::PARAM_DEFAULTS.to_vec(),
         InstrumentType::Juno60 => phosphor_dsp::juno::PARAM_DEFAULTS.to_vec(),
+        InstrumentType::Juno106 => phosphor_dsp::juno::j106::PARAM_DEFAULTS.to_vec(),
         InstrumentType::Rhodes => phosphor_dsp::rhodes::PARAM_DEFAULTS.to_vec(),
         InstrumentType::LittlePhatty => phosphor_dsp::phatty::PARAM_DEFAULTS.to_vec(),
         InstrumentType::Prophet6 => phosphor_dsp::prophet6::param_defaults().to_vec(),
         InstrumentType::Teo5 => phosphor_dsp::teo5::param_defaults().to_vec(),
+        InstrumentType::B3 => phosphor_dsp::organ::PARAM_DEFAULTS.to_vec(),
+        InstrumentType::Cs80 => phosphor_dsp::cs80::PARAM_DEFAULTS.to_vec(),
+        // Built from its Init patch, which is written in units.
+        InstrumentType::Wavetable => phosphor_dsp::wavetable::bank::patch(0).to_vec(),
         // The sequencer has no panel of its own: its controls are pattern
         // data, and the panel on one of its tracks belongs to the child.
-        InstrumentType::Sequencer => Vec::new(),
+        // An external synth keeps its settings on the synth: its port and
+        // program are the track's own, not knobs.
+        InstrumentType::Sequencer | InstrumentType::External => Vec::new(),
+        // A plugin's are its own, once it has said what they are.
+        InstrumentType::Plugin(id) => crate::plugins::layout(id).map(|l| l.defaults()).unwrap_or_default(),
     }
 }
 
@@ -270,7 +275,22 @@ pub fn default_dir() -> Option<PathBuf> {
 
 /// The bank file for one instrument inside `dir`.
 pub fn bank_path(dir: &Path, instrument: InstrumentType) -> PathBuf {
-    dir.join(format!("{}.json", instrument_key(instrument)))
+    dir.join(format!("{}.json", bank_key(instrument)))
+}
+
+/// What a bank and its presets are filed under: the instrument's session
+/// key, except that every plugin has a bank of its own — they all share the
+/// key `plugin` in a session, where their own block names them, and one
+/// plugin's panel loaded into another's is a wrong sound with nothing to say
+/// so. Named by standard and id, made safe for a file name.
+fn bank_key(instrument: InstrumentType) -> std::borrow::Cow<'static, str> {
+    match instrument.plugin().and_then(crate::plugins::plugin_ref) {
+        Some(plugin) => {
+            let id: String = plugin.id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+            format!("plugin-{}-{id}", plugin.format.key()).into()
+        }
+        None => instrument_key(instrument),
+    }
 }
 
 // ── Load / save ──
@@ -289,16 +309,12 @@ pub fn load_bank(dir: &Path, instrument: InstrumentType) -> Result<PresetFile> {
     Ok(bank)
 }
 
-/// Write an instrument's bank. Atomic: tmp file then rename, so an interrupted
-/// write cannot leave a half-written bank where the whole bank used to be.
+/// Write an instrument's bank, whole or not at all, so an interrupted write
+/// cannot leave a half-written bank where the whole bank used to be.
 pub fn save_bank(dir: &Path, instrument: InstrumentType, bank: &PresetFile) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
     let path = bank_path(dir, instrument);
     let json = serde_json::to_string_pretty(bank)?;
-
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json)?;
-    std::fs::rename(&tmp, &path)?;
+    crate::safe_file::write(&path, json.as_bytes())?;
 
     tracing::debug!("preset bank saved: {} ({} presets)", path.display(), bank.presets.len());
     Ok(())
@@ -310,7 +326,7 @@ impl PresetFile {
     pub fn new(instrument: InstrumentType) -> Self {
         Self {
             version: FORMAT_VERSION,
-            instrument: instrument_key(instrument).to_string(),
+            instrument: bank_key(instrument).into_owned(),
             presets: Vec::new(),
         }
     }
@@ -342,6 +358,17 @@ impl PresetFile {
         instrument: InstrumentType,
         params: &[f32],
     ) -> Result<StoreOutcome, PresetError> {
+        self.store_with(name, instrument, params, None)
+    }
+
+    /// [`Self::store`], with what the instrument keeps beyond its knobs.
+    pub fn store_with(
+        &mut self,
+        name: &str,
+        instrument: InstrumentType,
+        params: &[f32],
+        extra: Option<PresetExtra>,
+    ) -> Result<StoreOutcome, PresetError> {
         let name = name.trim();
         if name.is_empty() {
             return Err(PresetError::NameEmpty);
@@ -353,7 +380,7 @@ impl PresetFile {
 
         let preset = Preset {
             name: name.to_string(),
-            instrument: instrument_key(instrument).to_string(),
+            instrument: bank_key(instrument).into_owned(),
             layout: layout_fingerprint(instrument),
             param_count: params.len(),
             params: params.to_vec(),
@@ -362,6 +389,7 @@ impl PresetFile {
             // switch starts storing it without this file being edited.
             discrete: crate::session::selectors_of(instrument, params),
             version: FORMAT_VERSION,
+            extra,
         };
 
         let outcome = match self.find(name) {
@@ -418,7 +446,7 @@ impl Preset {
     /// and copying it in slot by slot produces a plausible wrong sound with
     /// nothing on screen to say so.
     pub fn check(&self, instrument: InstrumentType, want_count: usize) -> Result<(), PresetError> {
-        let wanted_key = instrument_key(instrument);
+        let wanted_key = bank_key(instrument);
         if self.instrument != wanted_key {
             return Err(PresetError::WrongInstrument {
                 saved: self.instrument.clone(),
@@ -458,10 +486,17 @@ impl Preset {
     pub fn resolve(&self, instrument: InstrumentType) -> LoadedPreset {
         let mut params = self.params.clone();
         let clamped = crate::session::apply_selectors(instrument, &mut params, &self.discrete);
+        // Named only when the preset stored positions: a version 1 fraction
+        // predates the retired kits, and its "older format" note is the true
+        // one — see `crate::session_load`.
+        let retired_kit = crate::discrete::retire(instrument, &mut params)
+            .filter(|_| self.version >= FORMAT_VERSION);
         LoadedPreset {
             params,
             clamped,
             legacy_selectors: self.version < FORMAT_VERSION,
+            retired_kit,
+            extra: self.extra.clone(),
         }
     }
 }
@@ -569,12 +604,13 @@ mod tests {
         bank.presets[0].params[drum_rack::P_KIT] = 1.5 / 10.0;
         save_bank(&dir, InstrumentType::DrumRack, &bank).unwrap();
 
-        // Read against fifteen kits, the fraction alone is the 707...
+        // Read against the kits there are now, the fraction alone is another
+        // kit...
         let reopened = load_bank(&dir, InstrumentType::DrumRack).unwrap();
-        assert_eq!(
+        assert_ne!(
             drum_rack::discrete_label(drum_rack::P_KIT, reopened.presets[0].params[drum_rack::P_KIT]),
-            Some("707"),
-            "the fraction no longer names the 707, so this test proves nothing"
+            Some("909"),
+            "the fraction still names the 909, so this test proves nothing"
         );
         // ...and the loaded preset is still the 909.
         let loaded = reopened
@@ -696,11 +732,12 @@ mod tests {
             .unwrap()
             .expect("an old preset still loads");
         assert!(loaded.legacy_selectors, "an old preset loaded without a word said");
-        // The fraction is all it has, so it reads as the 707 — which is the
-        // defect, and the reason the bottom bar is told to say so.
-        assert_eq!(
+        // The fraction is all it has, so it reads as another kit than the
+        // 909 it was saved with — which is the defect, and the reason the
+        // bottom bar is told to say so.
+        assert_ne!(
             drum_rack::discrete_label(drum_rack::P_KIT, loaded.params[drum_rack::P_KIT]),
-            Some("707")
+            Some("909")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -784,6 +821,7 @@ mod tests {
             params: panel,
             discrete: Vec::new(),
             version: FORMAT_VERSION,
+            extra: None,
         };
         assert_eq!(preset.check(InstrumentType::Juno60, 25), Ok(()));
 
@@ -933,6 +971,7 @@ mod tests {
             params: panel.clone(),
             discrete: Vec::new(),
             version: FORMAT_VERSION,
+            extra: None,
         };
         assert_eq!(
             preset.check(InstrumentType::Juno60, panel.len()),

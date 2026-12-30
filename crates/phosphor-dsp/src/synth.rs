@@ -134,8 +134,11 @@ use std::sync::OnceLock;
 
 use phosphor_plugin::{MidiEvent, ParameterInfo, Plugin, PluginCategory, PluginInfo};
 
-use crate::level::soft_saturate;
+use crate::blep::poly_blep;
+use crate::dc_block::Coupling;
+use crate::level::{soft_saturate, tanh_approx};
 use crate::memo::Memo;
+use crate::switch::{self, knob_for, selector};
 
 const TWO_PI: f64 = std::f64::consts::TAU;
 const PI: f64 = std::f64::consts::PI;
@@ -366,47 +369,17 @@ fn discrete_steps(index: usize) -> Option<usize> {
     }
 }
 
-/// One knob into one of `count` equal steps.
-///
-/// Total by construction: `params` is public, so the knob can arrive as
-/// anything at all. The float-to-int cast saturates in both directions and
-/// turns NaN into zero, so every input lands on a real position.
-const fn selector(value: f32, count: usize) -> usize {
-    let step = (value * (count as f32 - 0.01)) as usize;
-    if step >= count {
-        count - 1
-    } else {
-        step
-    }
-}
-
-/// The knob position in the middle of step `index` of `count` — the one
-/// position in the step that no amount of float rounding can push into a
-/// neighbour. The inverse of [`selector`].
-const fn knob_for(index: usize, count: usize) -> f32 {
-    (index as f32 + 0.5) / count as f32
-}
-
 /// Which parameter indices are selectors (rendered as labels, not bars).
 #[must_use]
 pub fn is_discrete(index: usize) -> bool {
     discrete_steps(index).is_some()
 }
 
-/// The knob position one step up or down from `value`. Sliders are unchanged.
-///
-/// Steps by *index* rather than by adding a fraction of the travel. Adding
-/// 1/49 of the range 49 times does not arrive at 1.0 — the error is a few ulps
-/// either way, and a step boundary missed by one ulp is a keypress that
-/// visibly does nothing. The DX7's bank knob stalled that way.
+/// The knob position one step up or down from `value`, by index (see
+/// [`switch::step`]). Sliders are unchanged.
 #[must_use]
 pub fn step_discrete(index: usize, value: f32, up: bool) -> f32 {
-    let Some(count) = discrete_steps(index) else { return value };
-    let current = selector(value, count);
-    knob_for(
-        if up { (current + 1).min(count - 1) } else { current.saturating_sub(1) },
-        count,
-    )
+    switch::step(value, discrete_steps(index), up)
 }
 
 /// Label for a selector position, or `None` for a slider.
@@ -559,7 +532,32 @@ fn tune_semitones(value: f32) -> f64 {
     f64::from(selector(value, TUNE_STEPS) as i32 - TUNE_RANGE)
 }
 
-const fn tune_knob(semitones: i32) -> f32 {
+/// How far the panel moves every key, in semitones, for a screen that
+/// shows the keys as heard: an octave shift only where it is unambiguous —
+/// every sounding oscillator tuned the same whole number of octaves away,
+/// as a patch with every oscillator at −12 is. Where they differ (the
+/// default patch's sub an octave under the rest, a fifth on top) nothing
+/// moves: the chord the player wrote is the chord they see, and the soft
+/// keys in every octave cover the rest. An oscillator silent, on noise, or
+/// taken off to the matrix (D's mod modes) does not sound. None sounding
+/// moves nothing.
+#[must_use]
+pub fn key_shift(params: &[f32]) -> i32 {
+    let at = |i: usize| params.get(i).copied().unwrap_or(0.0);
+    let d_sounds = DMode::from_index(selector(at(P_D_MODE), 3)) == DMode::Audio;
+    let mut tunes = (0..4)
+        .filter(|&osc| osc < 3 || d_sounds)
+        .map(|osc| P_A_WAVE + osc * P_OSC_STRIDE)
+        .filter(|&base| at(base + 4) > 0.0 && Shape::from_index(selector(at(base), SHAPE_COUNT)) != Shape::Noise)
+        .map(|base| tune_semitones(at(base + 2)) as i32);
+    let Some(first) = tunes.next() else { return 0 };
+    let shared = tunes.all(|semis| semis == first);
+    if shared && first % 12 == 0 { first } else { 0 }
+}
+
+/// The coarse tune knob's position for `semitones`, −24 to +24.
+#[must_use]
+pub const fn tune_knob(semitones: i32) -> f32 {
     knob_for((semitones + TUNE_RANGE) as usize, TUNE_STEPS)
 }
 
@@ -584,7 +582,7 @@ fn pulse_width(slider: f64) -> f64 {
 
 /// A bipolar knob: the middle is zero and the ends are ±1.
 fn bipolar(value: f32) -> f64 {
-    (f64::from(value) - 0.5) * 2.0
+    crate::knob::bipolar(f64::from(value))
 }
 
 const fn bipolar_knob(amount: f32) -> f32 {
@@ -940,25 +938,6 @@ impl DMode {
             _ => Self::Audio,
         }
     }
-}
-
-#[inline]
-fn poly_blep(t: f64, dt: f64) -> f64 {
-    if t < dt {
-        let t = t / dt;
-        2.0 * t - t * t - 1.0
-    } else if t > 1.0 - dt {
-        let t = (t - 1.0) / dt;
-        t * t + 2.0 * t + 1.0
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn tanh_approx(x: f64) -> f64 {
-    let x2 = x * x;
-    x * (27.0 + x2) / (27.0 + 9.0 * x2)
 }
 
 /// One oscillator. Free-running: the phase is not reset by a note-on, so two
@@ -2438,6 +2417,15 @@ use bank::{BANK, BANK_FIRST};
 
 mod bank;
 
+// The envelope and the ladder solved in closed form, so a panel draws the
+// curves the voice runs. A module of its own for the bank's reason.
+pub use shapes::{
+    amp_env, filter_corner_hz, filter_db, filter_env, ladder_db, ladder_response_db, lfo_picture, one_pole_db,
+    shelf_db, svf_db, svf_response, Attack, EnvCurve, EnvShape, Fall, LfoPicture, Wave, RC_CURVE,
+};
+
+pub(crate) mod shapes;
+
 /// One row of the bank: where every control sits on that patch.
 #[derive(Debug, Clone, Copy)]
 struct Chart {
@@ -2892,6 +2880,9 @@ pub struct PhosphorSynth {
     pub params: [f32; PARAM_COUNT],
     voice_counter: u64,
     last_patch_index: usize,
+    /// The output's coupling: a pulse at any width but half, a vector
+    /// corner on one, or the drive's bend leaves an offset in the sum.
+    coupling: Coupling,
 }
 
 impl PhosphorSynth {
@@ -2906,6 +2897,7 @@ impl PhosphorSynth {
             params: PARAM_DEFAULTS,
             voice_counter: 0,
             last_patch_index: 0,
+            coupling: Coupling::new(44_100.0),
         }
     }
 
@@ -2968,6 +2960,8 @@ impl PhosphorSynth {
         for v in &mut self.voices {
             v.kill();
         }
+        // All sound off is silence at once, the coupling's settling too.
+        self.coupling.reset();
     }
 
     /// The panel as it stands, in the units the engine works in. Every control
@@ -3069,6 +3063,7 @@ impl Plugin for PhosphorSynth {
     fn init(&mut self, sample_rate: f64, _max_buffer_size: usize) {
         self.sample_rate = sample_rate;
         self.voices = std::array::from_fn(|i| Voice::new(sample_rate, i));
+        self.coupling = Coupling::new(sample_rate);
     }
 
     fn process(&mut self, _inputs: &[&[f32]], outputs: &mut [&mut [f32]], midi_events: &[MidiEvent]) {
@@ -3082,28 +3077,13 @@ impl Plugin for PhosphorSynth {
         let sr = self.sample_rate;
         let bank = self.bank;
 
-        // MIDI event sorting, allocation-free: a fixed index buffer and an
-        // insertion sort, which is what a handful of events per buffer wants.
-        let mut event_indices: [usize; 256] = [0; 256];
-        let event_count = midi_events.len().min(256);
-        for (i, slot) in event_indices.iter_mut().enumerate().take(event_count) {
-            *slot = i;
-        }
-        for i in 1..event_count {
-            let mut j = i;
-            while j > 0
-                && midi_events[event_indices[j]].sample_offset
-                    < midi_events[event_indices[j - 1]].sample_offset
-            {
-                event_indices.swap(j, j - 1);
-                j -= 1;
-            }
-        }
+        let mut scratch = [0; crate::midi::MAX_EVENTS];
+        let order = crate::midi::in_order(midi_events, &mut scratch);
         let mut ei = 0;
 
         for i in 0..buf_len {
-            while ei < event_count && midi_events[event_indices[ei]].sample_offset as usize <= i {
-                let ev = &midi_events[event_indices[ei]];
+            while ei < order.len() && midi_events[order[ei]].sample_offset as usize <= i {
+                let ev = &midi_events[order[ei]];
                 match ev.status & 0xF0 {
                     0x90 => {
                         if ev.data2 > 0 {
@@ -3148,7 +3128,7 @@ impl Plugin for PhosphorSynth {
             // Bound the output without hard clipping it. The trim above keeps
             // even the panel's extremes under the knee, so this is the
             // identity for everything the instrument can currently produce.
-            let sample = soft_saturate(sample * gain);
+            let sample = soft_saturate(self.coupling.tick(0, sample * gain));
 
             for ch in outputs.iter_mut() {
                 ch[i] = sample;

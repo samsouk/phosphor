@@ -89,8 +89,13 @@
 
 use phosphor_plugin::{MidiEvent, ParameterInfo, Plugin, PluginCategory, PluginInfo};
 
-use crate::level::soft_saturate;
+use crate::blep::poly_blep;
+use crate::dc_block::{Coupling, DcBlock};
+use crate::knob::geometric;
+use crate::level::{soft_saturate, tanh_bounded};
 use crate::memo::Memo;
+use crate::noise::{mix32, Noise};
+use crate::switch::{self, knob_for, selector};
 
 const PI: f64 = std::f64::consts::PI;
 const TAU: f64 = std::f64::consts::TAU;
@@ -297,7 +302,10 @@ pub const PARAM_NAMES: [&str; PARAM_COUNT] = [
 // ── Panel selectors ──
 
 /// The sixteen banks, as the front panel numbers them: 1 to 9, then A to G.
-const BANK_DIGITS: [u8; BANK_COUNT] = *b"123456789ABCDEFG";
+pub const BANK_NAMES: [&str; BANK_COUNT] = [
+    "bank 1", "bank 2", "bank 3", "bank 4", "bank 5", "bank 6", "bank 7", "bank 8", "bank 9",
+    "bank A", "bank B", "bank C", "bank D", "bank E", "bank F", "bank G",
+];
 
 /// LFO shapes, manual page 31. The first is a **triangle**, not a sine, and
 /// it is the only bipolar one: "The triangle wave is bipolar... The square,
@@ -477,43 +485,17 @@ fn discrete_steps(index: usize) -> Option<usize> {
     }
 }
 
-/// One knob into one of `count` equal steps.
-///
-/// Total by construction: `params` is public, so the knob can arrive as
-/// anything at all. The float-to-int cast saturates in both directions and
-/// turns NaN into zero, so every input lands on a real position.
-fn selector(value: f32, count: usize) -> usize {
-    ((value * (count as f32 - 0.01)) as usize).min(count - 1)
-}
-
-/// The knob position in the middle of step `index` of `count` — the one
-/// position in the step that no amount of float rounding can push into a
-/// neighbour. The inverse of [`selector`].
-fn knob_for(index: usize, count: usize) -> f32 {
-    (index as f32 + 0.5) / count as f32
-}
-
 /// Which parameter indices are selectors (rendered as labels, not bars).
 #[must_use]
 pub fn is_discrete(index: usize) -> bool {
     discrete_steps(index).is_some()
 }
 
-/// The knob position one step up or down from `value`. Knobs are unchanged.
-///
-/// Steps by *index* rather than by adding a fraction of the travel, for the
-/// reason the other banks give: adding 1/n of the range n times does not
-/// arrive at 1.0, and a step boundary missed by one ulp is a keypress that
-/// visibly does nothing. With sixty-five destinations on a selector that
-/// error would accumulate over a walk down the list.
+/// The knob position one step up or down from `value`, by index (see
+/// [`switch::step`]). Knobs are unchanged.
 #[must_use]
 pub fn step_discrete(index: usize, value: f32, up: bool) -> f32 {
-    let Some(count) = discrete_steps(index) else { return value };
-    let current = selector(value, count);
-    knob_for(
-        if up { (current + 1).min(count - 1) } else { current.saturating_sub(1) },
-        count,
-    )
+    switch::step(value, discrete_steps(index), up)
 }
 
 /// Label for a selector position.
@@ -535,15 +517,11 @@ pub fn discrete_label(params: &[f32], index: usize) -> Option<&'static str> {
             params.get(P_BANK).copied().unwrap_or(0.0),
             value,
         )),
-        // The bank knob reads as the bank *and* the category the instrument
-        // files the selected program under — "4 lead", "G tuned perc". The
-        // twelve columns the editor leaves fit both, the parameter's own name
-        // already says "bank", and a player stepping through sixteen banks of
-        // sixteen wants to know what kind of sound is under the cursor.
-        P_BANK => {
-            let _ = step;
-            program_bank_label(program_index(value, params.get(P_PROGRAM).copied().unwrap_or(0.0)))
-        }
+        // The bank alone, as the Prophet-6's reads. It once carried the
+        // selected program's category too — "4 lead" — and so changed as
+        // the program knob stepped, which read as the bank changing under a
+        // player stepping through one bank.
+        P_BANK => BANK_NAMES[step],
         P_NOISE_TYPE => NOISE_TYPES[step],
         P_GLIDE_MODE => GLIDE_MODES[step],
         P_KEY_MODE => KEY_MODES[step],
@@ -575,6 +553,11 @@ pub fn param_seconds(index: usize, value: f32) -> Option<f64> {
     }
 }
 
+// ── The panel's pictures ──
+
+mod pictures;
+pub use pictures::{amp_env, filter_corner_hz, filter_db, filter_env, lfo_picture};
+
 // ── Raw values into physical units ──
 
 /// Every conversion from a factory program's raw byte into the units the
@@ -587,7 +570,7 @@ pub fn param_seconds(index: usize, value: f32) -> Option<f64> {
 /// knob is the raw value divided by its maximum, so every one of these takes
 /// the raw number back.
 pub mod raw {
-    use super::{PI, TAU};
+    use super::PI;
 
     /// Oscillator base frequency, raw 0–63, in semitones above concert pitch.
     ///
@@ -781,7 +764,7 @@ pub mod raw {
     /// A one-pole coefficient for a corner at `hz`.
     #[must_use]
     pub fn one_pole(hz: f64, sr: f64) -> f64 {
-        1.0 - (-TAU * hz / sr).exp()
+        crate::filter::OnePole::coefficient(hz, sr)
     }
 
     /// The TPT prewarped integrator gain for a corner at `hz`.
@@ -968,9 +951,6 @@ struct Program {
     /// The category byte, 1–15. Not in any NRPN or CC table; the categorized
     /// bank is this file sorted on it.
     category: u8,
-    /// The bank digit and the category, as the bank knob reads them.
-    bank_label: [u8; 12],
-    bank_label_len: u8,
     /// The 20 characters the instrument stores, trimmed of trailing spaces.
     name: [u8; 20],
     name_len: u8,
@@ -982,6 +962,13 @@ struct Program {
 pub const CATEGORIES: [&str; 16] = [
     "-", "pad", "lead", "bass", "poly", "keys", "string", "pluck", "bell", "arp", "brass",
     "voice", "organ", "perc", "tuned perc", "sfx",
+];
+
+/// The categories in five columns at most, for a control's eight-column
+/// name with a program number in front of it: `07 tuned`.
+pub const CATEGORY_TAGS: [&str; 16] = [
+    "-", "pad", "lead", "bass", "poly", "keys", "str", "pluck", "bell", "arp", "brass",
+    "voice", "organ", "perc", "tuned", "sfx",
 ];
 
 impl Program {
@@ -1031,32 +1018,10 @@ impl Program {
             chord,
             chord_len: chord_len as u8,
             category: block[179].min(15),
-            bank_label: [b' '; 12],
-            bank_label_len: 0,
             name,
             name_len: name_len as u8,
             label_len: name_len.min(LABEL_WIDTH) as u8,
         }
-    }
-
-    /// Fill in the bank knob's reading, which needs to know where in the
-    /// bank the program sits and is therefore not decodable from its own
-    /// bytes.
-    fn label_bank(&mut self, index: usize) {
-        let tag = CATEGORIES[self.category as usize];
-        self.bank_label[0] = BANK_DIGITS[index / PROGRAMS_PER_BANK];
-        let mut end = 2;
-        for c in tag.bytes() {
-            if end < self.bank_label.len() {
-                self.bank_label[end] = c;
-                end += 1;
-            }
-        }
-        self.bank_label_len = end as u8;
-    }
-
-    fn bank_label(&'static self) -> &'static str {
-        std::str::from_utf8(&self.bank_label[..self.bank_label_len as usize]).unwrap_or("?")
     }
 
     fn name(&'static self) -> &'static str {
@@ -1092,18 +1057,13 @@ fn programs() -> &'static [Program; PROGRAM_COUNT] {
                 chord: [0; MAX_CHORD],
                 chord_len: 0,
                 category: 0,
-                bank_label: [b' '; 12],
-                bank_label_len: 0,
                 name: [b' '; 20],
                 name_len: 0,
                 label_len: 0,
             }; PROGRAM_COUNT],
         );
-        for (index, (slot, block)) in
-            bank.iter_mut().zip(ROM.chunks_exact(PACKED_PROGRAM)).enumerate()
-        {
+        for (slot, block) in bank.iter_mut().zip(ROM.chunks_exact(PACKED_PROGRAM)) {
             *slot = Program::decode(block);
-            slot.label_bank(index);
         }
         bank
     })
@@ -1156,11 +1116,10 @@ pub fn program_category(index: usize) -> &'static str {
     CATEGORIES[programs()[index.min(PROGRAM_COUNT - 1)].category as usize]
 }
 
-/// What the bank knob reads when it is pointing at this program: the bank's
-/// own digit and the program's category.
+/// [`program_category`] in [`CATEGORY_TAGS`]' five columns.
 #[must_use]
-pub fn program_bank_label(index: usize) -> &'static str {
-    programs()[index.min(PROGRAM_COUNT - 1)].bank_label()
+pub fn program_tag(index: usize) -> &'static str {
+    CATEGORY_TAGS[programs()[index.min(PROGRAM_COUNT - 1)].category as usize]
 }
 
 /// The whole panel for a factory program, for a caller that wants to load one
@@ -1393,22 +1352,6 @@ fn wrap_phase(p: f64) -> f64 {
     p - p.floor()
 }
 
-/// Rational tanh: one divide instead of a libm call, within 0.5 % of the real
-/// thing over the range it is defined on.
-///
-/// The Padé form is only a tanh up to ±3, where it reaches exactly 1 **with
-/// exactly zero slope** — and past that it climbs again, which for a
-/// distortion driven forty times is not a saturator at all. Clamping the
-/// input at 3 is therefore free: the curve is C1 across the join because the
-/// derivative there is already zero, and the result is bounded by 1 for any
-/// input at all, which is what everything downstream of it assumes.
-#[inline]
-fn tanh_approx(x: f64) -> f64 {
-    let x = x.clamp(-3.0, 3.0);
-    let x2 = x * x;
-    x * (27.0 + x2) / (27.0 + 9.0 * x2)
-}
-
 // ── The SEM filter ──
 //
 // "The function of the TEO-5's 12dB/2-pole state variable filter is to
@@ -1526,17 +1469,25 @@ impl Svf {
         let v2 = g * bp;
         let lp = v2 + self.s2;
         self.s2 = (lp + v2).clamp(-64.0, 64.0);
-        if bandpass {
-            if state < 0.5 {
-                let a = state * 2.0;
-                lp * (1.0 - a) + bp * a
-            } else {
-                let a = (state - 0.5) * 2.0;
-                bp * (1.0 - a) + hp * a
-            }
-        } else {
-            lp * (1.0 - state) + hp * state
-        }
+        let (to_lp, to_bp, to_hp) = morph(state, bandpass);
+        lp * to_lp + bp * to_bp + hp * to_hp
+    }
+}
+
+/// How much of the low-pass, band-pass and high-pass outputs the state knob
+/// mixes. Without band pass it is one crossfade from low pass to high pass;
+/// with it, two, through band pass at the centre. The output the knob leaves
+/// out gets a weight of exactly zero, which adds nothing to the sum.
+#[inline]
+fn morph(state: f64, bandpass: bool) -> (f64, f64, f64) {
+    if !bandpass {
+        (1.0 - state, 0.0, state)
+    } else if state < 0.5 {
+        let a = state * 2.0;
+        (1.0 - a, a, 0.0)
+    } else {
+        let a = (state - 0.5) * 2.0;
+        (0.0, 1.0 - a, a)
     }
 }
 
@@ -1583,6 +1534,18 @@ const ENV_CONSTANTS: f64 = 4.0;
 /// How far past its target a decay or release aims so that it arrives after
 /// `ENV_CONSTANTS` of them: `e^-4 / (1 - e^-4)`.
 const ENV_UNDERSHOOT: f64 = 0.018_657_360_929_167;
+
+/// The delay segment the envelope actually runs for a delay knob's time. The
+/// bottom of the knob is the shortest segment the law produces, half a
+/// millisecond; anything up to twice that is no delay at all rather than a
+/// sample's hesitation before every attack.
+fn delay_seconds(seconds: f64) -> f64 {
+    if seconds > raw::ENV_MIN_S * 2.0 {
+        seconds
+    } else {
+        0.0
+    }
+}
 
 fn env_rate(seconds: f64, constants: f64, sr: f64) -> f64 {
     if seconds <= 0.0 {
@@ -1672,9 +1635,10 @@ impl Envelope {
         if from_zero {
             self.level = 0.0;
         }
-        if self.times.delay > raw::ENV_MIN_S * 2.0 {
+        let delay = delay_seconds(self.times.delay);
+        if delay > 0.0 {
             self.stage = EnvStage::Delay;
-            self.delay_left = self.times.delay * self.sample_rate;
+            self.delay_left = delay * self.sample_rate;
         } else {
             self.enter_attack();
         }
@@ -1761,47 +1725,12 @@ impl Envelope {
 }
 
 // ── Noise, randomness and the LFOs ──
-
-/// A 32-bit avalanche mix — the finaliser from Murmur3, in the variant with
-/// better statistics that appears in `splitmix`.
-///
-/// Every random number in this file is a mix of a counter rather than the
-/// output of a linear congruential generator, and the reason is *streams*: an
-/// LCG has one cycle, so two of them with different seeds produce the same
-/// sequence at different offsets, and "these two voices are independent" is
-/// then a matter of how far apart the two offsets happen to be. Mixing a
-/// counter with a per-stream stride gives streams that are independent by
-/// construction.
-#[inline]
-fn mix32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^ (x >> 16)
-}
-
-/// White noise. One per voice, with its own stream: nothing in this file
-/// shares randomness, because six coherent copies of the same sequence sum to
-/// 18 dB rather than 8 and that is audible as a hard bright edge on every
-/// noisy program.
-#[derive(Debug, Clone)]
-struct Noise {
-    state: u32,
-    stride: u32,
-}
-
-impl Noise {
-    fn new(seed: u32) -> Self {
-        Self { state: mix32(seed), stride: seed | 1 }
-    }
-
-    #[inline]
-    fn tick(&mut self) -> f64 {
-        self.state = self.state.wrapping_add(self.stride);
-        f64::from(mix32(self.state) >> 8) / f64::from(1u32 << 23) - 1.0
-    }
-}
+//
+// Every random number in this file is a mix of a counter (the crate's shared
+// `mix32` and `Noise`, noise.rs), one stream per voice: nothing here shares
+// randomness, because six coherent copies of the same sequence sum to 18 dB
+// rather than 8 and that is audible as a hard bright edge on every noisy
+// program.
 
 /// The corners and weights of the pink-noise filter bank, in hertz.
 ///
@@ -1850,26 +1779,6 @@ impl Pink {
             sum += *state;
         }
         sum * PINK_TRIM
-    }
-}
-
-/// The band-limited step correction for the LFO's own edges, `(height/2)·r(s)`
-/// with `r` the two-point residual. The LFO reaches 500 Hz on this
-/// instrument, where a naive edge folds a spectrum back that would then be
-/// heard through whatever it modulates, differently at every sample rate.
-#[inline]
-fn poly_blep(t: f64, dt: f64) -> f64 {
-    if dt <= 0.0 {
-        return 0.0;
-    }
-    if t < dt {
-        let s = t / dt;
-        2.0 * s - s * s - 1.0
-    } else if t > 1.0 - dt {
-        let s = (t - 1.0) / dt;
-        s * s + 2.0 * s + 1.0
-    } else {
-        0.0
     }
 }
 
@@ -2029,28 +1938,6 @@ fn overdrive(x: f64, amount: f64) -> f64 {
     x * (1.0 + k) / (1.0 + k * bias * x.abs() / OVERDRIVE_RAIL)
 }
 
-/// One-pole DC blocker. The coefficient comes from the sample rate, so the
-/// corner is the same frequency at every rate rather than at 44100 only.
-#[derive(Debug, Clone, Default)]
-struct DcBlock {
-    x1: f64,
-    y1: f64,
-}
-
-impl DcBlock {
-    #[inline]
-    fn tick(&mut self, x: f64, a: f64) -> f64 {
-        let y = x - self.x1 + a * self.y1;
-        self.x1 = x;
-        self.y1 = y;
-        y
-    }
-
-    fn reset(&mut self) {
-        self.x1 = 0.0;
-        self.y1 = 0.0;
-    }
-}
 
 // ── Effect 1 ──
 //
@@ -2424,7 +2311,7 @@ impl FxUnit {
                 let wet = Self::tap_cubic(&self.delay, self.write, back, 0);
                 let a = self.one_pole(loss, sr);
                 self.loop_lp[0] += a * (wet - self.loop_lp[0]);
-                let fed = tanh_approx(self.loop_lp[0] * drive) / drive;
+                let fed = tanh_bounded(self.loop_lp[0] * drive) / drive;
                 self.delay[self.write * 2] = (mono + fed * set.misc) as f32;
                 self.delay[self.write * 2 + 1] = 0.0;
                 self.write = (self.write + 1) % frames;
@@ -2493,7 +2380,7 @@ impl FxUnit {
                     for stage in 0..PHASER_STAGES {
                         x = Self::allpass_stage(x, a, &mut self.allpass[channel][stage]);
                     }
-                    self.feedback[channel] = tanh_approx(x);
+                    self.feedback[channel] = tanh_bounded(x);
                     out[channel] = input * (1.0 - set.mix * 0.5) + x * set.mix;
                 }
                 (out[0], out[1])
@@ -2517,7 +2404,7 @@ impl FxUnit {
                 let tone = self.one_pole(set.misc, sr);
                 let mut out = [0.0f64; 2];
                 for (channel, input) in [left, right].into_iter().enumerate() {
-                    let driven = tanh_approx(input * set.time);
+                    let driven = tanh_bounded(input * set.time);
                     self.loop_lp[channel] += tone * (driven - self.loop_lp[channel]);
                     // The tone knob tilts rather than cuts: at the bottom it
                     // is the low-passed signal, at the top the whole of it.
@@ -2577,7 +2464,7 @@ impl FxUnit {
                 // The depth knob drives the cabinet: "Rotating Speaker:
                 // Speed, Drive, Mic Distance".
                 let drive = 1.0 + set.mix * 6.0;
-                (tanh_approx(wet_l * drive) / drive.sqrt(), tanh_approx(wet_r * drive) / drive.sqrt())
+                (tanh_bounded(wet_l * drive) / drive.sqrt(), tanh_bounded(wet_r * drive) / drive.sqrt())
             }
             // ── Lo-fi ──
             fx::LOFI => {
@@ -2601,8 +2488,8 @@ impl FxUnit {
                 }
                 let drive = 1.0 + set.misc * LOFI_DRIVE_MAX;
                 (
-                    tanh_approx(self.hold[0] * drive) / drive.sqrt(),
-                    tanh_approx(self.hold[1] * drive) / drive.sqrt(),
+                    tanh_bounded(self.hold[0] * drive) / drive.sqrt(),
+                    tanh_bounded(self.hold[1] * drive) / drive.sqrt(),
                 )
             }
             _ => (left, right),
@@ -2923,13 +2810,6 @@ fn run_amounts(routes: &[(u8, f64, u8)], sources: &SourceSet, extra: &mut [f64; 
     }
 }
 
-/// A geometric interpolation between two ends, for the knobs that are rates
-/// or corners.
-#[inline]
-fn geometric(low: f64, high: f64, t: f64) -> f64 {
-    low * (high / low).powf(t.clamp(0.0, 1.0))
-}
-
 /// The most gain the distortion effect's own knob reaches, on top of the
 /// voice's overdrive.
 const DISTORT_GAIN_MAX: f64 = 40.0;
@@ -3187,29 +3067,79 @@ struct Panel {
 }
 
 /// A continuous control's raw instrument value.
-fn knob(params: &[f32; PARAM_COUNT], index: usize) -> f64 {
+///
+/// Takes any block rather than a whole panel's worth, because the pictures
+/// read the panel through these too and are handed whatever the front end
+/// holds; a control past the end of a short block reads as zero.
+fn knob(params: &[f32], index: usize) -> f64 {
     let max = match index {
         P_CUTOFF => CUTOFF_BYTES.2,
         P_STATE => STATE_BYTES.2,
         _ => raw_offset(index).map_or(1.0, |(_, max)| max),
     };
-    f64::from(params[index].clamp(0.0, 1.0)) * max
+    f64::from(params.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0)) * max
+}
+
+/// How far the transpose switch moves every key, in semitones — what the
+/// voices play and what a screen showing the keys as heard reads.
+#[must_use]
+pub fn key_shift(params: &[f32]) -> i32 {
+    (step_of(params, P_TRANSPOSE) as i32 - 2) * 12
 }
 
 /// A selector's position.
-fn step_of(params: &[f32; PARAM_COUNT], index: usize) -> usize {
-    discrete_steps(index).map_or(0, |count| selector(params[index], count))
+fn step_of(params: &[f32], index: usize) -> usize {
+    discrete_steps(index)
+        .map_or(0, |count| selector(params.get(index).copied().unwrap_or(0.0), count))
 }
 
 /// A two-position switch.
-fn flag(params: &[f32; PARAM_COUNT], index: usize) -> bool {
+fn flag(params: &[f32], index: usize) -> bool {
     step_of(params, index) == 1
+}
+
+/// The five knobs of each envelope, delay to release, in the order
+/// [`env_knobs`] reads them.
+const ENV1_KNOBS: [usize; 5] = [P_E1_DELAY, P_E1_ATTACK, P_E1_DECAY, P_E1_SUSTAIN, P_E1_RELEASE];
+const ENV2_KNOBS: [usize; 5] = [P_E2_DELAY, P_E2_ATTACK, P_E2_DECAY, P_E2_SUSTAIN, P_E2_RELEASE];
+
+/// One envelope's knobs as fractions of their travel.
+///
+/// They stay fractions rather than becoming seconds here, because ten of the
+/// sixty-five modulation destinations are envelope segments and a modulated
+/// segment has to be evaluated through the same law rather than interpolated
+/// between two times. The voice turns them into seconds once a block.
+fn env_knobs(params: &[f32], at: [usize; 5]) -> EnvKnobs {
+    let [delay, attack, decay, sustain, release] = at;
+    EnvKnobs {
+        delay: raw::level(knob(params, delay)),
+        attack: (knob(params, attack) / 255.0).clamp(0.0, 1.0),
+        decay: (knob(params, decay) / 255.0).clamp(0.0, 1.0),
+        sustain: raw::level(knob(params, sustain)),
+        release: (knob(params, release) / 255.0).clamp(0.0, 1.0),
+    }
+}
+
+/// One beat at the program's tempo, in seconds.
+fn beat_seconds(params: &[f32]) -> f64 {
+    60.0 / raw::bpm(knob(params, P_BPM))
+}
+
+/// An LFO's rate in hertz from its frequency knob, or from the tempo when its
+/// clock-sync switch is on. `at` is the frequency knob, the sync switch and
+/// the division selector.
+fn lfo_rate(params: &[f32], at: [usize; 3]) -> f64 {
+    let [freq, sync, div] = at;
+    if flag(params, sync) {
+        1.0 / (LFO_SYNC_BEATS[step_of(params, div)] * beat_seconds(params))
+    } else {
+        raw::lfo_hz(knob(params, freq))
+    }
 }
 
 impl Panel {
     fn read(params: &[f32; PARAM_COUNT], sr: f64) -> Self {
-        let bpm = raw::bpm(knob(params, P_BPM));
-        let beat = 60.0 / bpm;
+        let beat = beat_seconds(params);
 
         let oscillator = |freq, fine, tri, saw, pulse, width, key, glide, on, level| OscPanel {
             semitones: raw::osc_semitones(knob(params, freq)),
@@ -3225,25 +3155,8 @@ impl Panel {
             level: if flag(params, on) { raw::level(knob(params, level)) } else { 0.0 },
         };
 
-        // The envelope knobs stay as fractions of their travel rather than
-        // becoming seconds here, because ten of the sixty-five modulation
-        // destinations are envelope segments and a modulated segment has to
-        // be evaluated through the same law rather than interpolated between
-        // two times. The voice turns them into seconds once a block.
-        let envelope = |delay, attack, decay, sustain, release| EnvKnobs {
-            delay: raw::level(knob(params, delay)),
-            attack: (knob(params, attack) / 255.0).clamp(0.0, 1.0),
-            decay: (knob(params, decay) / 255.0).clamp(0.0, 1.0),
-            sustain: raw::level(knob(params, sustain)),
-            release: (knob(params, release) / 255.0).clamp(0.0, 1.0),
-        };
-
         let lfo = |freq, shape, sync, div, reset, slew| {
-            let hz = if flag(params, sync) {
-                (1.0 / (LFO_SYNC_BEATS[step_of(params, div)] * beat)).min(sr * 0.45)
-            } else {
-                raw::lfo_hz(knob(params, freq)).min(sr * 0.45)
-            };
+            let hz = lfo_rate(params, [freq, sync, div]).min(sr * 0.45);
             LfoPanel {
                 hz,
                 shape: step_of(params, shape),
@@ -3353,8 +3266,8 @@ impl Panel {
             bandpass: flag(params, P_BANDPASS),
             filter_key: raw::level(knob(params, P_FILTER_KEY)),
 
-            e1: envelope(P_E1_DELAY, P_E1_ATTACK, P_E1_DECAY, P_E1_SUSTAIN, P_E1_RELEASE),
-            e2: envelope(P_E2_DELAY, P_E2_ATTACK, P_E2_DECAY, P_E2_SUSTAIN, P_E2_RELEASE),
+            e1: env_knobs(params, ENV1_KNOBS),
+            e2: env_knobs(params, ENV2_KNOBS),
             e1_amount: raw::bipolar(knob(params, P_E1_AMOUNT), 254.0),
             e2_amount: raw::level(knob(params, P_E2_AMOUNT)),
             e1_velocity: flag(params, P_E1_VEL),
@@ -3400,7 +3313,7 @@ impl Panel {
 
             bend_up: step_of(params, P_BEND_UP) as f64,
             bend_down: step_of(params, P_BEND_DOWN) as f64,
-            transpose: (step_of(params, P_TRANSPOSE) as f64 - 2.0) * 12.0,
+            transpose: f64::from(key_shift(params)),
         }
     }
 }
@@ -3432,8 +3345,6 @@ pub const VOICES: usize = 5;
 const MAX_CHORD: usize = 5;
 /// How many keys the keyboard remembers at once.
 const MAX_HELD: usize = 16;
-/// The maximum number of MIDI events sorted in place per block.
-const MAX_EVENTS: usize = 256;
 
 /// The note an oscillator plays from when its keyboard switch is off: "the
 /// oscillator plays at its base frequency setting".
@@ -3484,6 +3395,16 @@ const LFO_MOD_OCTAVES: f64 = 14.472;
 /// program with the filter wide open and the resonance up would be a
 /// different sound on a different audio device.
 const CUTOFF_MAX_HZ: f64 = 18_000.0;
+
+/// Where the cutoff stops at the bottom, however far below the knob's own
+/// 10 Hz the modulation pulls it.
+const CUTOFF_MIN_HZ: f64 = 5.0;
+
+/// The highest the cutoff goes at this sample rate: [`CUTOFF_MAX_HZ`], or
+/// short of Nyquist on a rate too low to reach it.
+fn cutoff_ceiling_hz(sr: f64) -> f64 {
+    (sr * 0.45).min(CUTOFF_MAX_HZ)
+}
 
 /// How far the vintage knob spreads the voices at the top of its travel:
 /// cents of pitch, semitones of cutoff, and a fraction of every envelope
@@ -3944,7 +3865,7 @@ impl Voice {
         let hz = self
             .cutoff_hz
             .get(cutoff_note.to_bits(), || raw::note_hz(cutoff_note))
-            .clamp(5.0, s.cutoff_ceiling_hz);
+            .clamp(CUTOFF_MIN_HZ, s.cutoff_ceiling_hz);
         let resonance = (p.resonance + t[tgt::RESONANCE]).clamp(0.0, 1.0);
         let q = self.filter_q.get(resonance.to_bits(), || resonance_q(resonance));
         let state = (p.state + t[tgt::STATE]).clamp(0.0, 1.0);
@@ -3996,6 +3917,10 @@ pub struct Teo5 {
     fx: FxUnit,
     dc_left: DcBlock,
     dc_right: DcBlock,
+    /// The output capacitor. The blockers above follow the overdrive
+    /// only; this is the one every program leaves through, whose pulse
+    /// widths and filter bias would otherwise reach the mixer as offset.
+    coupling: Coupling,
     /// The mono pass's accumulator, kept between samples so that the three
     /// direct routings can read last sample's amount modulation.
     global: [f64; gtgt::COUNT],
@@ -4047,6 +3972,7 @@ impl Teo5 {
             fx: FxUnit::new(0x0FF1_CE21),
             dc_left: DcBlock::default(),
             dc_right: DcBlock::default(),
+            coupling: Coupling::new(44_100.0),
             global: [0.0; gtgt::COUNT],
             mono_sources: SourceSet::default(),
             held: [0; MAX_HELD],
@@ -4276,6 +4202,7 @@ impl Teo5 {
         self.fx.reset();
         self.dc_left.reset();
         self.dc_right.reset();
+        self.coupling.reset();
         self.global = [0.0; gtgt::COUNT];
     }
 }
@@ -4305,6 +4232,7 @@ impl Plugin for Teo5 {
         self.fx.init(sample_rate);
         self.dc_left.reset();
         self.dc_right.reset();
+        self.coupling = Coupling::new(sample_rate);
         self.global = [0.0; gtgt::COUNT];
     }
 
@@ -4336,39 +4264,26 @@ impl Plugin for Teo5 {
             foot: 0.0,
             expression: 0.0,
             sr,
-            cutoff_ceiling_hz: (sr * 0.45).min(CUTOFF_MAX_HZ),
+            cutoff_ceiling_hz: cutoff_ceiling_hz(sr),
             gate_rate: raw::one_pole(GATE_HZ, sr),
             vintage,
             unison: panel.unison,
             unison_detune: panel.unison_detune,
             global: self.global,
         };
-        let dc = (-TAU * DC_BLOCK_HZ / sr).exp();
+        let dc = DcBlock::coefficient(DC_BLOCK_HZ, sr);
         let ring_track = raw::note_hz(self.last_note) / raw::note_hz(RING_TRACK_NOTE);
         let base_fx = fx_setting(&panel.fx_raw, 0.0, 0.0, 0.0, ring_track);
 
-        // MIDI events, sorted in place without allocating.
-        let mut order = [0usize; MAX_EVENTS];
-        let event_count = midi_events.len().min(MAX_EVENTS);
-        for (i, slot) in order[..event_count].iter_mut().enumerate() {
-            *slot = i;
-        }
-        for i in 1..event_count {
-            let mut j = i;
-            while j > 0
-                && midi_events[order[j]].sample_offset < midi_events[order[j - 1]].sample_offset
-            {
-                order.swap(j, j - 1);
-                j -= 1;
-            }
-        }
+        let mut scratch = [0; crate::midi::MAX_EVENTS];
+        let order = crate::midi::in_order(midi_events, &mut scratch);
         let mut next_event = 0;
 
         let stereo = outputs.len() >= 2;
         let routing = &panel.routing;
 
         for i in 0..buf_len {
-            while next_event < event_count
+            while next_event < order.len()
                 && midi_events[order[next_event]].sample_offset as usize <= i
             {
                 let event = &midi_events[order[next_event]];
@@ -4382,10 +4297,7 @@ impl Plugin for Teo5 {
                     }
                     0x80 => self.note_off(event.data1, &panel),
                     0xD0 => self.pressure = f64::from(event.data1) / 127.0,
-                    0xE0 => {
-                        let raw = i32::from(event.data2) * 128 + i32::from(event.data1);
-                        self.bend = f64::from(raw - 8_192) / 8_192.0;
-                    }
+                    0xE0 => self.bend = crate::midi::pitch_bend(event),
                     0xB0 => match event.data1 {
                         1 => self.wheel = f64::from(event.data2) / 127.0,
                         2 => self.breath = f64::from(event.data2) / 127.0,
@@ -4517,9 +4429,9 @@ impl Plugin for Teo5 {
                 right = r;
             }
 
-            outputs[0][i] = soft_saturate(left as f32 * OUTPUT_TRIM);
+            outputs[0][i] = soft_saturate(self.coupling.tick(0, left as f32 * OUTPUT_TRIM));
             if stereo {
-                outputs[1][i] = soft_saturate(right as f32 * OUTPUT_TRIM);
+                outputs[1][i] = soft_saturate(self.coupling.tick(1, right as f32 * OUTPUT_TRIM));
             }
         }
     }
@@ -4747,9 +4659,12 @@ pub(crate) mod tests {
         assert_eq!(subnormals_held(&flushed), 0);
         assert!(!out.iter().any(|x| x.is_subnormal()));
         // And the sound is the same sound: all flushing changed was already
-        // below the smallest normal number, some 760 dB down.
+        // below the smallest normal number, some 760 dB down — carried on a
+        // little by the output coupling, whose memory is an `f64` and holds
+        // a subnormal input's difference for its time constant, and still
+        // some 690 dB down.
         let worst = reference.iter().zip(&out).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-        assert!(worst < 2.0 * f32::MIN_POSITIVE, "flushing moved the output by {worst}");
+        assert!(worst < 1.0e-34, "flushing moved the output by {worst}");
     }
 
     pub(crate) fn rms(x: &[f32]) -> f64 {
@@ -6369,7 +6284,11 @@ pub(crate) mod tests {
         // already open.
         assert!(rms(&out[..2_048]) > rms(&out) * 0.5, "the gated amplifier ramped up like an envelope");
         let tail = render(&mut s, &[note_off(48, 0)], 20);
-        assert!(rms(&tail[4_096..]) < 1.0e-6, "the gated amplifier did not close with the key");
+        // Closed: what is left is the output coupling letting go of the
+        // offset the gate cut off — one sign, falling — and no wave.
+        let late = &tail[4_096..];
+        let wave = late.windows(2).any(|w| w[1] != 0.0 && (w[1].signum() != w[0].signum() || w[1].abs() > w[0].abs()));
+        assert!(!wave, "the gated amplifier did not close with the key");
     }
 
     #[test]
@@ -7187,13 +7106,6 @@ pub(crate) mod tests {
             let category = program_category(index);
             assert!(category != "-", "program {index} {name:?} has no category");
             counts[CATEGORIES.iter().position(|c| *c == category).unwrap()] += 1;
-            // The bank knob reads as the bank and the category together.
-            let label = program_bank_label(index);
-            assert_eq!(
-                label,
-                format!("{} {category}", BANK_DIGITS[index / PROGRAMS_PER_BANK] as char),
-                "program {index} {name:?} does not read as its bank and category"
-            );
         }
         // The counts the categorized bank has, which is this bank sorted on
         // the same byte.

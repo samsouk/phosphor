@@ -25,14 +25,21 @@ mod tests {
         app.nav.tracks[ti].clips.push(Clip {
             number: 1, width: 4, has_content: true,
             start_tick: 0, length_ticks: BAR,
-            notes: vec![NoteSnapshot { note: 60, velocity: 100, start_tick: 0, duration_ticks: 960, muted: false }],
+            notes: vec![NoteSnapshot::new(60, 100, 0, 960)],
             hidden_notes: Vec::new(),
             controls: Vec::new(),
+            audio: None,
+            loop_ticks: None,
+            link: None,
         });
         app.nav.open_clip_view(ti, 0);
         app.nav.clip_view.piano_roll.grid = GridResolution::Quarter;
         app.nav.clip_view.piano_roll.total_beats = 4;
         app.nav.clip_view.piano_roll.update_column_count();
+        // The lane opens on velocity; these are the controllers' tests, so
+        // it is pointed one along, at the first controller stream, as `]`
+        // would point it.
+        app.nav.clip_view.piano_roll.automation_lane = 1;
         (app, ti)
     }
 
@@ -206,8 +213,8 @@ mod tests {
     fn the_lane_shows_a_recorded_sweep() {
         let (mut app, ti) = app_with_clip();
         app.nav.tracks[ti].clips[0].controls = vec![
-            ClipEvent { tick: 0, status: 0xB0, data1: 1, data2: 30 },
-            ClipEvent { tick: BAR / 2, status: 0xB0, data1: 1, data2: 100 },
+            ClipEvent::new(0, 0xB0, 1, 30),
+            ClipEvent::new(BAR / 2, 0xB0, 1, 100),
         ];
         let stream = app.current_automation_stream().expect("a stream to show");
         assert_eq!(stream.label(), "mod", "the recorded stream was not first");

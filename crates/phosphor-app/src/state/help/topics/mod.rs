@@ -1,0 +1,37 @@
+//! The help topics, one file each.
+
+pub(super) mod navigation;
+pub(super) mod transport;
+pub(super) mod tracks;
+pub(super) mod clips;
+pub(super) mod piano_roll;
+pub(super) mod step_sequencer;
+pub(super) mod chance;
+pub(super) mod fingers;
+pub(super) mod playground;
+pub(super) mod computer_keys;
+pub(super) mod effects;
+pub(super) mod sends;
+pub(super) mod mixer;
+pub(super) mod tonnetz;
+pub(super) mod wingman;
+pub(super) mod lfo;
+pub(super) mod automation;
+pub(super) mod instruments;
+pub(super) mod plugins;
+pub(super) mod controllers;
+pub(super) mod external_synths;
+pub(super) mod presets_sessions;
+pub(super) mod export;
+pub(super) mod audio_tracks;
+pub(super) mod comping;
+pub(super) mod midi_files;
+pub(super) mod tempo_ruler;
+pub(super) mod time_stretch;
+pub(super) mod arranging;
+pub(super) mod chord_track;
+pub(super) mod undo_history;
+pub(super) mod themes;
+pub(super) mod motion;
+pub(super) mod mouse;
+pub(super) mod shortcuts;

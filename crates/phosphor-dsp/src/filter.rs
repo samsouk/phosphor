@@ -26,12 +26,27 @@ impl SvfCoeffs {
     /// `cutoff` and `sr` in Hz; `q` of 0.707 is the flat Butterworth corner.
     #[must_use]
     pub fn new(cutoff: f64, q: f64, sr: f64) -> Self {
-        let g = (PI * cutoff / sr).tan();
-        let k = 1.0 / q;
+        Self::from_g((PI * cutoff / sr).tan(), 1.0 / q)
+    }
+
+    /// From the prewarped corner `g` (`tan(π·cutoff/sr)`) and the damping
+    /// `k` (1/Q) — for a voice that works `g` out at a control rate and
+    /// slides it from sample to sample, which costs a division a sample
+    /// rather than a `tan`.
+    #[must_use]
+    pub fn from_g(g: f64, k: f64) -> Self {
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
         Self { k, a1, a2, a3 }
+    }
+
+    /// The four numbers a section runs on, `[k, a1, a2, a3]`: for a bank
+    /// that keeps many sections side by side in lanes of its own and runs
+    /// them as [`Svf::tick_with`] does.
+    #[must_use]
+    pub(crate) fn terms(self) -> [f64; 4] {
+        [self.k, self.a1, self.a2, self.a3]
     }
 }
 
@@ -78,6 +93,83 @@ impl Svf {
     pub fn highpass(&mut self, x: f64, cutoff: f64, q: f64, sr: f64) -> f64 {
         self.tick(x, cutoff, q, sr).2
     }
+
+    /// One sample through the all-pass the same coefficients make: flat in
+    /// level, and exactly twice the low-pass's phase at every frequency —
+    /// the bilinear transform maps the all-pass's mirrored numerator onto
+    /// the low-pass's zeros at Nyquist. So one all-pass section lines a dry
+    /// signal up with two identical low-pass sections.
+    #[inline]
+    pub fn allpass_with(&mut self, x: f64, c: SvfCoeffs) -> f64 {
+        let (low, band, high) = self.tick_with(x, c);
+        low - c.k * band + high
+    }
+
+    /// Zero whichever half of the memory has decayed below `floor`.
+    ///
+    /// For an effect that runs on silence: a section left ringing down
+    /// reaches subnormal numbers, which are slow on some processors, and
+    /// zero is both exact and fast. Called every so often, not per sample.
+    pub fn flush_below(&mut self, floor: f64) {
+        if self.ic1eq.abs() < floor {
+            self.ic1eq = 0.0;
+        }
+        if self.ic2eq.abs() < floor {
+            self.ic2eq = 0.0;
+        }
+    }
+}
+
+/// One pole: the gentlest low-pass, and the high-pass that is its input
+/// less its output.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnePole {
+    state: f64,
+}
+
+impl OnePole {
+    /// The coefficient for a corner at `hz`, exact at any rate (the pole
+    /// at `exp(−2π·hz/sr)`).
+    #[must_use]
+    pub fn coefficient(hz: f64, sr: f64) -> f64 {
+        1.0 - (-std::f64::consts::TAU * hz / sr).exp()
+    }
+
+    #[inline]
+    pub fn low(&mut self, x: f64, a: f64) -> f64 {
+        self.state += a * (x - self.state);
+        self.state
+    }
+
+    #[inline]
+    pub fn high(&mut self, x: f64, a: f64) -> f64 {
+        x - self.low(x, a)
+    }
+
+    /// The trapezoidal (topology-preserving) low-pass, for a corner that is
+    /// the specification: its −3 dB point lands exactly on the corner at
+    /// every rate, and it has a zero at Nyquist, where the impulse-invariant
+    /// [`OnePole::low`] has none. `gain` is `g / (1 + g)` for the prewarped
+    /// corner `g`, as [`crate::fx::reverb::tpt_gain`] works it out.
+    #[inline]
+    pub fn low_trapezoid(&mut self, x: f64, gain: f64) -> f64 {
+        let v = (x - self.state) * gain;
+        let low = v + self.state;
+        self.state = low + v;
+        low
+    }
+
+    /// Zero the memory once it has decayed below `floor`, rather than let
+    /// it fall into subnormal numbers. Called now and then, not per sample.
+    pub fn flush_below(&mut self, floor: f64) {
+        if self.state.abs() < floor {
+            self.state = 0.0;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = 0.0;
+    }
 }
 
 #[cfg(test)]
@@ -85,6 +177,27 @@ mod tests {
     use super::*;
 
     const SR: f64 = 48_000.0;
+
+    /// A one-pole is 3 dB down at its corner, and its low and high parts
+    /// add back up to the input.
+    #[test]
+    fn a_one_pole_corners_where_it_is_told() {
+        let a = OnePole::coefficient(1_000.0, SR);
+        let (mut low, mut split) = (OnePole::default(), OnePole::default());
+        let n = (SR * 0.5) as usize;
+        let mut peak = 0.0f64;
+        for i in 0..n {
+            let x = (std::f64::consts::TAU * 1_000.0 * i as f64 / SR).sin();
+            let y = low.low(x, a);
+            if i > n / 2 {
+                peak = peak.max(y.abs());
+            }
+            let mut copy = split;
+            assert!((copy.low(x, a) + split.high(x, a) - x).abs() < 1.0e-12);
+        }
+        // The sampled pole's corner sits a hair off the analogue's.
+        assert!((peak - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.01, "{peak}");
+    }
 
     /// Steady-state peak of a sine at `hz` through one output.
     fn gain_at(hz: f64, pick: fn((f64, f64, f64)) -> f64) -> f64 {

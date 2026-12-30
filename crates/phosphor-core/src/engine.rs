@@ -21,6 +21,11 @@ pub struct VuLevels {
     /// Peak level (0.0..1.0) — decays over time.
     pub peak_l: AtomicU32,
     pub peak_r: AtomicU32,
+    /// Set when a block's peak reached full scale, until the UI takes it.
+    /// The level above has already started falling by the time a frame is
+    /// drawn, so a clip read off it would be missed or late; this is the
+    /// clip light's own latch, one relaxed store on the audio side.
+    over: AtomicBool,
 }
 
 impl Default for VuLevels {
@@ -32,7 +37,14 @@ impl VuLevels {
         Self {
             peak_l: AtomicU32::new(0),
             peak_r: AtomicU32::new(0),
+            over: AtomicBool::new(false),
         }
+    }
+
+    /// Whether a peak has reached full scale since the last time this was
+    /// asked — and clear it, so each clip is told once.
+    pub fn take_over(&self) -> bool {
+        self.over.swap(false, Ordering::Relaxed)
     }
 
     pub fn set(&self, l: f32, r: f32) {
@@ -46,6 +58,46 @@ impl VuLevels {
             f32::from_bits(self.peak_r.load(Ordering::Relaxed)),
         )
     }
+
+    /// One block's peaks onto the meter: a louder peak is taken at once, a
+    /// quieter one lets the meter fall by `release` (see [`vu_release`]).
+    ///
+    /// The comparison is `>=` rather than `>`: a steady signal produces the
+    /// same peak every block, and a strict `>` took the fall on every one of
+    /// them, so the meter flickered on a tone that was not moving. Holding
+    /// on equality never reads high — it only holds a level the signal is
+    /// still producing.
+    pub fn publish(&self, peak_l: f32, peak_r: f32, release: f32) {
+        if peak_l >= 1.0 || peak_r >= 1.0 {
+            self.over.store(true, Ordering::Relaxed);
+        }
+        let (old_l, old_r) = self.get();
+        self.set(
+            if peak_l >= old_l { peak_l } else { old_l * release },
+            if peak_r >= old_r { peak_r } else { old_r * release },
+        );
+    }
+}
+
+/// How fast a meter falls once the signal drops, in dB a second.
+///
+/// The fall used to be a fixed 0.85 a block — about 60 ms per 10 dB at the
+/// usual block size, and faster still at a small one. The track meters are
+/// three cells of 10 dB, drawn about 30 times a second, so a drum hit lit a
+/// cell for a frame or two and the meter sat dark most of the time it was
+/// playing. Twenty decibels a second is a peak meter's usual fall (IEC
+/// 60268-10's is 20 dB in 1.5 to 2.8 s, a DAW channel's a little quicker):
+/// a hit holds a cell for half a second, so a groove reads as a level.
+const VU_RELEASE_DB_PER_SEC: f32 = 20.0;
+
+/// The factor a meter falls by over a block of `frames` at `sample_rate`:
+/// a time, not a count of blocks, so it falls at the same speed whatever
+/// the device's block size. One `powf`, worked out once a block for all
+/// the strips' meters (and once more per audio track for its input meter,
+/// which is filled in that track's own job).
+#[must_use]
+pub fn vu_release(frames: usize, sample_rate: f32) -> f32 {
+    10f32.powf(-VU_RELEASE_DB_PER_SEC * frames as f32 / (20.0 * sample_rate.max(1.0)))
 }
 
 /// The core audio engine. Lives on the audio thread.
@@ -128,6 +180,21 @@ pub struct EngineAudio {
     overruns: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// Whether this thread has asked to run as real-time audio yet.
     promoted: bool,
+    /// The interface's input, when there is one — see [`crate::audio_input`].
+    input: Option<crate::audio_input::InputReceiver>,
+    /// Where the input arrives from once it is opened. The input is opened
+    /// only when something needs it — opening one is what makes macOS ask
+    /// for the microphone, and a player who never records should never be
+    /// asked — by which time this side is already on the audio thread.
+    input_handoff: Option<crossbeam_channel::Receiver<crate::audio_input::InputReceiver>>,
+    /// How long until the block being rendered is heard, as the device
+    /// last said. What the input's round trip is measured against.
+    heard_in: std::time::Duration,
+    /// Each block is timed against a device's deadline. Off while the
+    /// silent clock drives: it renders a late block straight away rather
+    /// than stretching time, and counts the time it does lose itself — see
+    /// [`crate::silent_clock`].
+    timed: bool,
 }
 
 impl EngineAudio {
@@ -153,6 +220,10 @@ impl EngineAudio {
             mixer: None,
             overruns: None,
             promoted: false,
+            input: None,
+            input_handoff: None,
+            heard_in: std::time::Duration::ZERO,
+            timed: true,
         };
         s.synth.init(config.sample_rate as f64, buf_size);
         s
@@ -209,12 +280,51 @@ impl EngineAudio {
             mixer: Some(mixer),
             overruns: None,
             promoted: false,
+            input: None,
+            input_handoff: None,
+            heard_in: std::time::Duration::ZERO,
+            timed: true,
         }
+    }
+
+    /// Where the interface's input will arrive from, whenever it is opened:
+    /// the callback takes it from `handoff` — once, a pointer moved off a
+    /// bounded channel that never allocates — and from then on takes a
+    /// block of it each time it renders one.
+    pub fn take_input_from(&mut self, handoff: crossbeam_channel::Receiver<crate::audio_input::InputReceiver>) {
+        self.input_handoff = Some(handoff);
+    }
+
+    /// How long until the block about to be rendered is heard — the
+    /// device's word, from its callback, just before `process`.
+    pub fn set_heard_in(&mut self, heard_in: std::time::Duration) {
+        self.heard_in = heard_in;
     }
 
     /// Give the callback the shared overrun counter to report into.
     pub fn wire_overruns(&mut self, counter: Arc<std::sync::atomic::AtomicU32>) {
         self.overruns = Some(counter);
+    }
+
+    /// The counter [`Self::wire_overruns`] gave, for a driver that keeps
+    /// its own time to report into.
+    pub(crate) fn overrun_counter(&self) -> Option<Arc<std::sync::atomic::AtomicU32>> {
+        self.overruns.clone()
+    }
+
+    /// Whether the next block is timed against a device's deadline.
+    pub(crate) fn set_timed(&mut self, timed: bool) {
+        self.timed = timed;
+    }
+
+    /// The cue of the block [`EngineAudio::process`] just rendered, into
+    /// `out` (interleaved stereo, the block's length): the playground's
+    /// pre-fader listen, or silence. See [`crate::cue`].
+    pub fn cue_into(&self, out: &mut [f32]) {
+        match self.mixer.as_ref() {
+            Some(mixer) => mixer.cue_into(out),
+            None => out.fill(0.0),
+        }
     }
 
     /// Drain and discard any pending MIDI events. Call before starting
@@ -256,11 +366,14 @@ impl EngineAudio {
         // Check panic flag — kill all sound immediately
         if self.panic_flag.swap(false, Ordering::Relaxed) {
             self.synth.reset();
-            if let Some(ref mut mixer) = self.mixer {
-                mixer.reset_all();
+            // A playground still playing is the song stopping under it:
+            // the mixer spares the decks, and the block renders on rather
+            // than dropping out from under them.
+            let spared = self.mixer.as_mut().is_some_and(Mixer::panic);
+            if !spared {
+                output.fill(0.0);
+                return;
             }
-            output.fill(0.0);
-            return;
         }
 
         let num_frames = output.len() / self.channels as usize;
@@ -280,10 +393,24 @@ impl EngineAudio {
             // [`EngineShared::overruns`]. `Instant::now` is a clock read,
             // safe on this thread.
             let started = std::time::Instant::now();
+            // A newer input — the first, or another device chosen — takes
+            // the old one's place, which goes back to be dropped off this
+            // thread. One try on a channel that never allocates.
+            if let Some(fresh) = self.input_handoff.as_ref().and_then(|h| h.try_recv().ok()) {
+                mixer.set_input_width(fresh.width());
+                if let Some(old) = self.input.replace(fresh) {
+                    mixer.retire_input(old);
+                }
+            }
+            if let Some(input) = self.input.as_mut() {
+                input.pop_block(mixer.input_block(num_frames), self.heard_in);
+            }
+            mixer.set_heard_in(self.heard_in);
             mixer.process(output, &self.midi_scratch, transport);
-            // Advance transport after processing (so playback reads the pre-advance position)
-            transport.advance(num_frames as u32, self.sample_rate);
-            if let Some(overruns) = &self.overruns {
+            // Advance transport after processing (so playback reads the
+            // pre-advance position), through the song's tempo map.
+            transport.advance_on(num_frames as u32, self.sample_rate, mixer.tempo_map());
+            if let Some(overruns) = self.overruns.as_ref().filter(|_| self.timed) {
                 let budget_us =
                     (num_frames as u64 * 1_000_000) / u64::from(self.sample_rate.max(1));
                 if started.elapsed().as_micros() as u64 > budget_us {
@@ -336,16 +463,7 @@ impl EngineAudio {
             }
         }
 
-        // Smooth VU: fast attack, slow decay. `>=` holds the level on a
-        // steady signal; a strict `>` decayed on equality too, so a tone that
-        // was not moving made the meter alternate between its peak and 85% of
-        // it every callback. See `mixer::publish_vu`, which had the same
-        // character wrong.
-        let (old_l, old_r) = self.vu_levels.get();
-        let decay = 0.85f32; // ~60ms decay at 44.1k/64
-        let new_l = if peak_l >= old_l { peak_l } else { old_l * decay };
-        let new_r = if peak_r >= old_r { peak_r } else { old_r * decay };
-        self.vu_levels.set(new_l, new_r);
+        self.vu_levels.publish(peak_l, peak_r, vu_release(num_frames, self.sample_rate as f32));
 
         // Advance transport
         transport.advance(num_frames as u32, self.sample_rate);

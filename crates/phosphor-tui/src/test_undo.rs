@@ -26,14 +26,14 @@ mod tests {
     fn add_synth_track(app: &mut App) -> usize {
         app.nav.instrument_modal.open = true;
         app.nav.instrument_modal.cursor = 0;
-        let instrument = app.nav.instrument_modal.selected();
+        let instrument = app.nav.instrument_modal.selected_instrument().unwrap();
         app.nav.instrument_modal.open = false;
         app.create_instrument_track(instrument);
         app.nav.track_cursor
     }
 
     fn note(pitch: u8, start_tick: i64) -> NoteSnapshot {
-        NoteSnapshot { note: pitch, velocity: 100, start_tick, duration_ticks: 384, muted: false }
+        NoteSnapshot::new(pitch, 100, start_tick, 384)
     }
 
     /// One committed pass, as the audio thread reports it.
@@ -46,6 +46,7 @@ mod tests {
             event_count: notes.len() * 2,
             notes,
             controls: Vec::new(),
+            played: true,
         }
     }
 
@@ -185,6 +186,9 @@ mod tests {
             notes: vec![note(48, 0)],
             hidden_notes: Vec::new(),
             controls: Vec::new(),
+            audio: None,
+            loop_ticks: None,
+            link: None,
         });
         app.nav.commit_undo(before, "draw note");
         assert!(app.nav.undo_stack.can_undo());
@@ -311,7 +315,7 @@ mod tests {
         assert_eq!(app.nav.tracks[ti].fx_chain.len(), 1, "redo did not restore the effect");
         let commands = app.drain_mixer_commands();
         assert!(
-            commands.iter().any(|c| matches!(c, MixerCommand::AddFx { .. })),
+            commands.iter().any(|c| matches!(c, MixerCommand::InstallFx { .. })),
             "redo never told the audio thread"
         );
     }
@@ -392,7 +396,7 @@ mod tests {
         assert!(
             !commands.iter().any(|c| matches!(
                 c,
-                MixerCommand::AddFx { .. } | MixerCommand::RemoveFx { .. }
+                MixerCommand::AddFx { .. } | MixerCommand::InstallFx { .. } | MixerCommand::RemoveFx { .. }
             )),
             "undoing a knob rebuilt the chain"
         );
@@ -556,7 +560,7 @@ mod tests {
         assert_eq!(app.nav.tracks[ti].instrument_type, Some(InstrumentType::Juno60));
         let commands = app.drain_mixer_commands();
         assert!(
-            commands.iter().any(|c| matches!(c, MixerCommand::SetInstrument { .. })),
+            commands.iter().any(|c| matches!(c, MixerCommand::InstallInstrument { .. })),
             "the swap never reached the plugin slot"
         );
 
@@ -578,7 +582,7 @@ mod tests {
         assert_eq!(lanes_after, lanes_before, "the lanes did not come back");
         let commands = app.drain_mixer_commands();
         assert!(
-            commands.iter().any(|c| matches!(c, MixerCommand::SetInstrument { .. })),
+            commands.iter().any(|c| matches!(c, MixerCommand::InstallInstrument { .. })),
             "undo never rebuilt the plugin slot"
         );
 
@@ -722,8 +726,8 @@ mod tests {
         let mut app = app();
         let start = app.nav.loop_editor.end;
 
-        app.edit_loop_range(|l| l.move_end_left());
-        app.edit_loop_range(|l| l.move_end_left());
+        app.edit_loop_range(|l, m| l.move_end_left(m));
+        app.edit_loop_range(|l, m| l.move_end_left(m));
         assert_ne!(app.nav.loop_editor.end, start);
 
         // The player switches the loop on after the edit.
@@ -761,7 +765,7 @@ mod tests {
 
         app.nav.instrument_modal.open = true;
         app.nav.instrument_modal.cursor = 0;
-        let instrument = app.nav.instrument_modal.selected();
+        let instrument = app.nav.instrument_modal.selected_instrument().unwrap();
         app.nav.instrument_modal.open = false;
         app.create_instrument_track_undoable(instrument);
         assert_eq!(app.nav.tracks.len(), strips + 1);

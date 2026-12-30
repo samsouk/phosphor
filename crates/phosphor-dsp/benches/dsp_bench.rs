@@ -10,7 +10,7 @@ use phosphor_dsp::fx::tape::{
 use phosphor_dsp::fx::compressor::{
     Compressor, Sense, PARAM_RATIO, PARAM_SC_HPF_HZ, PARAM_SENSE, PARAM_THRESHOLD_DB,
 };
-use phosphor_dsp::{jupiter, prophet6, teo5};
+use phosphor_dsp::{cs80, jupiter, organ, prophet6, teo5};
 use phosphor_plugin::{MidiEvent, Plugin};
 
 fn bench_sine_64(c: &mut Criterion) {
@@ -119,6 +119,250 @@ fn bench_teo5_chord(c: &mut Criterion) {
             synth.process(&[], &mut outs, if first { &events } else { &[] });
             first = false;
         });
+    });
+}
+
+/// The organ, one 128-frame block at 48 kHz (2.667 ms of sound): a held
+/// eight-note chord on the default registration, the Leslie turning. Its
+/// cost does not depend on the keys held — every wheel turns, and each
+/// manual is one sum over the wheels — so this is also what one key costs.
+fn bench_b3_chord(c: &mut Criterion) {
+    let mut organ = organ::B3Organ::new();
+    organ.init(48_000.0, 128);
+    let mut left = vec![0.0f32; 128];
+    let mut right = vec![0.0f32; 128];
+    let events: Vec<MidiEvent> = [36u8, 43, 48, 52, 55, 59, 62, 67]
+        .iter()
+        .map(|&note| MidiEvent { sample_offset: 0, status: 0x90, data1: note, data2: 100 })
+        .collect();
+    let mut first = true;
+    c.bench_function("organ_b3_chord_128_samples", |b| {
+        b.iter(|| {
+            let mut outs: [&mut [f32]; 2] = [&mut left, &mut right];
+            organ.process(&[], &mut outs, if first { &events } else { &[] });
+            first = false;
+        });
+    });
+}
+
+/// The CS-80, one 128-frame block at 48 kHz: all eight voices held on the
+/// default patch (BRASS 1 / 2), both channels sounding, so all sixteen
+/// channel voices run, with the chorus on and every key pressed.
+fn bench_cs80_chord(c: &mut Criterion) {
+    let mut synth = cs80::Cs80::new();
+    synth.init(48_000.0, 128);
+    synth.set_parameter(cs80::P_CHORUS, 0.5);
+    let mut left = vec![0.0f32; 128];
+    let mut right = vec![0.0f32; 128];
+    let mut events: Vec<MidiEvent> = [36u8, 43, 48, 52, 55, 59, 62, 67]
+        .iter()
+        .map(|&note| MidiEvent { sample_offset: 0, status: 0x90, data1: note, data2: 100 })
+        .collect();
+    events.push(MidiEvent { sample_offset: 0, status: 0xD0, data1: 90, data2: 0 });
+    let mut first = true;
+    c.bench_function("cs80_eight_voices_128_samples", |b| {
+        b.iter(|| {
+            let mut outs: [&mut [f32]; 2] = [&mut left, &mut right];
+            synth.process(&[], &mut outs, if first { &events } else { &[] });
+            first = false;
+        });
+    });
+}
+
+/// The organ's worst case, as the build plan sets it: both manuals and the
+/// pedals all held, a glissando running over all three (every block a key
+/// struck and let go on each, with the click at its deepest, so the click's
+/// pool is always busy), the drive on and the Leslie forever between slow
+/// and fast.
+fn bench_b3_glissando(c: &mut Criterion) {
+    let mut organ = organ::B3Organ::new();
+    organ.init(48_000.0, 128);
+    for (control, value) in [(organ::P_KEYS, 0.5), (organ::P_CLICK, 1.0), (organ::P_DRIVE, 0.5), (organ::P_PEDAL_16, 1.0)] {
+        organ.set_parameter(control, value);
+    }
+    let mut left = vec![0.0f32; 128];
+    let mut right = vec![0.0f32; 128];
+    let mut held: Vec<MidiEvent> = Vec::new();
+    for (channel, notes) in [(0u8, 36u8..=96), (1, 36..=96), (2, 24..=48)] {
+        held.extend(notes.map(|note| MidiEvent { sample_offset: 0, status: 0x90 | channel, data1: note, data2: 100 }));
+    }
+    let mut outs: [&mut [f32]; 2] = [&mut left, &mut right];
+    organ.process(&[], &mut outs, &held);
+    let mut step = 0usize;
+    c.bench_function("organ_b3_glissando_128_samples", |b| {
+        b.iter(|| {
+            step += 1;
+            if step.is_multiple_of(200) {
+                let fast = (step / 200).is_multiple_of(2);
+                organ.set_parameter(organ::P_LESLIE, if fast { 0.9 } else { 0.5 });
+            }
+            let note = 36 + (step % 61) as u8;
+            let events: Vec<MidiEvent> = (0..3u8)
+                .flat_map(|channel| {
+                    [
+                        MidiEvent { sample_offset: 0, status: 0x80 | channel, data1: note, data2: 0 },
+                        MidiEvent { sample_offset: 64, status: 0x90 | channel, data1: note, data2: 127 },
+                    ]
+                })
+                .collect();
+            let mut outs: [&mut [f32]; 2] = [&mut left, &mut right];
+            organ.process(&[], &mut outs, &events);
+        });
+    });
+}
+
+/// The wavetable read alone: 128 oscillators (eight notes of sixteen
+/// unison voices) for one 128-frame block, every one between two frames,
+/// and with `fading` every one in a level's fade band — the worst case,
+/// sixteen loads a read; without it, eight. Divide by 16 384 for one
+/// unison voice's sample.
+fn bench_wavetable_read(c: &mut Criterion, fading: bool, name: &str) {
+    use phosphor_dsp::wavetable::table::{factory, read};
+    let table = factory::table(1);
+    let limit = read::partial_limit(48_000.0);
+    // 320 Hz sits in no fade at 48 kHz; 850 Hz is deep in one.
+    let hz = if fading { 850.0 } else { 320.0 };
+    let band = read::Band::for_pitch(hz, limit);
+    assert_eq!(band.upper > 0.0, fading, "the bench's note is not where it says: {band:?}");
+    let lanes = read::Lanes::new(&table, band);
+    let frames = read::Frames::at(&table, 0.37);
+    let mut phases: Vec<u32> = (0..128u32).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
+    let steps: Vec<u32> = (0..128).map(|i| ((hz * (1.0 + 0.001 * f64::from(i))) / 48_000.0 * 4_294_967_296.0) as u32).collect();
+    let mut out = vec![0.0f32; 128];
+    c.bench_function(name, |b| {
+        b.iter(|| {
+            for sample in &mut out {
+                let mut sum = 0.0;
+                for (phase, step) in phases.iter_mut().zip(&steps) {
+                    sum += read::read(&table, &lanes, frames, *phase);
+                    *phase = phase.wrapping_add(*step);
+                }
+                *sample = sum;
+            }
+            criterion::black_box(&out);
+        });
+    });
+}
+
+fn bench_wavetable_read_plain(c: &mut Criterion) {
+    bench_wavetable_read(c, false, "wavetable_read_128_oscillators_128_samples");
+}
+
+fn bench_wavetable_read_fading(c: &mut Criterion) {
+    bench_wavetable_read(c, true, "wavetable_read_128_oscillators_fading_128_samples");
+}
+
+/// The wavetable synth, one 128-frame block at 48 kHz (2.667 ms) with
+/// `notes` held, its panel set by `panel` (index, knob).
+fn bench_wavetable_synth(c: &mut Criterion, name: &str, notes: usize, panel: &[(usize, f32)]) {
+    use phosphor_dsp::wavetable::{panel as p, WavetableSynth};
+    let mut synth = WavetableSynth::new();
+    synth.init(48_000.0, 128);
+    synth.set_parameter(p::P_POLY, 1.0);
+    for &(index, value) in panel {
+        synth.set_parameter(index, value);
+    }
+    synth.deliver_factory_tables();
+    let events: Vec<MidiEvent> =
+        (0..notes).map(|i| MidiEvent { sample_offset: 0, status: 0x90, data1: 36 + 5 * i as u8, data2: 100 }).collect();
+    let mut left = vec![0.0f32; 128];
+    let mut right = vec![0.0f32; 128];
+    let mut outs: [&mut [f32]; 2] = [&mut left, &mut right];
+    synth.process(&[], &mut outs, &events);
+    c.bench_function(name, |b| {
+        b.iter(|| {
+            let mut outs: [&mut [f32]; 2] = [&mut left, &mut right];
+            synth.process(&[], &mut outs, &[]);
+        });
+    });
+}
+
+/// The Init patch, eight notes: one oscillator, one voice of unison, the
+/// filter open.
+fn bench_wavetable_init(c: &mut Criterion) {
+    bench_wavetable_synth(c, "wavetable_init_8_notes_128_samples", 8, &[]);
+}
+
+/// A typical patch, eight notes: four voices of unison between two frames,
+/// the sub, a four-pole filter moved by an envelope.
+fn bench_wavetable_typical(c: &mut Criterion) {
+    use phosphor_dsp::wavetable::matrix::{destination_knob, Source, SOURCE_COUNT};
+    use phosphor_dsp::wavetable::panel::*;
+    // A selector's knob is the middle of its position: four voices of
+    // sixteen, the second filter type (lp 24).
+    let panel = [
+        (osc_param(0, osc::UNISON), 3.5 / UNISON_MAX as f32),
+        (osc_param(0, osc::POS), 0.4),
+        (P_SUB_ON, 1.0),
+        (filter_param(0, filt::TYPE), 1.5 / FILTER_TYPES as f32),
+        (filter_param(0, filt::CUTOFF), 0.5),
+        (slot_param(0, slot::SOURCE), (Source::Env2 as usize as f32 + 0.5) / SOURCE_COUNT as f32),
+        (slot_param(0, slot::DEST), destination_knob(filter_param(0, filt::CUTOFF))),
+        (slot_param(0, slot::AMOUNT), 0.8),
+    ];
+    bench_wavetable_synth(c, "wavetable_typical_8_notes_128_samples", 8, &panel);
+}
+
+/// The heaviest the panel goes: sixteen notes of sixteen voices of unison,
+/// the sub and the noise on, a four-pole filter, the drive on, the position
+/// moving.
+fn bench_wavetable_heavy(c: &mut Criterion) {
+    use phosphor_dsp::wavetable::matrix::{destination_knob, Source, SOURCE_COUNT};
+    use phosphor_dsp::wavetable::panel::*;
+    let panel = [
+        (osc_param(0, osc::UNISON), 1.0),
+        (osc_param(0, osc::DETUNE), 0.6),
+        (osc_param(0, osc::POS), 0.4),
+        (P_SUB_ON, 1.0),
+        (P_NOISE_ON, 1.0),
+        (filter_param(0, filt::TYPE), 1.5 / FILTER_TYPES as f32),
+        (filter_param(0, filt::DRIVE), 0.5),
+        (slot_param(0, slot::SOURCE), (Source::Lfo1 as usize as f32 + 0.5) / SOURCE_COUNT as f32),
+        (slot_param(0, slot::DEST), destination_knob(osc_param(0, osc::POS))),
+        (slot_param(0, slot::AMOUNT), 0.8),
+    ];
+    bench_wavetable_synth(c, "wavetable_heavy_16_notes_128_samples", 16, &panel);
+}
+
+/// Building a 64-frame table from cycles of points — what an import, an
+/// edit or a factory table costs, on the interface thread.
+/// What the warps cost, eight notes: both oscillators at four voices of
+/// unison, A synced and B taking FM from A, both oversampled (as `auto`
+/// has every warp), a comb beside a four-pole filter.
+fn bench_wavetable_warped(c: &mut Criterion) {
+    use phosphor_dsp::wavetable::panel::*;
+    use phosphor_dsp::wavetable::warp::Warp;
+    let warp = |w: Warp| (Warp::ALL.iter().position(|&x| x == w).unwrap() as f32 + 0.5) / WARPS as f32;
+    let mut panel = vec![(P_FILTER_MODE, 1.5 / FILTER_MODES as f32)];
+    for (o, w) in [Warp::Sync, Warp::Fm].into_iter().enumerate() {
+        panel.extend([
+            (osc_param(o, osc::ON), 1.0),
+            (osc_param(o, osc::UNISON), 3.5 / UNISON_MAX as f32),
+            (osc_param(o, osc::WARP), warp(w)),
+            (osc_param(o, osc::WARP_AMOUNT), 0.55),
+            (osc_param(o, osc::ROUTE), (o as f32 + 0.5) / ROUTES as f32),
+        ]);
+    }
+    panel.extend([
+        (filter_param(0, filt::TYPE), 1.5 / FILTER_TYPES as f32),
+        (filter_param(1, filt::ON), 1.0),
+        (filter_param(1, filt::TYPE), 9.5 / FILTER_TYPES as f32),
+        (filter_param(1, filt::RES), 0.7),
+    ]);
+    bench_wavetable_synth(c, "wavetable_warped_8_notes_128_samples", 8, &panel);
+}
+
+fn bench_wavetable_build(c: &mut Criterion) {
+    use phosphor_dsp::wavetable::table::build;
+    let len = phosphor_plugin::wavetable::FRAME;
+    let points: Vec<f64> = (0..64 * len)
+        .map(|i| {
+            let (frame, phase) = ((i / len) as f64, (i % len) as f64 / len as f64);
+            (std::f64::consts::TAU * phase).sin() + (frame / 64.0) * (2.0 * phase - 1.0)
+        })
+        .collect();
+    c.bench_function("wavetable_build_64_frames", |b| {
+        b.iter(|| criterion::black_box(build::from_cycles("bench", &points, len, true)));
     });
 }
 
@@ -352,6 +596,16 @@ criterion_group!(
     bench_prophet6_chord,
     bench_teo5_chord,
     bench_jupiter_chord,
+    bench_b3_chord,
+    bench_b3_glissando,
+    bench_cs80_chord,
+    bench_wavetable_read_plain,
+    bench_wavetable_read_fading,
+    bench_wavetable_build,
+    bench_wavetable_init,
+    bench_wavetable_typical,
+    bench_wavetable_heavy,
+    bench_wavetable_warped,
     bench_sine_64,
     bench_saw_64,
     bench_square_64,

@@ -46,8 +46,20 @@ mod tests {
         app.create_instrument_track(instrument);
     }
 
+    /// Each test's folder name, taken once: two tests that asked for the
+    /// same name would share a folder and, running side by side, wipe each
+    /// other's files — so a second ask fails at once, every run, rather
+    /// than now and then.
+    fn claim(name: &str) {
+        static TAKEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!taken.iter().any(|t| t == name), "two tests share the folder name {name:?}");
+        taken.push(name.to_string());
+    }
+
     /// A directory of this test's own, so two of them cannot race on a file.
     fn scratch(name: &str) -> std::path::PathBuf {
+        claim(name);
         let dir = std::env::temp_dir()
             .join(format!("phosphor-session-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -68,6 +80,35 @@ mod tests {
 
     /// The obvious case, and the one nobody thought needed a test: choose a
     /// kit, save, reopen, and the same kit is loaded.
+    /// The master's and the sends' mutes belong to the song. Muting the
+    /// master in one song and opening another used to leave the second one
+    /// silent: the mute was never saved, so the load never set it.
+    #[test]
+    fn opening_a_song_sets_the_master_and_send_mutes_it_was_saved_with() {
+        use phosphor_core::project::TrackKind;
+        let muted_of = |app: &App, kind: TrackKind| {
+            app.nav.tracks.iter().find(|t| t.kind == kind).map(|t| t.muted).unwrap()
+        };
+        let mut app = app();
+        add_track(&mut app, InstrumentType::Synth);
+        let heard = scratch("heard-master");
+        app.do_save(heard.to_str().unwrap());
+
+        for kind in [TrackKind::Master, TrackKind::Return(phosphor_core::fx::ReturnSlot::at(1))] {
+            app.nav.tracks.iter_mut().find(|t| t.kind == kind).unwrap().muted = true;
+        }
+        let muted = scratch("muted-master");
+        app.do_save(muted.to_str().unwrap());
+
+        app.do_load(heard.to_str().unwrap());
+        assert!(!muted_of(&app, TrackKind::Master), "a song saved heard opened with the last song's muted master");
+        assert!(!muted_of(&app, TrackKind::Return(phosphor_core::fx::ReturnSlot::at(1))));
+        app.do_load(muted.to_str().unwrap());
+        assert!(muted_of(&app, TrackKind::Master), "the master's mute was not kept with the song");
+        assert!(muted_of(&app, TrackKind::Return(phosphor_core::fx::ReturnSlot::at(1))));
+        assert!(!muted_of(&app, TrackKind::Return(phosphor_core::fx::ReturnSlot::at(0))));
+    }
+
     #[test]
     fn a_drum_kit_survives_a_save_and_load() {
         let path = scratch("kit");
@@ -131,9 +172,10 @@ mod tests {
     /// The regression, played out: a session written when the rack held ten
     /// kits, opened by a build that holds fifteen.
     ///
-    /// The stored fraction for the 909 was 0.15, which against fifteen kits
-    /// reads as the 707 — that is the defect, and it is asserted here so that
-    /// the test fails if the loader ever goes back to trusting the fraction.
+    /// The stored fraction for the 909 was 0.15, which against the kits there
+    /// are now reads as another kit — that is the defect, and it is asserted
+    /// here so that the test fails if the loader ever goes back to trusting
+    /// the fraction.
     /// The stored *position* is 1, and 1 is still the 909.
     #[test]
     fn a_kit_chosen_before_the_bank_grew_still_names_that_kit() {
@@ -151,11 +193,11 @@ mod tests {
         file.tracks[0].discrete = vec![SessionSelector { param: drum_rack::P_KIT, index: 1 }];
         std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
 
-        // The fraction on its own is the 707 now. This is the bug.
-        assert_eq!(
+        // The fraction on its own is another kit now. This is the bug.
+        assert_ne!(
             drum_rack::discrete_label(drum_rack::P_KIT, stale_fraction),
-            Some("707"),
-            "the fifteen-kit rack no longer reads a ten-kit fraction as the 707, \
+            Some("909"),
+            "the rack still reads a ten-kit fraction as the 909, \
              so this test is no longer testing anything"
         );
 
@@ -250,6 +292,7 @@ mod tests {
     /// A folder for a picker to open on, with nothing of anybody else's in
     /// it.
     fn projects(name: &str) -> std::path::PathBuf {
+        claim(name);
         let dir = std::env::temp_dir()
             .join(format!("phosphor-picker-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -373,7 +416,7 @@ mod tests {
     /// derail this is not even in the list.
     #[test]
     fn saving_over_the_open_session_is_one_key() {
-        let dir = projects("overwrite");
+        let dir = projects("own-session");
         let mut app = saved_into(&dir, "918");
         let session = dir.join("918.phos");
         assert_eq!(app.session_path.as_deref(), Some(session.as_path()));
@@ -682,43 +725,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Space+X exports the song's clips as a MIDI file: to `untitled.mid`
-    /// in the sessions folder before the song has a name, and beside the
-    /// session, named after it, once it has one.
-    #[test]
-    fn space_x_exports_the_clips_as_a_midi_file() {
-        use phosphor_core::clip::NoteSnapshot;
-        let dir = projects("midiexport");
-        let mut app = ready_to_save(&dir, InstrumentType::Synth);
-        let ti = app.nav.track_cursor;
-        app.nav.tracks[ti].clips.push(Clip {
-            number: 1, width: 4, has_content: true,
-            start_tick: 3840, length_ticks: 3840,
-            notes: vec![NoteSnapshot { note: 62, velocity: 99, start_tick: 0, duration_ticks: 960, muted: false }],
-            hidden_notes: Vec::new(),
-            controls: Vec::new(),
-        });
-
-        press(&mut app, KeyCode::Char(' '));
-        press(&mut app, KeyCode::Char('x'));
-        let unnamed = dir.join("untitled.mid");
-        let bytes = std::fs::read(&unnamed).expect("space+x wrote nothing");
-        assert_eq!(&bytes[..4], b"MThd");
-        assert!(
-            bytes.windows(3).any(|w| w == [0x90, 62, 99]),
-            "the clip's note is not in the file",
-        );
-        let status = app.live_status().unwrap_or_default();
-        assert!(status.starts_with("exported: untitled.mid"), "{status:?}");
-
-        app.session_path = Some(dir.join("riff.phos"));
-        press(&mut app, KeyCode::Char(' '));
-        press(&mut app, KeyCode::Char('x'));
-        assert!(dir.join("riff.mid").is_file(), "a named song did not export beside itself");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// Space+S is Save As, always — and it saves into the folder the picker
     /// was walked into, which the next picker then opens on.
     #[test]
@@ -751,6 +757,53 @@ mod tests {
             app.nav.file_picker.dir.display(),
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An open song's Save As starts beside the song, even after the import
+    /// picker was walked to a folder of sounds: the name offered is the
+    /// song's own, and Enter on it must mean that file, not a copy among
+    /// the samples.
+    #[test]
+    fn save_as_on_an_open_song_starts_in_its_own_folder() {
+        let dir = projects("saveown");
+        let sounds = dir.join("sounds");
+        std::fs::create_dir_all(&sounds).unwrap();
+        let mut app = saved_into(&dir, "groove");
+        assert_eq!(app.session_path.as_deref().and_then(std::path::Path::parent), Some(dir.as_path()));
+        // Where Space+I left the shared song folder after picking a WAV.
+        app.browse_sessions = Some(sounds.clone());
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.nav.file_picker.open, "space+s did not open the save picker");
+        assert_eq!(app.nav.file_picker.dir, dir, "save as opened among the sounds");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A song never saved, after an import walked into a folder of sounds:
+    /// its first save opens where the songs are, and the next import goes
+    /// back to the sounds.
+    #[test]
+    fn a_new_song_s_first_save_starts_with_the_songs_after_an_import() {
+        let dir = projects("firstsave");
+        let sounds = dir.join("sounds");
+        std::fs::create_dir_all(&sounds).unwrap();
+        let mut app = app();
+        app.browse_sessions = Some(dir.clone());
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('i'));
+        assert!(app.nav.file_picker.open, "space+i did not open the import picker");
+        app.nav.file_picker.focus_named("sounds");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.nav.file_picker.dir, sounds, "enter did not walk into the folder");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.nav.file_picker.open, "space+s did not open the save picker");
+        assert_eq!(app.nav.file_picker.dir, dir, "a new song's save opened among the sounds");
+        press(&mut app, KeyCode::Esc);
+        app.open_import_picker();
+        assert_eq!(app.nav.file_picker.dir, sounds, "the import forgot where it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

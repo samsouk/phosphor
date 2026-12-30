@@ -1,425 +1,159 @@
-//! App methods: clip manipulation (move, stretch, yank, paste, duplicate).
+//! App methods: clips on the screen's side and the engine's — made, put
+//! on a track, taken off, and the engine's copy kept the same as the
+//! screen's. Moving them is `clip_ride` and `clip_place`; copying them is
+//! `clip_clipboard`.
 
 use super::*;
+use crate::state::clip_place::{clipless, wrong_kind};
+use crate::state::TrackElement;
+use crate::ui::hit::Edge;
 
 impl App {
-    /// Move a clip left/right by one beat (changes start_tick, keeps length).
+    /// h/l on a held clip: it, and the clips held with it, a grid step
+    /// along the lanes — see `clip_ride`.
     pub(crate) fn move_clip(&mut self, clip_idx: usize, direction: i64) {
-        use crate::debug_log as dbg;
-        let ppq = phosphor_core::transport::Transport::PPQ;
-        let beat_ticks = ppq;
-
-        let track_idx = self.nav.track_cursor;
-        if let Some(track) = self.nav.tracks.get(track_idx) {
-            if let Some(clip) = track.clips.get(clip_idx) {
-                let old_start = clip.start_tick;
-                let clip_len = clip.length_ticks;
-                let mut new_start = (old_start + direction * beat_ticks).max(0);
-
-                // Collision: don't overlap adjacent clips
-                if direction < 0 {
-                    let prev_end = track.clips.iter()
-                        .filter(|c| c.start_tick < old_start)
-                        .map(|c| c.start_tick + c.length_ticks)
-                        .max();
-                    if let Some(pe) = prev_end {
-                        new_start = new_start.max(pe);
-                    }
-                } else {
-                    let next_start = track.clips.iter()
-                        .filter(|c| c.start_tick > old_start)
-                        .map(|c| c.start_tick)
-                        .min();
-                    if let Some(ns) = next_start {
-                        new_start = new_start.min(ns - clip_len).max(0);
-                    }
-                }
-
-                if new_start == old_start { return; }
-
-                let undo_before = self.nav.undo_checkpoint(
-                    crate::state::undo::UndoScope::TrackClips { track_idx },
-                );
-
-                let track = self.nav.tracks.get_mut(track_idx).unwrap();
-                let clip = track.clips.get_mut(clip_idx).unwrap();
-                clip.start_tick = new_start;
-                dbg::system(&format!("clip move: {} → {} ticks", old_start, new_start));
-
-                self.nav.commit_undo(undo_before, "move clip");
-                self.sync_clip_to_audio(track_idx, clip_idx);
-                self.status_message = Some((
-                    format!("clip moved to beat {}", new_start / ppq + 1),
-                    std::time::Instant::now(),
-                ));
-            }
-        }
+        self.cursor_on_clip(clip_idx);
+        self.ride_clips(direction, 0);
     }
 
-    /// Stretch/shrink right edge of clip by one beat.
+    /// Shift+H/L on a held clip: its end a grid step.
     pub(crate) fn move_clip_right_edge(&mut self, clip_idx: usize, direction: i64) {
-        use crate::debug_log as dbg;
-        let ppq = phosphor_core::transport::Transport::PPQ;
-        let beat_ticks = ppq;
-
-        let track_idx = self.nav.track_cursor;
-        if let Some(track) = self.nav.tracks.get(track_idx) {
-            if let Some(clip) = track.clips.get(clip_idx) {
-                let old_len = clip.length_ticks;
-                let clip_start = clip.start_tick;
-                let mut new_len = (old_len + direction * beat_ticks).max(ppq); // min 1 beat
-
-                // Collision: don't extend past the start of the next clip
-                let next_start = track.clips.iter()
-                    .filter(|c| c.start_tick > clip_start)
-                    .map(|c| c.start_tick)
-                    .min();
-                if let Some(ns) = next_start {
-                    new_len = new_len.min(ns - clip_start).max(ppq);
-                }
-
-                if new_len == old_len { return; }
-
-                let undo_before = self.nav.undo_checkpoint(
-                    crate::state::undo::UndoScope::TrackClips { track_idx },
-                );
-
-                let track = self.nav.tracks.get_mut(track_idx).unwrap();
-                let clip = track.clips.get_mut(clip_idx).unwrap();
-
-                // Convert all notes to absolute tick offsets, change clip length,
-                // then convert back. Notes outside the new boundary get hidden.
-                // Hidden notes are stored as tick offsets so they survive any
-                // number of shrink/expand cycles.
-
-                // Step 1: notes already live in tick offsets
-                let mut all_ticks: Vec<(i64, i64, u8, u8)> = clip.notes.drain(..)
-                    .map(|n| (n.start_tick, n.duration_ticks, n.note, n.velocity))
-                    .collect();
-
-                // Include previously hidden notes
-                all_ticks.append(&mut clip.hidden_notes);
-
-                // Step 2: partition into visible (within new_len) and hidden
-                let mut visible = Vec::new();
-                let mut hidden = Vec::new();
-                for (st, dur, note, vel) in all_ticks {
-                    if st < new_len {
-                        visible.push(phosphor_core::clip::NoteSnapshot {
-                            note,
-                            velocity: vel,
-                            start_tick: st,
-                            duration_ticks: dur.min(new_len - st).max(1),
-                            muted: false,
-                        });
-                    } else {
-                        hidden.push((st, dur, note, vel));
-                    }
-                }
-
-                clip.notes = visible;
-                clip.hidden_notes = hidden;
-                clip.length_ticks = new_len;
-                let beats = (new_len as f64 / ppq as f64).ceil() as u16;
-                clip.width = beats.max(2);
-
-                dbg::system(&format!(
-                    "clip right edge: len {} → {}, {} visible, {} hidden",
-                    old_len, new_len, clip.notes.len(), clip.hidden_notes.len()
-                ));
-
-                self.nav.commit_undo(undo_before, "resize clip");
-                self.sync_clip_to_audio(track_idx, clip_idx);
-                self.status_message = Some((
-                    format!("clip length: {} beats", new_len / ppq),
-                    std::time::Instant::now(),
-                ));
-            }
-        }
+        self.cursor_on_clip(clip_idx);
+        self.ride_edge(Edge::Right, direction);
     }
 
-    /// Trim left edge of clip (start moves, right edge stays fixed, length changes).
+    /// Ctrl+H/L on a held clip: its start a grid step, the music keeping
+    /// its place in time.
     pub(crate) fn move_clip_left_edge(&mut self, clip_idx: usize, direction: i64) {
-        use crate::debug_log as dbg;
-        let ppq = phosphor_core::transport::Transport::PPQ;
-        let beat_ticks = ppq;
-
-        let track_idx = self.nav.track_cursor;
-        if let Some(track) = self.nav.tracks.get(track_idx) {
-            if let Some(clip) = track.clips.get(clip_idx) {
-                let old_start = clip.start_tick;
-                let old_len = clip.length_ticks;
-                let end_tick = old_start + old_len;
-                let mut new_start = (old_start + direction * beat_ticks).max(0);
-
-                // Don't let start pass the end (min 1 beat)
-                if new_start >= end_tick - ppq { return; }
-
-                // Collision: don't move start past the end of the previous clip
-                let prev_end = track.clips.iter()
-                    .filter(|c| c.start_tick < old_start)
-                    .map(|c| c.start_tick + c.length_ticks)
-                    .max();
-                if let Some(pe) = prev_end {
-                    new_start = new_start.max(pe);
-                }
-
-                if new_start == old_start { return; }
-
-                let new_len = end_tick - new_start;
-
-                let undo_before = self.nav.undo_checkpoint(
-                    crate::state::undo::UndoScope::TrackClips { track_idx },
-                );
-
-                let track = self.nav.tracks.get_mut(track_idx).unwrap();
-                let clip = track.clips.get_mut(clip_idx).unwrap();
-
-                // Convert notes to absolute timeline ticks, move start, convert back.
-                // Notes that fall before the new start get hidden.
-                let mut all_ticks: Vec<(i64, i64, u8, u8)> = clip.notes.drain(..)
-                    .map(|n| (old_start + n.start_tick, n.duration_ticks, n.note, n.velocity))
-                    .collect();
-                // Include hidden notes (stored as tick offsets from old clip start)
-                for (st, dur, note, vel) in clip.hidden_notes.drain(..) {
-                    all_ticks.push((old_start + st, dur, note, vel));
-                }
-
-                let mut visible = Vec::new();
-                let mut hidden = Vec::new();
-                for (abs_st, dur, note, vel) in all_ticks {
-                    let rel = abs_st - new_start;
-                    if rel >= 0 && rel < new_len {
-                        visible.push(phosphor_core::clip::NoteSnapshot {
-                            note, velocity: vel,
-                            start_tick: rel,
-                            duration_ticks: dur.min(new_len - rel).max(1),
-                            muted: false,
-                        });
-                    } else {
-                        // Store as offset from new clip start (may be negative for left-trimmed)
-                        hidden.push((abs_st - new_start, dur, note, vel));
-                    }
-                }
-
-                clip.notes = visible;
-                clip.hidden_notes = hidden;
-                // The controllers ride ticks-from-clip-start, so a moved
-                // start shifts them the opposite way; ones trimmed off the
-                // front keep negative ticks and come back if the edge does.
-                for e in &mut clip.controls {
-                    e.tick += old_start - new_start;
-                }
-                clip.start_tick = new_start;
-                clip.length_ticks = new_len;
-                let beats = (new_len as f64 / ppq as f64).ceil() as u16;
-                clip.width = beats.max(2);
-
-                dbg::system(&format!(
-                    "clip left edge: start {} → {}, len {}, {} visible, {} hidden",
-                    old_start, new_start, new_len, clip.notes.len(), clip.hidden_notes.len()
-                ));
-
-                self.nav.commit_undo(undo_before, "trim clip");
-                self.sync_clip_to_audio(track_idx, clip_idx);
-                self.status_message = Some((
-                    format!("clip start: beat {}", new_start / ppq + 1),
-                    std::time::Instant::now(),
-                ));
-            }
-        }
+        self.cursor_on_clip(clip_idx);
+        self.ride_edge(Edge::Left, direction);
     }
 
-    /// Yank (copy) a clip to the clipboard.
-    pub(crate) fn yank_clip(&mut self, clip_idx: usize) {
-        let track_idx = self.nav.track_cursor;
-        if let Some(track) = self.nav.tracks.get(track_idx) {
-            if let Some(clip) = track.clips.get(clip_idx) {
-                self.yanked_clips = vec![clip.clone()];
-                self.status_message = Some((
-                    format!("clip {} yanked", clip_idx + 1),
-                    std::time::Instant::now(),
-                ));
-            }
-        }
+    /// The tracks pane's cursor on clip `clip_idx` of the track it is on.
+    fn cursor_on_clip(&mut self, clip_idx: usize) {
+        self.nav.track_selected = true;
+        self.nav.track_element = TrackElement::Clip(clip_idx);
     }
 
-    /// Yank a track's whole arrangement — every clip, with the bars each
-    /// one sits on. `P` on another track then lays the lot down at the same
-    /// bars, which is how a recorded part gets doubled by a second
-    /// instrument without walking it over clip by clip.
-    pub(crate) fn yank_all_clips(&mut self) {
-        let track_idx = self.nav.track_cursor;
-        let Some(track) = self.nav.tracks.get(track_idx) else { return };
-        if track.clips.is_empty() {
-            self.flash("nothing to yank \u{b7} this track has no clips");
-            return;
-        }
-        self.yanked_clips = track.clips.clone();
-        let count = self.yanked_clips.len();
-        self.flash(format!(
-            "{count} clip{} yanked \u{b7} P lays them on another track",
-            if count == 1 { "" } else { "s" }
-        ));
-    }
-
-    /// Whether the current track can take clips at all, saying so if not.
+    /// Whether a track can take these clips at all, saying so if not.
     /// A clip pasted on a bus strip would draw on screen and never play,
-    /// because the mixer's buses hold no clips.
-    fn track_takes_clips(&mut self, track_idx: usize) -> bool {
-        let Some(track) = self.nav.tracks.get(track_idx) else { return false };
-        if track.is_live() {
-            return true;
+    /// because the mixer's buses hold no clips — and the same goes for a
+    /// recording on an instrument track, or notes on an audio track.
+    fn track_takes_clips(&mut self, track_idx: usize, clips: &[crate::state::Clip]) -> bool {
+        if self.refuse_clipless(track_idx) {
+            return false;
         }
-        self.flash("clips live on instrument tracks");
+        let Some(words) = self.nav.tracks.get(track_idx).and_then(|track| wrong_kind(track, clips.iter())) else {
+            return true;
+        };
+        self.flash(words);
         false
     }
 
-    /// Whether `start_tick..start_tick + length_ticks` on this track is
-    /// clear of clips. Moving, stretching, trimming, recording and pasting
-    /// all obey the same law: the timeline never holds two clips on the
-    /// same bars, because overlap double-fires every note.
-    fn clip_room(&self, track_idx: usize, start_tick: i64, length_ticks: i64) -> bool {
-        let Some(track) = self.nav.tracks.get(track_idx) else { return false };
-        let end_tick = start_tick + length_ticks;
-        !track
-            .clips
-            .iter()
-            .any(|c| start_tick < c.start_tick + c.length_ticks && c.start_tick < end_tick)
-    }
-
-    /// Put one clip on a track, on both sides of the fence. No checks and
-    /// no undo step — the caller has already done both.
-    pub(crate) fn place_clip(&mut self, track_idx: usize, mut clip: crate::state::Clip) {
-        let Some(track) = self.nav.tracks.get_mut(track_idx) else { return };
-        clip.number = track.clips.len() + 1;
-        if let Some(mixer_id) = track.mixer_id {
-            let _ = self.engine.shared.mixer_command_tx.send(MixerCommand::CreateClip {
-                track_id: mixer_id,
-                start_tick: clip.start_tick,
-                length_ticks: clip.length_ticks,
-            });
-            let _ = self.engine.shared.mixer_command_tx.send(MixerCommand::UpdateClip {
-                track_id: mixer_id,
-                clip_index: track.clips.len(),
-                events: clip.events_for_audio(),
-            });
-        }
-        track.clips.push(clip);
-    }
-
-    /// Paste the yanked clip at a specific start tick on the current track.
-    /// Returns whether it landed, so a caller does not announce a paste
-    /// that was refused.
-    fn paste_clip_at(&mut self, start_tick: i64) -> bool {
-        use crate::debug_log as dbg;
-
-        let Some(yanked) = self.yanked_clips.first().cloned() else {
-            self.flash("no clip to paste");
-            return false;
-        };
-        let track_idx = self.nav.track_cursor;
-        if !self.track_takes_clips(track_idx) {
-            return false;
-        }
-        if !self.clip_room(track_idx, start_tick, yanked.length_ticks) {
-            let ppq = phosphor_core::transport::Transport::PPQ;
-            self.flash(format!(
-                "no room at beat {} \u{b7} clips cannot overlap",
-                start_tick / ppq + 1
-            ));
-            return false;
-        }
-
-        let undo_before = self.nav.undo_checkpoint(
-            crate::state::undo::UndoScope::TrackClips { track_idx },
-        );
-        let mut clip = yanked;
-        clip.start_tick = start_tick;
-        self.place_clip(track_idx, clip);
-        dbg::system(&format!("pasted clip to track {} at tick {}", track_idx, start_tick));
-        self.nav.commit_undo(undo_before, "paste clip");
-
-        // Select the newly pasted clip
-        let new_idx = self.nav.tracks[track_idx].clips.len() - 1;
-        self.nav.track_element = crate::state::TrackElement::Clip(new_idx);
-        self.nav.open_clip_view(track_idx, new_idx);
+    /// A track that holds no clips — a group, a bus — refused in words.
+    /// The one gate every road that makes a clip goes through: a paste,
+    /// the piano roll's first note, a recording. A clip there would draw
+    /// and save and never play.
+    pub(crate) fn refuse_clipless(&mut self, track_idx: usize) -> bool {
+        let Some(track) = self.nav.tracks.get(track_idx) else { return true };
+        let Some(words) = clipless(track) else { return false };
+        self.flash(words);
         true
     }
 
-    /// Paste yanked clip right after the given clip on the same track.
-    pub(crate) fn paste_clip_after(&mut self, clip_idx: usize) -> bool {
-        let track_idx = self.nav.track_cursor;
-        let after_tick = self.nav.tracks.get(track_idx)
-            .and_then(|t| t.clips.get(clip_idx))
-            .map(|c| c.start_tick + c.length_ticks)
-            .unwrap_or(0);
-
-        let landed = self.paste_clip_at(after_tick);
-        if landed {
-            self.flash(format!(
-                "clip pasted at beat {}",
-                after_tick / phosphor_core::transport::Transport::PPQ + 1
-            ));
+    /// Put one clip on a track, on both sides of the fence, in song order —
+    /// numbered by where it lands among the others. No checks and no undo
+    /// step — the caller has already done both. Answers its place on the
+    /// track.
+    pub(crate) fn place_clip(&mut self, track_idx: usize, clip: crate::state::Clip) -> usize {
+        let Some(track) = self.nav.tracks.get_mut(track_idx) else { return 0 };
+        let (clip_index, start) = (track.clips.len(), clip.start_tick);
+        track.clips.push(clip);
+        if self.nav.order_track_clips(track_idx) {
+            // The engine's copy is in the old order: built again whole.
+            self.resync_track_clips_to_audio(track_idx, clip_index);
+        } else if let Some(track) = self.nav.tracks.get(track_idx) {
+            if let (Some(mixer_id), Some(clip)) = (track.mixer_id, track.clips.get(clip_index)) {
+                self.send_built(|out| engine_build::new_clip(mixer_id, clip_index, clip, out));
+            }
         }
-        landed
+        let clips = &self.nav.tracks[track_idx].clips;
+        clips.iter().position(|c| c.start_tick == start).unwrap_or(clip_index)
     }
 
-    /// Lay the yanked clips onto the current track, each on the bars it was
-    /// yanked from. One clip is the cross-track paste; a whole arrangement
-    /// — `y` on the track label — is the layering gesture: record a part,
-    /// yank the lot, put it under a different instrument in two keys.
-    ///
-    /// All or nothing: if any clip has no room, nothing lands and the
-    /// refusal says which beat is blocked. Half an arrangement is not an
-    /// arrangement.
-    pub(crate) fn paste_clip_to_track(&mut self) {
-        if self.yanked_clips.len() <= 1 {
-            let Some(start_tick) = self.yanked_clips.first().map(|c| c.start_tick) else {
-                self.flash("no clip to paste");
-                return;
-            };
-            if self.paste_clip_at(start_tick) {
-                self.flash("clip pasted to track");
-            }
-            return;
-        }
-
-        let track_idx = self.nav.track_cursor;
-        if !self.track_takes_clips(track_idx) {
-            return;
-        }
-        let clips = self.yanked_clips.clone();
-        for clip in &clips {
-            if !self.clip_room(track_idx, clip.start_tick, clip.length_ticks) {
-                let ppq = phosphor_core::transport::Transport::PPQ;
-                self.flash(format!(
-                    "no room at beat {} \u{b7} clips cannot overlap",
-                    clip.start_tick / ppq + 1
-                ));
-                return;
-            }
-        }
-
-        let undo_before = self.nav.undo_checkpoint(
-            crate::state::undo::UndoScope::TrackClips { track_idx },
+    /// A new empty clip on a track, the one the clip view shows, said on
+    /// the bottom bar: drawing the first note on an empty track makes a clip
+    /// out of nothing, and the only other sign of it is a block appearing in
+    /// a pane the player is not looking at. No checks and no undo step — the
+    /// caller has done both. Answers the new clip's place on the track.
+    pub(crate) fn make_clip(&mut self, track_idx: usize, start_tick: i64, length_ticks: i64) -> usize {
+        let clip = self.place_clip(track_idx, empty_clip(start_tick, length_ticks));
+        self.nav.clip_view_target = Some((track_idx, clip));
+        crate::debug_log::system(&format!("created clip: {length_ticks} ticks (TUI + audio)"));
+        let map = &self.nav.tempo;
+        let bars = phosphor_app::timeline::bars_spanned(map, start_tick, length_ticks);
+        let words = format!(
+            "clip {} created \u{00B7} {bars} bar{} from bar {}",
+            clip + 1,
+            if bars == 1 { "" } else { "s" },
+            map.bar_at(start_tick) + 1,
         );
-        let count = clips.len();
-        for clip in clips {
-            self.place_clip(track_idx, clip);
-        }
-        self.nav.commit_undo(undo_before, "paste clips");
-        self.nav.track_element = crate::state::TrackElement::Clip(0);
-        self.nav.open_clip_view(track_idx, 0);
-        self.flash(format!("{count} clips laid on their bars"));
+        self.flash(words);
+        clip
     }
 
-    /// Duplicate clip immediately after itself.
-    pub(crate) fn duplicate_clip(&mut self, clip_idx: usize) {
-        // Yank then paste after
-        self.yank_clip(clip_idx);
-        if self.paste_clip_after(clip_idx) {
-            self.flash("clip duplicated");
+    /// A double click on an empty stretch of a track's lane: a new clip
+    /// from the bar clicked, four bars as the piano roll's first note makes,
+    /// fewer where the next clip comes sooner, and it opens in the piano
+    /// roll. One undo step. Refused in the words a paste would get on a
+    /// track that holds no notes, and asked about on a frozen one.
+    pub(crate) fn make_clip_on_lane(&mut self, track_idx: usize, tick: i64) {
+        const BARS: i64 = 4;
+        if self.ask_unfreeze_to_edit(track_idx) {
+            return;
+        }
+        let Some(track) = self.nav.tracks.get(track_idx) else { return };
+        let map = &self.nav.tempo;
+        let bars = phosphor_app::timeline::free_bars(&track.clips, tick, BARS, map);
+        let start = map.bar_start(map.bar_at(tick));
+        let length = map.bar_start(map.bar_at(tick) + bars) - start;
+        if !self.track_takes_clips(track_idx, &[empty_clip(start, length)]) {
+            return;
+        }
+        if bars == 0 {
+            return self.flash("no whole bar free here \u{00b7} move or shorten a clip");
+        }
+        let before = self.nav.undo_checkpoint(crate::state::undo::UndoScope::TrackClips { track_idx });
+        let clip = self.make_clip(track_idx, start, length);
+        self.nav.commit_undo(before, "new clip");
+        self.nav.track_element = crate::state::TrackElement::Clip(clip);
+        self.nav.open_clip_view(track_idx, clip);
+    }
+
+    /// A recorded pass from the audio thread, landed on its track, and the
+    /// engine's copy of the track rebuilt when the landing absorbed clips
+    /// (the engine still holds them) or put the list in song order.
+    pub(crate) fn receive_take(&mut self, snap: phosphor_core::clip::ClipSnapshot, is_recording: bool) {
+        // The engine holds the clips the screen had before the take, and
+        // the take itself — raw, as recorded — only when it is playing it
+        // early. Every landing rebuilds the engine's copy of the track, so
+        // the committed take replaces the raw one (or arrives, when it was
+        // not played), counted exactly so the resync never takes away a
+        // later pass the engine is still playing early.
+        let (mid, played) = (snap.track_id, usize::from(snap.played));
+        let accepted = self.nav.accepts_take(is_recording);
+        // What the engine holds of the track: the screen's clips before
+        // the take, whatever the landing makes of them — one clip in place
+        // of those it absorbed, or nothing when a punch kept none of it.
+        let held = self.nav.tracks.iter().find(|t| t.mixer_id == Some(mid)).map_or(0, |t| t.clips.len());
+        self.nav.receive_clip_snapshot(snap, is_recording);
+        let Some(track_idx) = self.nav.tracks.iter().position(|t| t.mixer_id == Some(mid)) else { return };
+        let ui_len = self.nav.tracks[track_idx].clips.len();
+        if accepted {
+            self.resync_track_clips_to_audio(track_idx, held + played);
+        } else if played == 1 {
+            // A stale take the engine was playing early goes from it too.
+            self.resync_track_clips_to_audio(track_idx, ui_len + 1);
         }
     }
 
@@ -433,26 +167,50 @@ impl App {
     /// top down and the UI's list recreated, which is the one order that
     /// cannot leave a stale clip playing under a renumbered index.
     pub(crate) fn resync_track_clips_to_audio(&self, track_idx: usize, audio_clip_count: usize) {
-        use crate::debug_log as dbg;
         let Some(track) = self.nav.tracks.get(track_idx) else { return };
-        let Some(mixer_id) = track.mixer_id else { return };
-        let tx = &self.engine.shared.mixer_command_tx;
-        for i in (0..audio_clip_count).rev() {
-            let _ = tx.send(MixerCommand::RemoveClip { track_id: mixer_id, clip_index: i });
+        self.resync_clips_as(track_idx, audio_clip_count, &track.clips);
+    }
+
+    /// Where each of a track's clips is, to tell later whether an edit
+    /// moved any — see [`App::tell_clips`].
+    pub(crate) fn clip_spans(&self, track_idx: usize) -> Vec<(i64, i64)> {
+        self.nav.tracks.get(track_idx).map_or_else(Vec::new, |t| t.clips.iter().map(|c| (c.start_tick, c.length_ticks)).collect())
+    }
+
+    /// The engine told track `track_idx`'s clips after an edit that may
+    /// have cut or joined them — a comp swiped, a take landed — the clips
+    /// having been at `before`: in place, clip by clip, when every clip is
+    /// where it was (a take stacked, a take picked); the whole list again
+    /// when any moved, so no block hears two clips over the same stretch.
+    pub(crate) fn tell_clips(&self, track_idx: usize, before: &[(i64, i64)]) {
+        if self.clip_spans(track_idx) != before {
+            return self.resync_track_clips_to_audio(track_idx, before.len());
         }
-        for (ci, clip) in track.clips.iter().enumerate() {
-            let _ = tx.send(MixerCommand::CreateClip {
-                track_id: mixer_id,
-                start_tick: clip.start_tick,
-                length_ticks: clip.length_ticks,
-            });
-            let _ = tx.send(MixerCommand::UpdateClip {
-                track_id: mixer_id, clip_index: ci, events: clip.events_for_audio(),
-            });
+        for clip_idx in 0..before.len() {
+            self.sync_clip_to_audio(track_idx, clip_idx);
         }
+    }
+
+    /// The engine's copy of track `track_idx` made `clips` — the track's
+    /// own, or what a take heard alone plays in their place (see
+    /// `takes`) — removing the `audio_clip_count` it holds first.
+    pub(crate) fn resync_clips_as(&self, track_idx: usize, audio_clip_count: usize, clips: &[phosphor_app::state::Clip]) {
+        use crate::debug_log as dbg;
+        let Some(mixer_id) = self.nav.tracks.get(track_idx).and_then(|t| t.mixer_id) else { return };
+        self.send_built(|out| {
+            out.extend(
+                (0..audio_clip_count)
+                    .rev()
+                    .map(|clip_index| MixerCommand::RemoveClip { track_id: mixer_id, clip_index }),
+            );
+            engine_build::clips(mixer_id, clips, out);
+            // The clips made afresh know no runs: told the ones they are
+            // in, as the run table last sent already says.
+            engine_build::clip_runs(mixer_id, clips, &self.nav.tempo, out);
+        });
         dbg::system(&format!(
             "clip resync: track={} removed {} rebuilt {}",
-            mixer_id, audio_clip_count, track.clips.len()
+            mixer_id, audio_clip_count, clips.len()
         ));
     }
 
@@ -476,6 +234,8 @@ impl App {
                     clip_index: clip_idx,
                     events,
                 });
+                // ...and the recording, whose trim follows the left edge.
+                self.send_built(|out| engine_build::clip_audio(mixer_id, clip_idx, clip, out));
                 dbg::system(&format!(
                     "sync clip audio: track={} clip={} start={} len={} events={}",
                     mixer_id, clip_idx, clip.start_tick, clip.length_ticks, event_count
@@ -517,9 +277,30 @@ impl App {
                         clip_index: ci,
                         events: clip.events_for_audio(),
                     });
+                    self.send_built(|out| engine_build::clip_audio(mid, ci, clip, out));
                 }
                 dbg::system(&format!("dedup audio: resynced {} clips on mixer {}", track.clips.len(), mid));
             }
         }
+    }
+}
+
+/// A MIDI clip with nothing in it yet, `length_ticks` long from
+/// `start_tick`: what a note drawn on an empty track and a double click on
+/// an empty lane both start from.
+fn empty_clip(start_tick: i64, length_ticks: i64) -> crate::state::Clip {
+    let beats = (length_ticks as f64 / phosphor_core::transport::Transport::PPQ as f64).ceil() as u16;
+    crate::state::Clip {
+        number: 0,
+        width: beats.max(2),
+        has_content: true,
+        start_tick,
+        length_ticks,
+        notes: Vec::new(),
+        hidden_notes: Vec::new(),
+        controls: Vec::new(),
+        audio: None,
+        loop_ticks: None,
+        link: None,
     }
 }

@@ -9,8 +9,10 @@ use std::sync::OnceLock;
 
 use phosphor_plugin::{MidiEvent, ParameterInfo, Plugin, PluginCategory, PluginInfo};
 
+use crate::dc_block::Coupling;
 use crate::level::soft_saturate;
 use crate::memo::Memo;
+use crate::switch::{self, knob_for, selector};
 
 const MAX_VOICES: usize = 16;
 const NUM_OPERATORS: usize = 6;
@@ -286,6 +288,30 @@ impl LfoPreset {
     fn amp_mod_depth(self) -> f64 {
         f64::from((u32::from(self.amd.min(99)) * 165) >> 6) / 256.0
     }
+
+    /// The speed in hertz.
+    fn hz(self) -> f64 {
+        LFO_RATE_HZ[usize::from(self.speed.min(99))]
+    }
+
+    /// The delay ramp's two rates as multiples of [`LFO_DELAY_UNIT`], or
+    /// `None` for no delay at all.
+    ///
+    /// The delay parameter is inverted before use, and then split into a
+    /// 4-bit mantissa and a 3-bit exponent, so the first rate (and hence the
+    /// delay time) doubles every sixteen steps. The second is the first with
+    /// its low seven bits cleared and a floor of 128. That floor is the
+    /// interesting part: it caps the arrival stage at two thirds of a second
+    /// no matter how long the delay, so a very late vibrato still comes in at
+    /// a usable speed.
+    fn delay_rates(self) -> Option<(i32, i32)> {
+        let a = 99 - i32::from(self.delay.min(99));
+        if a == 99 {
+            return None;
+        }
+        let first = (16 + (a & 15)) << (1 + (a >> 4));
+        Some((first, (first & 0xff80).max(0x80)))
+    }
 }
 
 /// Patch-level pitch envelope settings: one 4-rate / 4-level EG for the whole
@@ -432,6 +458,19 @@ impl PatchPreset {
         }
     }
 
+    /// The note a key plays once the voice's transpose has shifted it.
+    /// Clamped rather than wrapped: a bass voice two octaves down played at
+    /// the bottom of the keyboard would otherwise ask for a negative note
+    /// number.
+    fn sounding(&self, note: u8) -> u8 {
+        (i32::from(note) + self.shift()).clamp(0, 127) as u8
+    }
+
+    /// How far the voice's transpose moves every key, in semitones.
+    fn shift(&self) -> i32 {
+        i32::from(self.transpose) - TRANSPOSE_CENTRE
+    }
+
     /// The voice's name, trailing padding removed.
     ///
     /// Cannot fail: [`decode_voice`] replaces anything outside printable ASCII
@@ -564,22 +603,6 @@ fn presets() -> &'static [PatchPreset; VOICE_COUNT] {
 
 // ── Voice selection ──
 
-/// One knob into one of `count` equal steps.
-///
-/// Total by construction: `params` is public, so the knob can arrive as
-/// anything at all. The float-to-int cast saturates in both directions and
-/// turns NaN into zero, so every input lands on a real voice.
-fn selector(value: f32, count: usize) -> usize {
-    ((value * (count as f32 - 0.01)) as usize).min(count - 1)
-}
-
-/// The knob position in the middle of step `index` of `count` — the one
-/// position in the step that no amount of float rounding can push into a
-/// neighbouring step. The inverse of [`selector`].
-fn knob_for(index: usize, count: usize) -> f32 {
-    (index as f32 + 0.5) / count as f32
-}
-
 /// Which of the eight cartridges the bank knob is pointing at.
 pub fn bank_index(value: f32) -> usize {
     selector(value, BANK_COUNT)
@@ -616,29 +639,31 @@ pub fn voice_name(voice: usize) -> &'static str {
     presets()[voice.min(VOICE_COUNT - 1)].name()
 }
 
+/// How far the selected voice's own transpose moves every key, in
+/// semitones — what the voice plays (see `PatchPreset::sounding`), for a
+/// screen that shows the keys as heard. A third of the factory voices are
+/// off centre, mostly basses an octave down.
+#[must_use]
+pub fn key_shift(params: &[f32]) -> i32 {
+    let at = |i: usize| params.get(i).copied().unwrap_or(0.0);
+    presets()[voice_index(at(P_BANK), at(P_PATCH)).min(VOICE_COUNT - 1)].shift()
+}
+
 /// Which parameter indices are discrete selectors (rendered as labels, not bars).
 pub fn is_discrete(index: usize) -> bool {
     matches!(index, P_PATCH | P_BANK)
 }
 
-/// The knob position one step up or down from `value`, for one of the two
-/// selectors. Anything else is left alone.
-///
-/// Steps by *index* rather than by adding a fraction of the travel. Adding
-/// 1/32 of the range 32 times does not arrive at 1.0 — the error is a few ulps
-/// either way, and a step boundary missed by one ulp is a keypress that visibly
-/// does nothing.
+/// The knob position one step up or down from `value`, by index (see
+/// [`switch::step`]), for one of the two selectors. Anything else is left
+/// alone.
 pub fn step_discrete(index: usize, value: f32, up: bool) -> f32 {
     let count = match index {
         P_BANK => BANK_COUNT,
         P_PATCH => PATCH_COUNT,
         _ => return value,
     };
-    let current = selector(value, count);
-    knob_for(
-        if up { (current + 1).min(count - 1) } else { current.saturating_sub(1) },
-        count,
-    )
+    switch::step(value, Some(count), up)
 }
 
 /// Label for a discrete selector.
@@ -654,6 +679,18 @@ pub fn discrete_label(params: &[f32], index: usize) -> Option<&'static str> {
         P_BANK => Some(BANK_NAMES[bank_index(bank)]),
         _ => None,
     }
+}
+
+// ── The panel's pictures ──
+
+mod pictures;
+pub use pictures::{algorithm_of, algorithm_picture, lfo_picture, op_env_level, op_env_span, AlgorithmPicture};
+
+/// The number, 0-255, of the voice the two selectors point at; a selector
+/// past the end of a short block reads as zero.
+fn selected_index(params: &[f32]) -> usize {
+    let knob = |index: usize| params.get(index).copied().unwrap_or(0.0);
+    voice_index(knob(P_BANK), knob(P_PATCH))
 }
 
 // ── Algorithm routing ──
@@ -1254,6 +1291,16 @@ impl DxEnvelope {
         self.target_db[2] = (self.target_db[2] + offset).min(SILENCE_DB);
     }
 
+    /// Set up for one note: the operator's rates and levels with keyboard rate
+    /// scaling at the note that sounds, the panel's four envelope knobs on top,
+    /// and whether the envelope has to finish — a carrier's does.
+    fn configure(&mut self, op: &OpPreset, sounding: u8, knobs: &EnvKnobs, carrier: bool) {
+        self.set_from_preset_scaled(op.rates, op.levels, scale_rate(sounding, op.rate_scaling));
+        self.scale_sustain(knobs.sustain);
+        self.scale_times(knobs.attack, knobs.decay, knobs.release);
+        self.set_terminating(carrier);
+    }
+
     /// Key-down. The level is *not* reset: retriggering part-way through a release
     /// picks up from wherever the envelope had got to, as the hardware does.
     fn trigger(&mut self) {
@@ -1501,27 +1548,15 @@ impl Lfo {
     /// Apply a patch's LFO settings. Deliberately does not touch the phase or the
     /// delay ramp, so switching patch mid-note does not restart the vibrato.
     fn configure(&mut self, p: &LfoPreset) {
-        let hz = LFO_RATE_HZ[usize::from(p.speed.min(99))];
-        self.delta = (hz / self.sample_rate * 4_294_967_296.0) as u32;
-
-        // The delay parameter is inverted before use, and then split into a
-        // 4-bit mantissa and a 3-bit exponent, so the increment (and hence the
-        // delay time) doubles every sixteen steps.
-        let a = 99 - i32::from(p.delay.min(99));
-        if a == 99 {
+        self.delta = (p.hz() / self.sample_rate * 4_294_967_296.0) as u32;
+        if let Some((first, second)) = p.delay_rates() {
+            self.delay_inc = self.delay_increment(first);
+            self.delay_inc2 = self.delay_increment(second);
+        } else {
             // Delay 0: the ramp saturates on its first tick, so there is no
             // delay at all rather than a very short one.
             self.delay_inc = u32::MAX;
             self.delay_inc2 = u32::MAX;
-        } else {
-            let first = (16 + (a & 15)) << (1 + (a >> 4));
-            // The second increment is the first with its low seven bits cleared
-            // and a floor of 128. That floor is the interesting part: it caps the
-            // arrival stage at two thirds of a second no matter how long the
-            // delay, so a very late vibrato still comes in at a usable speed.
-            let second = (first & 0xff80).max(0x80);
-            self.delay_inc = self.delay_increment(first);
-            self.delay_inc2 = self.delay_increment(second);
         }
         self.waveform = p.waveform;
         self.sync = p.sync;
@@ -1755,6 +1790,51 @@ impl DxPitchEnvelope {
 
 // ── FM Operator ──
 
+/// `x.sin()` for any `x`, without the C library.
+///
+/// The operator's sine is the instrument's hot path — six operators, every
+/// voice, every sample — and the system `sin` was half of all the time a held
+/// chord took. The hardware never computed one either: the OPS read a
+/// quarter-wave table. This folds `x` onto the quarter wave, `[-π/2, π/2]`,
+/// and sums the series to the `x^15` term, which is within 1e-11 of the true
+/// sine there — four decimal places finer than the `f32` the voice is written
+/// out as, so nothing that can be heard or measured downstream moves.
+///
+/// It is written for the speed it was brought in for. The operators of a
+/// voice feed one another sample by sample, so each sine waits on the one
+/// before it, and what counts is how long one takes from start to finish:
+/// no division, no branch — which side of a quarter-cycle a modulated phase
+/// lands on is a coin toss the processor would guess wrong half the time —
+/// and the series summed in pairs that run side by side rather than as one
+/// long chain.
+fn sine(x: f64) -> f64 {
+    const PER_CYCLE: f64 = 1.0 / TWO_PI;
+    let turns = x * PER_CYCLE;
+    // Onto one cycle centred on zero, then onto the quarter wave either side
+    // of it: the sine is symmetric about the quarter-cycle points, so a
+    // distance past one is the same distance short of it.
+    let r = turns - turns.round();
+    let r = (0.25 - (r.abs() - 0.25).abs()).copysign(r);
+    let x = r * TWO_PI;
+    // The series' coefficients, ±1/n! for odd n from 1 to 15.
+    const C: [f64; 8] = [
+        1.0,
+        -1.0 / 6.0,
+        1.0 / 120.0,
+        -1.0 / 5_040.0,
+        1.0 / 362_880.0,
+        -1.0 / 39_916_800.0,
+        1.0 / 6_227_020_800.0,
+        -1.0 / 1_307_674_368_000.0,
+    ];
+    let u = x * x;
+    let u2 = u * u;
+    let u4 = u2 * u2;
+    let low = (C[0] + C[1] * u) + (C[2] + C[3] * u) * u2;
+    let high = (C[4] + C[5] * u) + (C[6] + C[7] * u) * u2;
+    x * (low + high * u4)
+}
+
 #[derive(Debug, Clone)]
 struct Operator {
     phase: f64,
@@ -1801,7 +1881,7 @@ impl Operator {
     /// made every FM patch in the bank render as a near-pure sine.
     fn tick(&mut self, modulation: f64, sample_rate: f64, freq_ratio: f64, amp_gain: f64) -> f64 {
         let env = self.envelope.tick();
-        let mut out = (self.phase + modulation * TWO_PI).sin() * env * self.gain;
+        let mut out = sine(self.phase + modulation * TWO_PI) * env * self.gain;
         // Amplitude modulation attenuates the operator's whole output, so a
         // modulator loses depth as well as a carrier losing volume.
         if amp_gain != 1.0 { out *= amp_gain; }
@@ -1934,10 +2014,7 @@ impl DxVoice {
         vel: u8,
         preset: &PatchPreset,
         brightness: f64,
-        attack_scale: f64,
-        decay_scale: f64,
-        sustain_scale: f64,
-        release_scale: f64,
+        env_knobs: &EnvKnobs,
         age: u64,
     ) {
         self.note = note;
@@ -1953,11 +2030,8 @@ impl DxVoice {
         // here and everything downstream — operator frequency, keyboard level
         // scaling and keyboard rate scaling — reads the shifted note. The
         // *untransposed* note stays in `self.note`, because that is what a
-        // note-off will name. Clamped rather than wrapped: a bass voice two
-        // octaves down played at the bottom of the keyboard would otherwise ask
-        // for a negative note number.
-        let sounding = (i32::from(note) + i32::from(preset.transpose) - TRANSPOSE_CENTRE)
-            .clamp(0, 127) as u8;
+        // note-off will name.
+        let sounding = preset.sounding(note);
 
         let alg = algorithm(preset.algorithm);
 
@@ -2003,22 +2077,11 @@ impl DxVoice {
             let bright = if is_carrier { 1.0 } else { brightness };
             op.gain = operator_gain(op_preset, sounding, vel) * bright;
 
-            // Configure envelope from preset, with keyboard rate scaling folded
-            // into the quantised rate so higher notes decay sooner.
-            op.envelope.set_from_preset_scaled(
-                op_preset.rates,
-                op_preset.levels,
-                scale_rate(sounding, op_preset.rate_scaling),
-            );
-
-            // Apply user-facing envelope scaling
-            op.envelope.scale_sustain(sustain_scale);
-            op.envelope.scale_times(attack_scale, decay_scale, release_scale);
-
-            // A carrier is what `is_sounding` watches, so a carrier is what has
-            // to be able to finish. A modulator keeps the hardware's hold at L4.
-            op.envelope.set_terminating(is_carrier);
-
+            // Keyboard rate scaling is folded into the quantised rate so higher
+            // notes decay sooner. A carrier is what `is_sounding` watches, so a
+            // carrier is what has to be able to finish; a modulator keeps the
+            // hardware's hold at L4.
+            op.envelope.configure(op_preset, sounding, env_knobs, is_carrier);
             op.envelope.trigger();
         }
     }
@@ -2199,6 +2262,11 @@ pub struct Dx7Synth {
     /// One LFO for the whole instrument, as on the hardware — every voice reads
     /// the same phase.
     lfo: Lfo,
+    /// The output capacitor after the DAC. An operator with feedback, or
+    /// a carrier whose phase starts where an algorithm leaves it, sums to an
+    /// offset — 11% of PERC BRASS's level, held — which the real one never
+    /// let out of the back panel.
+    coupling: Coupling,
 }
 
 impl Dx7Synth {
@@ -2208,18 +2276,19 @@ impl Dx7Synth {
             sample_rate: 44100.0,
             params: PARAM_DEFAULTS,
             voice_counter: 0,
-            loaded_voice: voice_index(PARAM_DEFAULTS[P_BANK], PARAM_DEFAULTS[P_PATCH]),
+            loaded_voice: selected_index(&PARAM_DEFAULTS),
             // Unpacks the ROM if this is the first instrument built. Deliberately
             // here, on whichever thread constructs the plugin, and never in
             // `process`.
             presets: presets(),
             lfo: Lfo::new(44100.0),
+            coupling: Coupling::new(44100.0),
         }
     }
 
     /// The voice the bank and patch knobs select between them, 0-255.
     fn current_voice(&self) -> usize {
-        voice_index(self.params[P_BANK], self.params[P_PATCH])
+        selected_index(&self.params)
     }
 
     fn next_age(&mut self) -> u64 { self.voice_counter += 1; self.voice_counter }
@@ -2239,6 +2308,8 @@ impl Dx7Synth {
 
     fn kill_all_voices(&mut self) {
         for v in &mut self.voices { v.kill(); }
+        // All sound off is silence at once, the coupling's settling too.
+        self.coupling.reset();
     }
 
     /// Ramp everything still sounding down to silence over [`STOP_FADE_SECONDS`].
@@ -2280,22 +2351,6 @@ impl Dx7Synth {
         };
         atten_to_gain(atten_db)
     }
-
-    fn attack_scale(&self) -> f64 {
-        time_scale(self.params[P_ATTACK])
-    }
-
-    fn decay_scale(&self) -> f64 {
-        time_scale(self.params[P_DECAY])
-    }
-
-    fn sustain_scale(&self) -> f64 {
-        self.params[P_SUSTAIN] as f64
-    }
-
-    fn release_scale(&self) -> f64 {
-        time_scale(self.params[P_RELEASE])
-    }
 }
 
 impl Default for Dx7Synth {
@@ -2316,6 +2371,7 @@ impl Plugin for Dx7Synth {
         self.sample_rate = sample_rate;
         self.voices = (0..MAX_VOICES).map(|_| DxVoice::new(sample_rate)).collect();
         self.lfo = Lfo::new(sample_rate);
+        self.coupling = Coupling::new(sample_rate);
     }
 
     fn process(&mut self, _inputs: &[&[f32]], outputs: &mut [&mut [f32]], midi_events: &[MidiEvent]) {
@@ -2357,10 +2413,7 @@ impl Plugin for Dx7Synth {
         let mut preset = self.presets[patch_idx];
         preset.feedback = resolve_feedback(preset.feedback, self.params[P_FEEDBACK]);
         let brightness = self.brightness();
-        let attack_scale = self.attack_scale();
-        let decay_scale = self.decay_scale();
-        let sustain_scale = self.sustain_scale();
-        let release_scale = self.release_scale();
+        let env_knobs = EnvKnobs::read(&self.params);
 
         // Rate, shape, sync and delay come from the patch. Re-applying them every
         // block is what makes a patch change take effect; it deliberately leaves
@@ -2368,23 +2421,13 @@ impl Plugin for Dx7Synth {
         // restart the vibrato.
         self.lfo.configure(&preset.lfo);
 
-        // Avoid allocation in audio thread — use fixed-size scratch buffer
-        let mut event_indices: [usize; 256] = [0; 256];
-        let event_count = midi_events.len().min(256);
-        for i in 0..event_count { event_indices[i] = i; }
-        // Simple insertion sort on sample_offset (usually already sorted, tiny N)
-        for i in 1..event_count {
-            let mut j = i;
-            while j > 0 && midi_events[event_indices[j]].sample_offset < midi_events[event_indices[j-1]].sample_offset {
-                event_indices.swap(j, j - 1);
-                j -= 1;
-            }
-        }
+        let mut scratch = [0; crate::midi::MAX_EVENTS];
+        let order = crate::midi::in_order(midi_events, &mut scratch);
         let mut ei = 0;
 
         for i in 0..buf_len {
-            while ei < event_count && midi_events[event_indices[ei]].sample_offset as usize <= i {
-                let ev = &midi_events[event_indices[ei]];
+            while ei < order.len() && midi_events[order[ei]].sample_offset as usize <= i {
+                let ev = &midi_events[order[ei]];
                 match ev.status & 0xF0 {
                     0x90 => {
                         if ev.data2 > 0 {
@@ -2392,9 +2435,7 @@ impl Plugin for Dx7Synth {
                             let age = self.next_age();
                             let idx = self.allocate_voice();
                             self.voices[idx].note_on(
-                                ev.data1, ev.data2, &preset,
-                                brightness, attack_scale, decay_scale,
-                                sustain_scale, release_scale, age,
+                                ev.data1, ev.data2, &preset, brightness, &env_knobs, age,
                             );
                             // One LFO for the machine, so the newest key-down
                             // restarts the delay ramp — and the phase too, if the
@@ -2426,7 +2467,7 @@ impl Plugin for Dx7Synth {
             for v in &mut self.voices {
                 sample += v.tick(lfo);
             }
-            sample *= gain;
+            sample = self.coupling.tick(0, sample * gain);
             // Bound the output without hard clipping it. The trim above keeps
             // ordinary playing under the knee, so this is the identity for
             // everything except a patch pushed past it by the gain knob.
@@ -2491,6 +2532,31 @@ fn time_scale(knob: f32) -> f64 {
     f64::exp2(TIME_KNOB_QRATE * (f64::from(knob.clamp(0.0, 1.0)) - 1.0) / 4.0)
 }
 
+/// The panel's four envelope knobs as every operator's envelope takes them:
+/// three stage-length multipliers and a scale on the sustain level.
+#[derive(Debug, Clone, Copy)]
+struct EnvKnobs {
+    attack: f64,
+    decay: f64,
+    sustain: f64,
+    release: f64,
+}
+
+impl EnvKnobs {
+    /// Read off a parameter block; a knob past the end of a short one reads
+    /// as zero.
+    fn read(params: &[f32]) -> Self {
+        let knob = |index: usize| params.get(index).copied().unwrap_or(0.0);
+        Self {
+            attack: time_scale(knob(P_ATTACK)),
+            decay: time_scale(knob(P_DECAY)),
+            sustain: f64::from(knob(P_SUSTAIN)),
+            release: time_scale(knob(P_RELEASE)),
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2517,6 +2583,10 @@ mod tests {
         }
         all
     }
+
+    /// The four envelope knobs leaving every operator's envelope as the
+    /// patch wrote it.
+    const UNITY: EnvKnobs = EnvKnobs { attack: 1.0, decay: 1.0, sustain: 1.0, release: 1.0 };
 
     #[test]
     fn silence_with_no_input() {
@@ -3096,10 +3166,10 @@ mod tests {
                 ..PatchPreset::neutral()
             };
             let mut with_fb = DxVoice::new(44100.0);
-            with_fb.note_on(60, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+            with_fb.note_on(60, 100, &patch, 1.0, &UNITY, 1);
             patch.feedback = 0;
             let mut without_fb = DxVoice::new(44100.0);
-            without_fb.note_on(60, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+            without_fb.note_on(60, 100, &patch, 1.0, &UNITY, 1);
 
             let mut peak = 0.0f32;
             for i in 0..512 {
@@ -3741,7 +3811,7 @@ mod tests {
     /// Total energy of one note over `samples`, rendered through a voice.
     fn voice_energy(patch: &PatchPreset, note: u8, samples: usize) -> f64 {
         let mut v = DxVoice::new(44100.0);
-        v.note_on(note, 100, patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        v.note_on(note, 100, patch, 1.0, &UNITY, 1);
         (0..samples).map(|_| f64::from(v.tick(LfoFrame::default())).powi(2)).sum()
     }
 
@@ -4014,9 +4084,9 @@ mod tests {
         let patch = additive_patch(OpPreset { amp_mod_sens: 0, ..OpPreset::neutral() });
         let patch = PatchPreset { lfo: loud, ..patch };
         let mut deaf = DxVoice::new(SR);
-        deaf.note_on(60, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        deaf.note_on(60, 100, &patch, 1.0, &UNITY, 1);
         let mut open = DxVoice::new(SR);
-        open.note_on(60, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        open.note_on(60, 100, &patch, 1.0, &UNITY, 1);
         // Fully modulated on one, fully unmodulated on the other: identical.
         let trough = LfoFrame { value: 0.0, delay: 1.0 };
         for _ in 0..512 {
@@ -4057,12 +4127,12 @@ mod tests {
         let patch = PatchPreset { lfo: depth, ..steady_patch() };
 
         let mut v = DxVoice::new(SR);
-        v.note_on(69, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        v.note_on(69, 100, &patch, 1.0, &UNITY, 1);
         // Holding the LFO at its peak and at its trough pins the two extremes of
         // the vibrato, which is the cleanest way to measure its depth.
         let sharp = voice_pitch(&mut v, LfoFrame { value: 1.0, delay: 1.0 }, 22050);
         let mut v = DxVoice::new(SR);
-        v.note_on(69, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        v.note_on(69, 100, &patch, 1.0, &UNITY, 1);
         let flat = voice_pitch(&mut v, LfoFrame { value: 0.0, delay: 1.0 }, 22050);
 
         assert!(((sharp / 440.0).log2() - octaves).abs() < 0.002,
@@ -4072,7 +4142,7 @@ mod tests {
         assert!(sharp > flat, "vibrato did not move the pitch at all");
         // ...and the delay ramp gates all of it.
         let mut v = DxVoice::new(SR);
-        v.note_on(69, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        v.note_on(69, 100, &patch, 1.0, &UNITY, 1);
         let held_off = voice_pitch(&mut v, LfoFrame { value: 1.0, delay: 0.0 }, 22050);
         assert!((held_off - 440.0).abs() < 0.5, "delay should hold the vibrato off, got {held_off:.2} Hz");
     }
@@ -4095,7 +4165,7 @@ mod tests {
         lfo.configure(&patch.lfo);
         lfo.keydown();
         let mut v = DxVoice::new(SR);
-        v.note_on(69, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        v.note_on(69, 100, &patch, 1.0, &UNITY, 1);
 
         // Sample the applied bend directly out of the LFO, in windows.
         let mut spread = |seconds: f64| {
@@ -4141,7 +4211,7 @@ mod tests {
         };
         let peak_rms = |frame: LfoFrame| {
             let mut v = DxVoice::new(SR);
-            v.note_on(60, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+            v.note_on(60, 100, &patch, 1.0, &UNITY, 1);
             let energy: f64 = (0..8820).map(|_| f64::from(v.tick(frame)).powi(2)).sum();
             (energy / 8820.0).sqrt()
         };
@@ -4240,7 +4310,7 @@ mod tests {
                 ..steady_patch()
             };
             let mut v = DxVoice::new(SR);
-            v.note_on(69, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+            v.note_on(69, 100, &patch, 1.0, &UNITY, 1);
             let want = 440.0 * f64::exp2(pitch_env_offset(level));
             let got = voice_pitch(&mut v, LfoFrame::default(), 22050);
             assert!((got - want).abs() < 0.5,
@@ -4254,7 +4324,7 @@ mod tests {
             ..steady_patch()
         };
         let mut v = DxVoice::new(SR);
-        v.note_on(69, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        v.note_on(69, 100, &patch, 1.0, &UNITY, 1);
         let start = voice_pitch(&mut v, LfoFrame::default(), 2205);
         let cents = (start / 440.0).log2() * 1200.0;
         assert!(cents < -200.0, "the note should open well flat, measured {cents:.0} cents");
@@ -4268,7 +4338,7 @@ mod tests {
             ..steady_patch()
         };
         let mut v = DxVoice::new(SR);
-        v.note_on(69, 100, &down, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        v.note_on(69, 100, &down, 1.0, &UNITY, 1);
         let start = voice_pitch(&mut v, LfoFrame::default(), 2205);
         let cents = (start / 440.0).log2() * 1200.0;
         assert!(cents > 200.0, "level 57 should open well sharp, measured {cents:.0} cents");
@@ -4305,8 +4375,7 @@ mod tests {
     fn note_peak(preset: &PatchPreset, note: u8, vel: u8, secs: f64) -> f32 {
         let defaults = Dx7Synth::new();
         let mut voice = DxVoice::new(44100.0);
-        voice.note_on(note, vel, preset, defaults.brightness(), defaults.attack_scale(),
-            defaults.decay_scale(), defaults.sustain_scale(), defaults.release_scale(), 1);
+        voice.note_on(note, vel, preset, defaults.brightness(), &EnvKnobs::read(&defaults.params), 1);
         let mut lfo = Lfo::new(44100.0);
         lfo.configure(&preset.lfo);
         lfo.keydown();
@@ -4377,7 +4446,7 @@ mod tests {
     /// the neutral settings that make a comparison exact.
     fn keyed(preset: &PatchPreset, note: u8) -> DxVoice {
         let mut v = DxVoice::new(SR);
-        v.note_on(note, 100, preset, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        v.note_on(note, 100, preset, 1.0, &UNITY, 1);
         v
     }
 
@@ -4469,7 +4538,7 @@ mod tests {
             };
             let first = window(&mut v);
             for _ in 0..1017 { v.tick(LfoFrame::default()); }
-            v.note_on(60, 100, preset, 1.0, 1.0, 1.0, 1.0, 1.0, 2);
+            v.note_on(60, 100, preset, 1.0, &UNITY, 2);
             let second = window(&mut v);
             (first, second)
         };
@@ -4605,18 +4674,18 @@ mod tests {
         let out = process_buffers(&mut s, &[note_on(60, 100, 0)], 4);
 
         let mut voice = DxVoice::new(44100.0);
-        voice.note_on(60, 100, &preset, s.brightness(), s.attack_scale(),
-            s.decay_scale(), s.sustain_scale(), s.release_scale(), 1);
+        voice.note_on(60, 100, &preset, s.brightness(), &EnvKnobs::read(&s.params), 1);
         assert_eq!(voice.feedback_amount, feedback_depth(7));
         // Sample for sample, not close to: the output stage is exactly the
-        // voice times the gain knob times the headroom trim, with the
-        // saturator sitting below its knee and therefore doing nothing.
-        // Knob and trim are folded into one factor before the loop, so they
-        // are bracketed the same way here — float multiplication does not
-        // associate, and this comparison is exact.
+        // voice times the gain knob times the headroom trim, through the
+        // output coupling, with the saturator sitting below its knee and
+        // therefore doing nothing. Knob and trim are folded into one factor
+        // before the loop, so they are bracketed the same way here — float
+        // multiplication does not associate, and this comparison is exact.
         let out_gain = PARAM_DEFAULTS[P_GAIN] * OUTPUT_TRIM;
+        let mut coupling = Coupling::new(44100.0);
         let want: Vec<f32> = (0..out.len())
-            .map(|_| voice.tick(LfoFrame::default()) * out_gain)
+            .map(|_| coupling.tick(0, voice.tick(LfoFrame::default()) * out_gain))
             .collect();
         assert_eq!(out, want, "the centred knob must render the patch as authored");
 
@@ -4694,6 +4763,25 @@ mod tests {
             "the envelope has not opened: {} dB", op.envelope.atten_db);
         assert_eq!(op.phase, 0.0, "a DC operator must not accumulate phase");
         op
+    }
+
+    #[test]
+    fn the_operator_sine_is_the_true_sine() {
+        // Across many cycles either side of zero — feedback and deep
+        // modulation push the phase well outside one cycle — and at the fold
+        // points, where a slip would show as a step.
+        let mut worst: f64 = 0.0;
+        for i in -200_000..=200_000 {
+            let x = f64::from(i) * 0.000_731 * TWO_PI;
+            worst = worst.max((sine(x) - x.sin()).abs());
+        }
+        for quarter in -40..=40 {
+            let x = f64::from(quarter) * TWO_PI / 4.0;
+            for nudge in [-1e-9, 0.0, 1e-9] {
+                worst = worst.max((sine(x + nudge) - (x + nudge).sin()).abs());
+            }
+        }
+        assert!(worst < 1e-10, "the operator's sine is {worst} from the true sine");
     }
 
     #[test]
@@ -4813,7 +4901,7 @@ mod tests {
 
         let render = |patch: &PatchPreset| {
             let mut v = DxVoice::new(sr);
-            v.note_on(60, 100, patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+            v.note_on(60, 100, patch, 1.0, &UNITY, 1);
             for _ in 0..8192 {
                 v.tick(LfoFrame::default());
             }
@@ -4885,9 +4973,9 @@ mod tests {
         assert_eq!(patch.lfo.amp_mod_depth(), 0.0);
 
         let mut modulated = DxVoice::new(SR);
-        modulated.note_on(60, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        modulated.note_on(60, 100, &patch, 1.0, &UNITY, 1);
         let mut still = DxVoice::new(SR);
-        still.note_on(60, 100, &patch, 1.0, 1.0, 1.0, 1.0, 1.0, 1);
+        still.note_on(60, 100, &patch, 1.0, &UNITY, 1);
 
         let mut lfo = Lfo::new(SR);
         lfo.configure(&LfoPreset { speed: 60, delay: 0, ..LfoPreset::neutral() });
@@ -4914,15 +5002,8 @@ mod tests {
     /// above -60 dB when the render runs out, which is what a patch holding at a
     /// nonzero L3 does.
     fn carrier_decay(op: &OpPreset, note: u8, secs: f64) -> (f64, f64) {
-        let defaults = Dx7Synth::new();
         let mut env = DxEnvelope::new(SR);
-        env.set_from_preset_scaled(op.rates, op.levels, scale_rate(note, op.rate_scaling));
-        env.scale_sustain(defaults.sustain_scale());
-        env.scale_times(
-            defaults.attack_scale(),
-            defaults.decay_scale(),
-            defaults.release_scale(),
-        );
+        env.configure(op, note, &EnvKnobs::read(&PARAM_DEFAULTS), false);
         env.trigger();
         // Attenuation in dB below full scale, so the arithmetic is subtraction
         // rather than a log of a ratio.
@@ -5383,8 +5464,15 @@ mod tests {
                 // on sounding into the ramp and stops at the end of it. A hard
                 // cut would be silent from the next sample; a release would run
                 // on for seconds.
+                // Stopped is where the last wave is: what can follow the ramp
+                // is the output coupling letting go of the offset the voice
+                // ended on — one sign, falling, the way a capacitor empties,
+                // which no voice plays.
                 let tail = &audio[switch..];
-                let stopped_after = tail.iter().rposition(|&v| v != 0.0).map_or(0, |i| i + 1);
+                let sounding = |i: usize| {
+                    tail[i] != 0.0 && (tail[i].signum() != tail[i - 1].signum() || tail[i].abs() > tail[i - 1].abs())
+                };
+                let stopped_after = (1..tail.len()).rev().find(|&i| sounding(i)).map_or(0, |i| i + 1);
                 assert!(stopped_after <= ramp_length(),
                     "{name} took {stopped_after} samples to stop after a {what} change, \
                      longer than the {} the ramp is", ramp_length());

@@ -150,6 +150,10 @@
 
 use std::f64::consts::{PI, TAU};
 
+use crate::glide::{Smoother, SMOOTH_SECONDS};
+use crate::noise::mix32;
+use crate::oversample::Oversampler;
+
 // ---------------------------------------------------------------------------
 // The shape of the thing
 // ---------------------------------------------------------------------------
@@ -163,11 +167,6 @@ const DENORMAL_FLOOR: f64 = 1.0e-30;
 /// number.
 const DC_BLOCK_HZ: f64 = 12.0;
 
-/// How long a smoothed gain takes to arrive, in seconds.
-const SMOOTH_SECONDS: f64 = 0.015;
-/// Below this a smoother chasing zero *is* zero, so that a control asked for
-/// nothing gives nothing rather than a millionth of something.
-const SMOOTH_SNAP: f64 = 1.0e-6;
 
 /// How long the wow line takes to fade in or out when the mechanical
 /// controls leave or reach zero, in seconds.
@@ -503,6 +502,46 @@ pub fn auto_makeup_db(params: &[f32]) -> f64 {
     Medium::cook(at(params, PARAM_DRIVE), at(params, PARAM_SAT), at(params, PARAM_BIAS)).makeup_db
 }
 
+/// The gain the output is multiplied by, in decibels: the medium's makeup
+/// while it is automatic, the trim knob while it is not.
+fn output_db(params: &[f32], medium: &Medium) -> f64 {
+    if auto_makeup_on(params) {
+        medium.makeup_db
+    } else {
+        f64::from(at(params, PARAM_TRIM_DB))
+    }
+}
+
+/// The steps one cycle of [`transfer_loop`]'s sine takes: a 100 Hz cycle at
+/// the doubled rate of a 48 kHz host, where the solver runs.
+const LOOP_STEPS: usize = 960;
+
+/// The medium's transfer at these settings, for a picture: one cycle of a
+/// full-scale sine through the same solver the sound runs, after the gain
+/// the output takes, as `(input, output)` pairs going round the loop the
+/// hysteresis traces. Slow and low, where the record EQ and its exact
+/// inverse leave the field alone, so this is the medium and nothing else —
+/// and it is measured, not drawn from a formula, because the loop has none.
+/// A cycle in first so the remanence has settled. Not for the audio thread:
+/// it allocates.
+#[must_use]
+pub fn transfer_loop(params: &[f32], points: usize) -> Vec<(f64, f64)> {
+    let medium = Medium::cook(at(params, PARAM_DRIVE), at(params, PARAM_SAT), at(params, PARAM_BIAS));
+    let gain = 10f64.powf(output_db(params, &medium) / 20.0);
+    let step = 1.0 / (LOOP_STEPS as f64 * 100.0);
+    let mut hysteresis = Hysteresis::default();
+    let every = (LOOP_STEPS / points.max(1)).max(1);
+    let mut out = Vec::with_capacity(LOOP_STEPS / every + 1);
+    for n in 0..=2 * LOOP_STEPS {
+        let h = (TAU * n as f64 / LOOP_STEPS as f64).sin();
+        let m = hysteresis.step(h, step, &medium);
+        if n >= LOOP_STEPS && (n - LOOP_STEPS).is_multiple_of(every) {
+            out.push((h, m * gain));
+        }
+    }
+    out
+}
+
 /// Wow's depth at a knob position, as a percentage of tape speed.
 #[must_use]
 pub fn wow_percent(knob_percent: f32) -> f64 {
@@ -601,42 +640,6 @@ fn flush(x: f64) -> f64 {
         0.0
     } else {
         x
-    }
-}
-
-/// A one-pole smoother chasing a target.
-#[derive(Clone, Copy, Default)]
-struct Smoother {
-    value: f64,
-    target: f64,
-}
-
-impl Smoother {
-    fn snap(&mut self, value: f64) {
-        self.value = value;
-        self.target = value;
-    }
-
-    #[inline]
-    fn advance(&mut self, a: f64) -> f64 {
-        self.value += a * (self.target - self.value);
-        if self.target == 0.0 && self.value.abs() < SMOOTH_SNAP {
-            self.value = 0.0;
-        }
-        self.value
-    }
-
-    /// A linear ramp rather than a one-pole, for the one control that has to
-    /// *arrive* rather than approach: the wobbling line is either in the path
-    /// or bypassed, and "asymptotically bypassed" is not bypassed.
-    #[inline]
-    fn advance_linear(&mut self, step: f64) -> f64 {
-        if self.value < self.target {
-            self.value = (self.value + step).min(self.target);
-        } else if self.value > self.target {
-            self.value = (self.value - step).max(self.target);
-        }
-        self.value
     }
 }
 
@@ -846,15 +849,8 @@ impl DcBlock {
 }
 
 // ── Noise ──
-
-#[inline]
-fn mix32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^ (x >> 16)
-}
+//
+// A mix of a counter (the crate's shared `mix32`), one stream per channel.
 
 /// What the Kellet sum has to be multiplied by to come out at unit RMS.
 /// Measured over ten seconds of it, because the filter's own gain is not a
@@ -963,152 +959,6 @@ impl Line {
         let c3 = (d + 1.0) * d * (d - 1.0) / 6.0;
         c0.mul_add(ym1, c1.mul_add(y0, c2.mul_add(y1, c3 * y2)))
     }
-}
-
-// ---------------------------------------------------------------------------
-// Two times, and the filter that gets us there
-// ---------------------------------------------------------------------------
-
-/// The oversampling filter, minimum phase.
-///
-/// A 31-tap Kaiser halfband — passband to 0.38 of the base rate flat within
-/// 0.006 dB, stopband from 0.62 of it down 67.7 dB — factored into its
-/// minimum-phase form. The linear-phase original carries 15 samples of delay
-/// at the doubled rate; this carries 2.4 at the base rate for the
-/// interpolator and decimator *together*, and this box does not report
-/// latency because nothing in it has any worth reporting.
-///
-/// Two times and not sixteen. The paper's 16× exists to host a real 55 kHz
-/// bias tone and we do not have one, so the requirement collapses to alias
-/// rejection: measured on two tones at 5.5 and 7.1 kHz at −6 dBFS each with
-/// the drive at maximum, the worst non-harmonic product is −63.8 dBc at 2×
-/// against −45.6 dBc at 1×.
-const HALFBAND: [f64; 31] = [
-    1.722_128_518_035_795e-2,
-    1.031_713_265_776_887e-1,
-    2.802_271_107_654_785e-1,
-    4.254_891_154_434_087e-1,
-    3.355_661_815_319_846e-1,
-    2.138_983_797_885_064e-2,
-    -2.015_341_864_008_128e-1,
-    -1.074_905_527_224_605e-1,
-    1.019_466_484_434_758e-1,
-    1.057_979_381_183_314e-1,
-    -4.899_980_165_754_101e-2,
-    -8.518_021_939_915_828e-2,
-    2.247_233_790_419_471e-2,
-    6.308_862_430_681_114e-2,
-    -9.808_305_096_766_16e-3,
-    -4.404_752_713_683_208e-2,
-    4.253_780_722_500_224e-3,
-    2.903_634_892_482_064e-2,
-    -2.158_439_817_612_334e-3,
-    -1.794_315_313_340_966e-2,
-    1.544_559_997_153_264e-3,
-    1.026_676_736_013_755e-2,
-    -1.369_931_879_800_565e-3,
-    -5.291_189_639_242_592e-3,
-    1.274_511_352_487_694e-3,
-    2.443_846_156_775_288e-3,
-    -9.863_837_090_284_282e-4,
-    -9.395_974_451_021_351e-4,
-    6.208_499_520_409_597e-4,
-    2.424_183_024_190_434e-4,
-    -3.042_009_811_501_558e-4,
-];
-
-/// How many taps the halfband has, and how long each polyphase branch is.
-const TAPS: usize = HALFBAND.len();
-const BRANCH: usize = TAPS.div_ceil(2);
-
-/// The two polyphase branches of the interpolator, already doubled for the
-/// gain a zero-stuffed upsampler loses.
-const UP_EVEN: [f64; BRANCH] = up_branch(0);
-const UP_ODD: [f64; BRANCH] = up_branch(1);
-
-const fn up_branch(phase: usize) -> [f64; BRANCH] {
-    let mut out = [0.0; BRANCH];
-    let mut i = 0;
-    while i < BRANCH {
-        let tap = 2 * i + phase;
-        out[i] = if tap < TAPS { 2.0 * HALFBAND[tap] } else { 0.0 };
-        i += 1;
-    }
-    out
-}
-
-/// The interpolator and decimator for one channel.
-///
-/// Both histories are written twice — once at the head and once a window
-/// later — so the dot product is over a contiguous slice and the compiler can
-/// vectorise it, rather than a wrapping index it cannot.
-struct Oversampler {
-    up: [f64; BRANCH * 2],
-    up_pos: usize,
-    down: [f64; TAPS * 2],
-    down_pos: usize,
-}
-
-impl Oversampler {
-    fn new() -> Self {
-        Self { up: [0.0; BRANCH * 2], up_pos: 0, down: [0.0; TAPS * 2], down_pos: 0 }
-    }
-
-    fn clear(&mut self) {
-        self.up = [0.0; BRANCH * 2];
-        self.down = [0.0; TAPS * 2];
-        self.up_pos = 0;
-        self.down_pos = 0;
-    }
-
-    /// One input sample in, two oversampled samples out, in time order.
-    #[inline]
-    fn upsample(&mut self, x: f64) -> (f64, f64) {
-        self.up_pos = if self.up_pos == 0 { BRANCH - 1 } else { self.up_pos - 1 };
-        self.up[self.up_pos] = x;
-        self.up[self.up_pos + BRANCH] = x;
-        let window = &self.up[self.up_pos..self.up_pos + BRANCH];
-        (dot(&UP_EVEN, window), dot(&UP_ODD, window))
-    }
-
-    /// Two oversampled samples in, one output sample out.
-    #[inline]
-    fn downsample(&mut self, first: f64, second: f64) -> f64 {
-        for value in [first, second] {
-            self.down_pos = if self.down_pos == 0 { TAPS - 1 } else { self.down_pos - 1 };
-            self.down[self.down_pos] = value;
-            self.down[self.down_pos + TAPS] = value;
-        }
-        dot(&HALFBAND, &self.down[self.down_pos..self.down_pos + TAPS])
-    }
-}
-
-/// The dot product at the heart of both filters, on four accumulators.
-///
-/// The obvious single-accumulator loop is *latency* bound rather than
-/// throughput bound: every multiply-add waits for the one before it, and at
-/// four cycles apiece a 31-tap filter is 124 cycles of a processor that could
-/// have issued four of them per cycle. Four partial sums break the chain and
-/// measured 40% off the whole effect's cost. The summation order changes,
-/// which is why this is one function and not four hand-unrolled copies.
-#[inline]
-fn dot(h: &[f64], window: &[f64]) -> f64 {
-    let n = h.len().min(window.len());
-    let mut acc = [0.0f64; 4];
-    let mut i = 0;
-    while i + 4 <= n {
-        acc[0] = h[i].mul_add(window[i], acc[0]);
-        acc[1] = h[i + 1].mul_add(window[i + 1], acc[1]);
-        acc[2] = h[i + 2].mul_add(window[i + 2], acc[2]);
-        acc[3] = h[i + 3].mul_add(window[i + 3], acc[3]);
-        i += 4;
-    }
-    let mut tail = 0.0;
-    while i < n {
-        tail = h[i].mul_add(window[i], tail);
-        i += 1;
-    }
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
 }
 
 // ---------------------------------------------------------------------------
@@ -1505,11 +1355,7 @@ impl Tape {
     /// The gain the output is being multiplied by, in decibels.
     #[must_use]
     pub fn makeup_db(&self) -> f64 {
-        if auto_makeup_on(&self.params) {
-            self.medium.makeup_db
-        } else {
-            f64::from(self.params[PARAM_TRIM_DB])
-        }
+        output_db(&self.params, &self.medium)
     }
 
     /// Everything that is settled once per block.
@@ -1710,6 +1556,8 @@ impl Default for Tape {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::level::db_to_gain;
+    use crate::testkit::{fm_deviation, peak, rms, tone_amplitude, track_component};
 
     const FS: f64 = 48_000.0;
     /// The block the tests render in, and the one the engine defaults to.
@@ -1747,6 +1595,23 @@ mod tests {
         tape.set_param_natural(index, value);
     }
 
+    /// The picture's loop is the medium's: odd-symmetric like the model,
+    /// and squashed harder at its peak as the drive goes up.
+    #[test]
+    fn the_transfer_loop_saturates_with_the_drive() {
+        let peak = |drive: f32| {
+            let mut params = default_natural_params();
+            params[PARAM_DRIVE] = drive;
+            let points = transfer_loop(&params, 64);
+            let top = points.iter().map(|p| p.1).fold(f64::MIN, f64::max);
+            let bottom = points.iter().map(|p| p.1).fold(f64::MAX, f64::min);
+            assert!((top + bottom).abs() < 0.05 * top, "not symmetric: {top} {bottom}");
+            top
+        };
+        let (soft, hard) = (peak(0.0), peak(100.0));
+        assert!(hard < soft, "full drive peaks at {hard}, none at {soft}");
+    }
+
     /// Push a mono signal through, in blocks, and answer both channels.
     fn render(tape: &mut Tape, input: &[f32]) -> (Vec<f32>, Vec<f32>) {
         render_stereo(tape, input, input)
@@ -1773,51 +1638,16 @@ mod tests {
         (0..frames).map(|n| (amplitude * (TAU * hz * n as f64 / fs).sin()) as f32).collect()
     }
 
-    fn db_to_amp(db: f64) -> f64 {
-        10f64.powf(db / 20.0)
-    }
-
-    fn peak(x: &[f32]) -> f64 {
-        x.iter().map(|v| f64::from(v.abs())).fold(0.0, f64::max)
-    }
-
-    fn rms(x: &[f32]) -> f64 {
-        if x.is_empty() {
-            return 0.0;
-        }
-        (x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / x.len() as f64).sqrt()
-    }
-
     /// The largest step between neighbouring samples — what a click is.
     fn biggest_step(x: &[f32]) -> f64 {
         x.windows(2).map(|p| f64::from((p[1] - p[0]).abs())).fold(0.0, f64::max)
-    }
-
-    /// The amplitude of one frequency in a window, by a single Hann-windowed
-    /// DFT bin. No FFT crate: one bin is all any of these measurements ask
-    /// for.
-    fn tone_amplitude(x: &[f32], hz: f64, fs: f64) -> f64 {
-        let n = x.len();
-        if n == 0 {
-            return 0.0;
-        }
-        let (mut re, mut im, mut norm) = (0.0f64, 0.0f64, 0.0f64);
-        for (index, sample) in x.iter().enumerate() {
-            let w = 0.5 - 0.5 * (TAU * index as f64 / n as f64).cos();
-            let phase = TAU * hz * index as f64 / fs;
-            let v = f64::from(*sample) * w;
-            re += v * phase.cos();
-            im -= v * phase.sin();
-            norm += w;
-        }
-        2.0 * (re * re + im * im).sqrt() / norm.max(1.0)
     }
 
     /// Render a steady tone and answer the second half of it, which is the
     /// part after every filter and the medium itself have settled.
     fn steady(tape: &mut Tape, hz: f64, db: f64, fs: f64) -> Vec<f32> {
         let frames = 1 << 15;
-        let input = sine(hz, db_to_amp(db), frames + frames / 4, fs);
+        let input = sine(hz, db_to_gain(db), frames + frames / 4, fs);
         let (out, _) = render(tape, &input);
         out[frames / 4..].to_vec()
     }
@@ -1872,7 +1702,7 @@ mod tests {
             }
         }
         let top = out.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1.0e-12);
-        let scale = db_to_amp(peak_db) / top;
+        let scale = db_to_gain(peak_db) / top;
         out.iter().map(|v| (v * scale) as f32).collect()
     }
 
@@ -1885,9 +1715,9 @@ mod tests {
     fn response_db(tape: &mut Tape, hz: f64, fs: f64) -> f64 {
         let frames = if hz < 200.0 { 1 << 16 } else { 1 << 14 };
         let db = -60.0;
-        let input = sine(hz, db_to_amp(db), frames + frames / 4, fs);
+        let input = sine(hz, db_to_gain(db), frames + frames / 4, fs);
         let (out, _) = render(tape, &input);
-        20.0 * (tone_amplitude(&out[frames / 4..], hz, fs) / db_to_amp(db)).log10()
+        20.0 * (tone_amplitude(&out[frames / 4..], hz, fs) / db_to_gain(db)).log10()
     }
 
     /// Where the response falls 3 dB below its 1 kHz value, by bisection.
@@ -1914,12 +1744,12 @@ mod tests {
     /// The instantaneous frequency deviation of a rendered tone, as a
     /// fraction of the carrier, and how much of it sits at one rate.
     ///
-    /// Both borrowed from the delay's tests rather than written twice: the
+    /// Both from the crate's test kit rather than written twice: the
     /// quadrature demodulator is the same instrument either way, and a second
     /// copy is a second thing to get wrong.
     fn deviation_at(out: &[f32], carrier: f64, rate: f64, fs: f64) -> f64 {
-        let track = crate::fx::delay::tests::fm_deviation(out, carrier, fs);
-        crate::fx::delay::tests::track_component(&track, rate, fs) * 100.0
+        let track = fm_deviation(out, carrier, fs);
+        track_component(&track, rate, fs) * 100.0
     }
 
     // ── The null tests ──
@@ -2147,9 +1977,9 @@ mod tests {
             tape.snap();
             let db = -60.0;
             let frames = 1 << 14;
-            let input = sine(1000.0, db_to_amp(db), frames + frames / 4, FS);
+            let input = sine(1000.0, db_to_gain(db), frames + frames / 4, FS);
             let (out, _) = render(&mut tape, &input);
-            let measured = tone_amplitude(&out[frames / 4..], 1000.0, FS) / db_to_amp(db);
+            let measured = tone_amplitude(&out[frames / 4..], 1000.0, FS) / db_to_gain(db);
             let predicted = g0_for(drive, 50.0, bias);
             assert!(
                 (measured - predicted).abs() / predicted < 0.005,
@@ -2177,8 +2007,8 @@ mod tests {
             loud.snap();
             let large = steady(&mut loud, 1000.0, -20.0, FS);
             (
-                (tone_amplitude(&small, 1000.0, FS) / db_to_amp(-60.0))
-                    / (tone_amplitude(&large, 1000.0, FS) / db_to_amp(-20.0)),
+                (tone_amplitude(&small, 1000.0, FS) / db_to_gain(-60.0))
+                    / (tone_amplitude(&large, 1000.0, FS) / db_to_gain(-20.0)),
                 thd_percent(&small, 1000.0, FS),
             )
         };
@@ -2208,7 +2038,7 @@ mod tests {
             set(&mut tape, PARAM_FLUTTER, 0.0);
             set(&mut tape, PARAM_WOW, knob);
             tape.snap();
-            let input = sine(5000.0, db_to_amp(-12.0), (12.0 * FS) as usize, FS);
+            let input = sine(5000.0, db_to_gain(-12.0), (12.0 * FS) as usize, FS);
             let (out, _) = render(&mut tape, &input);
             let out = &out[FS as usize..];
             let asked = wow_percent(knob);
@@ -2237,7 +2067,7 @@ mod tests {
             set(&mut tape, PARAM_WOW, 0.0);
             set(&mut tape, PARAM_FLUTTER, knob);
             tape.snap();
-            let input = sine(5000.0, db_to_amp(-12.0), (12.0 * FS) as usize, FS);
+            let input = sine(5000.0, db_to_gain(-12.0), (12.0 * FS) as usize, FS);
             let (out, _) = render(&mut tape, &input);
             let out = &out[FS as usize..];
             let asked = flutter_percent(knob);
@@ -2266,7 +2096,7 @@ mod tests {
         set(&mut tape, PARAM_WOW, 0.0);
         set(&mut tape, PARAM_FLUTTER, 0.0);
         tape.snap();
-        let input = sine(5000.0, db_to_amp(-12.0), (4.0 * FS) as usize, FS);
+        let input = sine(5000.0, db_to_gain(-12.0), (4.0 * FS) as usize, FS);
         let (out, _) = render(&mut tape, &input);
         let out = &out[FS as usize..];
         for rate in [WOW_HZ, FLUTTER_HZ, SCRAPE_HZ] {
@@ -2284,7 +2114,7 @@ mod tests {
         set(&mut tape, PARAM_WOW, 0.0);
         set(&mut tape, PARAM_FLUTTER, 0.0);
         tape.snap();
-        let input = sine(1000.0, db_to_amp(-6.0), (0.5 * FS) as usize, FS);
+        let input = sine(1000.0, db_to_gain(-6.0), (0.5 * FS) as usize, FS);
         let (settled, _) = render(&mut tape, &input);
         let reference = biggest_step(&settled[BLOCK * 4..]);
 
@@ -2382,14 +2212,14 @@ mod tests {
             set(&mut tape, PARAM_AZIMUTH_DEG, degrees);
             tape.snap();
             let frames = 1 << 14;
-            let input = sine(hz, db_to_amp(-40.0), frames + frames / 4, FS);
+            let input = sine(hz, db_to_gain(-40.0), frames + frames / 4, FS);
             let (left, right) = render(&mut tape, &input);
             let (left, right) = (&left[frames / 4..], &right[frames / 4..]);
             20.0 * (tone_amplitude(left, hz, FS) / tone_amplitude(right, hz, FS)).log10()
         };
         // True: the two channels are the same signal, bit for bit.
         let mut tape = still(FS);
-        let input = sine(9_000.0, db_to_amp(-20.0), 4096, FS);
+        let input = sine(9_000.0, db_to_gain(-20.0), 4096, FS);
         let (left, right) = render(&mut tape, &input);
         assert_eq!(left, right, "the channels differ with the azimuth true");
 
@@ -2405,7 +2235,7 @@ mod tests {
         set(&mut tape, PARAM_AZIMUTH_DEG, 1.0);
         tape.snap();
         let frames = 1 << 14;
-        let input = sine(10_000.0, db_to_amp(-20.0), frames + frames / 4, FS);
+        let input = sine(10_000.0, db_to_gain(-20.0), frames + frames / 4, FS);
         let (left, right) = render(&mut tape, &input);
         let sum: Vec<f32> = left[frames / 4..]
             .iter()
@@ -2455,7 +2285,7 @@ mod tests {
             set(&mut tape, PARAM_DRIVE, drive);
             tape.snap();
             let frames = 1 << 15;
-            let amplitude = db_to_amp(-6.0);
+            let amplitude = db_to_gain(-6.0);
             let input: Vec<f32> = (0..frames + frames / 4)
                 .map(|i| {
                     let t = i as f64 / FS;
@@ -2650,10 +2480,10 @@ mod tests {
             let mut tape = still(fs);
             let out = steady(&mut tape, 1000.0, -12.0, fs);
             let thd = thd_percent(&out, 1000.0, fs);
-            let gain = 20.0 * (tone_amplitude(&out, 1000.0, fs) / db_to_amp(-12.0)).log10();
+            let gain = 20.0 * (tone_amplitude(&out, 1000.0, fs) / db_to_gain(-12.0)).log10();
 
             let mut wobbling = Tape::new(fs);
-            let input = sine(5000.0, db_to_amp(-12.0), (12.0 * fs) as usize, fs);
+            let input = sine(5000.0, db_to_gain(-12.0), (12.0 * fs) as usize, fs);
             let (rendered, _) = render(&mut wobbling, &input);
             let wow = deviation_at(&rendered[fs as usize..], 5000.0, WOW_HZ, fs);
 

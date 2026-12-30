@@ -36,12 +36,30 @@ impl App {
 
     /// One message off the wire: a deck control, or a performance.
     pub(crate) fn handle_tap(&mut self, tap: phosphor_app::surface::pads::Tap) {
+        // A learned knob or the Deck is a hand on a knob: what it turns may
+        // be recorded, at the moment the message arrived.
+        let stamp = tap.message.received_micros.unwrap_or_else(phosphor_midi::clock::now_micros);
+        self.open_input(stamp);
+        self.route_tap(tap);
+        self.close_input();
+    }
+
+    /// [`Self::handle_tap`]'s message, routed.
+    fn route_tap(&mut self, tap: phosphor_app::surface::pads::Tap) {
         // The Phosphor Deck's controls come from its own port and are the
         // deck's, never a performance.
         if tap.deck && self.handle_deck_message(tap.message.message_type) {
             return;
         }
-        self.handle_tap_event(tap.message.message_type, tap.message.received_micros);
+        // A controller's learned knob or pad, or the answer to a learn that
+        // is waiting for one: the app's to act on, and not a note to record
+        // or practise. See `midi_learn`.
+        if self.handle_learn_tap(tap) {
+            return;
+        }
+        if self.handle_tap_event(tap.message.message_type, tap.message.received_micros) {
+            self.capture_played(&tap.message);
+        }
     }
 
     /// One message from the tap, routed.
@@ -51,7 +69,17 @@ impl App {
     /// room, the progression editor's learn, the sampler's source mode —
     /// are decided here, and a test that reached past them would be
     /// checking a route nobody uses.
-    pub(crate) fn handle_tap_event(&mut self, event: MidiMessageType, stamp: Option<u64>) {
+    ///
+    /// Answers whether the message was a performance — heard by the
+    /// instrument and taken by no mode — which is what Space+K may keep.
+    pub(crate) fn handle_tap_event(&mut self, event: MidiMessageType, stamp: Option<u64>) -> bool {
+        // Which keys are down, whatever takes the note below: the piano
+        // roll lights them under the fingers.
+        match event {
+            MidiMessageType::NoteOn { note, velocity, .. } => self.nav.live_keys.set(note, velocity > 0),
+            MidiMessageType::NoteOff { note, .. } => self.nav.live_keys.set(note, false),
+            _ => {}
+        }
         // The practice room hears everything while it is running: the
         // judge needs the arrival stamp, and a drilled note should not
         // also step-record.
@@ -65,7 +93,7 @@ impl App {
                 }
                 _ => {}
             }
-            return;
+            return false;
         }
         // The sampler's source mode takes it too, and for the same reason
         // twice over: the keys are a performance being recorded into a pad,
@@ -83,7 +111,7 @@ impl App {
                 }
                 _ => {}
             }
-            return;
+            return false;
         }
         // Root-learn takes it next: with `R` armed, the next key played is
         // an answer to a question the zone asked, so it must not also walk
@@ -96,7 +124,28 @@ impl App {
                     self.learn_zone_root(note);
                 }
             }
-            return;
+            return false;
+        }
+        // The Tonnetz learning a pad grid takes it the same way: the two
+        // pads asked for are answers, and still sound.
+        if self.pad_learn_armed() {
+            if let MidiMessageType::NoteOn { note, velocity, .. } = event {
+                if velocity > 0 {
+                    self.learn_pad(note);
+                }
+            }
+            return false;
+        }
+        // The ruler's chord row takes it while it listens for a chord: a
+        // chord played to be named should not also step-record.
+        if self.nav.ruler.learn.is_some() {
+            match event {
+                MidiMessageType::NoteOn { note, velocity: 0, .. }
+                | MidiMessageType::NoteOff { note, .. } => self.chord_learn_note(note, false),
+                MidiMessageType::NoteOn { note, .. } => self.chord_learn_note(note, true),
+                _ => {}
+            }
+            return false;
         }
         // The progression editor's learn mode takes the stream while it
         // is listening — a chord played to be captured should not also
@@ -114,7 +163,7 @@ impl App {
                 }
                 _ => {}
             }
-            return;
+            return false;
         }
         match event {
             // A note-on with no velocity is a note-off; every controller
@@ -131,6 +180,10 @@ impl App {
             }
             _ => {}
         }
+        // Played to the instrument and to nothing else: Space+K may keep
+        // it — unless the practice room is open, whose drills are not
+        // music the song asked for.
+        !self.nav.practice.open
     }
 
     /// One more note the recorder may be holding — see
@@ -138,13 +191,19 @@ impl App {
     /// does, so counting here is how undo knows an in-flight pass exists
     /// without asking the audio thread.
     pub(crate) fn observe_note_for_recording_undo(&mut self) {
-        let transport = &self.engine.transport;
-        if transport.is_recording()
-            && transport.is_playing()
-            && self.nav.tracks.iter().any(|t| t.armed && t.is_live())
-        {
+        if self.recorder_takes_notes() {
             self.live_take_notes += 1;
         }
+    }
+
+    /// Whether what is played now goes into a take: recording, rolling, and
+    /// a track armed to take it. A scan of the tracks per message — a few
+    /// dozen rows, on the UI thread.
+    pub(crate) fn recorder_takes_notes(&self) -> bool {
+        let transport = &self.engine.transport;
+        transport.is_recording()
+            && transport.is_playing()
+            && self.nav.tracks.iter().any(|t| t.armed && t.is_live())
     }
 
     /// Whether the track under the cursor is waiting to be played into.

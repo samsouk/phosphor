@@ -76,10 +76,13 @@ mod tests {
         app.add_midi_fx(ti, MidiFxType::Arp);
         let outcome = app.nav.add_fx(crate::state::FxType::Eq);
         app.apply_fx_add(outcome);
-        assert_eq!(app.nav.rack_len(), 2);
+        // ...and then the sends block: a row a return, + new return.
+        assert_eq!(app.nav.rack_len(), 2 + 2 + 1);
         assert_eq!(app.nav.rack_slot_at(0), Some(RackSlot::Midi(0)));
         assert_eq!(app.nav.rack_slot_at(1), Some(RackSlot::Audio(0)));
-        assert_eq!(app.nav.rack_slot_at(2), None);
+        assert_eq!(app.nav.rack_slot_at(2), Some(RackSlot::Send(phosphor_core::fx::ReturnSlot::at(0))));
+        assert_eq!(app.nav.rack_slot_at(4), Some(RackSlot::NewReturn));
+        assert_eq!(app.nav.rack_slot_at(5), None);
         let _ = ti;
     }
 
@@ -106,8 +109,7 @@ mod tests {
             kind: "chordizer-9000".into(),
             bypass: false,
             params: vec![1.0],
-            chords: Vec::new(),
-            chords_name: String::new(),
+            ..crate::session::SessionFx::default()
         };
         let (rack, dropped) = crate::session::midi_fx_from_session(&[alien]);
         assert!(rack.is_empty());
@@ -162,11 +164,12 @@ mod tests {
             has_content: true,
             start_tick: 0,
             length_ticks: bar,
-            notes: vec![phosphor_core::clip::NoteSnapshot {
-                note, velocity: 100, start_tick: 0, duration_ticks: bar - 60, muted: false,
-            }],
+            notes: vec![phosphor_core::clip::NoteSnapshot::new(note, 100, 0, bar - 60)],
             hidden_notes: Vec::new(),
             controls: Vec::new(),
+            audio: None,
+            loop_ticks: None,
+            link: None,
         });
         app.nav.open_clip_view(ti, 0);
     }
@@ -260,8 +263,7 @@ mod tests {
             kind: "chord".into(),
             bypass: false,
             params: vec![0.0, 0.0, 1.0, 0.0, 60.0, 1.0, 0.0],
-            chords: Vec::new(),
-            chords_name: String::new(),
+            ..crate::session::SessionFx::default()
         };
         let (rack, dropped) = crate::session::midi_fx_from_session(&[old]);
         assert_eq!(dropped, 0);

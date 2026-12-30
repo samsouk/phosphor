@@ -1807,7 +1807,15 @@ mod tests {
         let mut app = sampler_app();
         press(&mut app, KeyCode::Char('i'));
         assert!(app.nav.instrument_modal.open, "`i` did not ask");
-        let items = app.nav.instrument_modal.items();
+        // Every family the picker offers, every row of each.
+        let modal = &app.nav.instrument_modal;
+        let mut items: Vec<InstrumentType> = modal
+            .families()
+            .iter()
+            .flat_map(|&f| modal.family_items(f, app.nav.add_plugins()))
+            .filter_map(|i| i.pick()?.instrument_type())
+            .collect();
+        items.dedup();
         assert!(!items.contains(&InstrumentType::Sequencer), "the sequencer is not an instrument");
         assert!(
             !items.contains(&InstrumentType::Sampler),
@@ -1831,7 +1839,7 @@ mod tests {
         assert!(app.nav.sampler_source.is_some(), "the mode did not start");
         let commands = app.drain_mixer_commands();
         assert!(
-            commands.iter().any(|c| matches!(c, MixerCommand::SetInstrument { .. })),
+            commands.iter().any(|c| matches!(c, MixerCommand::InstallInstrument { .. })),
             "the track never took the instrument",
         );
         assert!(
@@ -1863,7 +1871,10 @@ mod tests {
     fn the_pad_remembers_its_instrument_and_its_panel() {
         let mut app = sampler_app();
         press(&mut app, KeyCode::Char('i'));
-        press(&mut app, KeyCode::Char('j')); // Drum Rack
+        // The Drum Rack: over to the families, down to Drums, back in.
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Enter);
         let pad = sampler_state(&app).cursor;
         let source = sampler_state(&app).pads[pad].source.clone().expect("no memory");
@@ -1873,8 +1884,8 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('i'));
         assert_eq!(
-            app.nav.instrument_modal.selected(),
-            InstrumentType::DrumRack,
+            app.nav.instrument_modal.selected_instrument(),
+            Some(InstrumentType::DrumRack),
             "the picker did not open on the pad's own instrument",
         );
     }
@@ -1893,7 +1904,7 @@ mod tests {
         assert!(app.nav.sampler_source.is_none(), "esc did not leave the mode");
         let commands = app.drain_mixer_commands();
         assert!(
-            commands.iter().any(|c| matches!(c, MixerCommand::SetInstrument { .. })),
+            commands.iter().any(|c| matches!(c, MixerCommand::InstallInstrument { .. })),
             "the sampler never came back",
         );
         let replayed = commands
@@ -2187,7 +2198,11 @@ mod tests {
         press(&mut bare, KeyCode::Char('r'));
 
         let mut chorded = sampler_app();
-        chorded.add_midi_fx(chorded.nav.track_cursor, crate::state::MidiFxType::Chord);
+        // The add menu refuses a chord device on pads now; a song from
+        // before that carries one still plays it, and that is the rack
+        // installed here.
+        let ti = chorded.nav.track_cursor;
+        chorded.apply_midi_fx_slice(ti, &[crate::state::MidiFxInstance::new(crate::state::MidiFxType::Chord)]);
         press(&mut chorded, KeyCode::Char('i'));
         press(&mut chorded, KeyCode::Enter);
         press(&mut chorded, KeyCode::Char('r'));
@@ -2324,7 +2339,9 @@ mod tests {
         let text = screen(&app, 120, 40);
         assert!(text.contains("Phosphor Synth"), "the panel does not name it:\n{text}");
         assert!(text.contains("source for pad C4"), "no word on whose panel it is:\n{text}");
-        assert!(text.contains("patch"), "the source's first control is missing:\n{text}");
+        // The patch control reads its place in its bank, the bank on the
+        // rule over it.
+        assert!(text.contains("bank P of 5"), "the source's first control is missing:\n{text}");
         assert!(
             !text.contains("\u{00b7} 2 controls"),
             "the sampler's two globals are still the panel:\n{text}",
@@ -2392,8 +2409,8 @@ mod tests {
     fn the_patch_selector_in_source_mode_loads_the_whole_panel() {
         let mut app = sampler_app();
         press(&mut app, KeyCode::Char('i'));
-        for _ in 0..6 {
-            press(&mut app, KeyCode::Char('j')); // down to the Rhodes
+        for _ in 0..11 {
+            press(&mut app, KeyCode::Char('j')); // down to the Rhodes, past Phosphor's two and the analog polys
         }
         press(&mut app, KeyCode::Enter);
         assert_eq!(
@@ -2573,8 +2590,9 @@ mod tests {
         let mut app = sampler_app();
         let globals = sampler_globals(&app);
         press(&mut app, KeyCode::Char('i'));
-        press(&mut app, KeyCode::Char('j'));
-        press(&mut app, KeyCode::Char('j')); // the DX7, which has scores of controls
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Char('j')); // the DX7, which has scores of controls
+        }
         press(&mut app, KeyCode::Enter);
         tab_to_panel(&mut app);
         for _ in 0..40 {
@@ -2612,8 +2630,9 @@ mod tests {
 
         // Into the mode on the DX7, and straight back out again.
         press(&mut app, KeyCode::Char('i'));
-        press(&mut app, KeyCode::Char('j'));
-        press(&mut app, KeyCode::Char('j')); // DX7
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Char('j')); // DX7, past Phosphor's two and the analog polys
+        }
         press(&mut app, KeyCode::Enter);
         back_to_pads(&mut app);
         press(&mut app, KeyCode::Esc);
@@ -2680,8 +2699,9 @@ mod tests {
         assert!(text.contains("record this pad from"), "the plain title is gone:\n{text}");
         assert!(!text.contains("this pad's source"), "a fresh pad was marked:\n{text}");
 
-        press(&mut app, KeyCode::Char('j'));
-        press(&mut app, KeyCode::Char('j')); // DX7
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Char('j')); // DX7, past Phosphor's two and the analog polys
+        }
         press(&mut app, KeyCode::Enter);
         back_to_pads(&mut app);
         press(&mut app, KeyCode::Esc);
@@ -2712,8 +2732,9 @@ mod tests {
     fn a_player_who_tweaked_the_dx7_gets_the_dx7_they_tweaked() {
         let mut app = sampler_app();
         press(&mut app, KeyCode::Char('i'));
-        press(&mut app, KeyCode::Char('j'));
-        press(&mut app, KeyCode::Char('j')); // DX7
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Char('j')); // DX7, past Phosphor's two and the analog polys
+        }
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.nav.sampler_source.as_deref().map(|m| m.instrument),
@@ -2733,6 +2754,9 @@ mod tests {
 
         // `i` again on the same pad, same instrument: the tweak is what comes
         // back, not the defaults and not the numbers the mode started with.
+        // `i` is the pad map's key, so back there first: on the panel,
+        // Enter holds a control.
+        back_to_pads(&mut app);
         press(&mut app, KeyCode::Char('i'));
         press(&mut app, KeyCode::Enter);
         assert_eq!(source_params(&app), dialled, "the second visit lost the tweak");
@@ -2745,8 +2769,8 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(source_params(&app), dialled, "a round trip through the sampler lost it");
         assert_eq!(
-            app.nav.instrument_modal.selected(),
-            InstrumentType::DX7,
+            app.nav.instrument_modal.selected_instrument(),
+            Some(InstrumentType::DX7),
             "the picker stopped opening on the pad's own instrument",
         );
     }
@@ -3618,7 +3642,7 @@ mod tests {
         assert!(
             commands.iter().any(|c| matches!(
                 c,
-                MixerCommand::SetSamplerChild { child: Some(_), .. }
+                MixerCommand::InstallSamplerChild { child: Some(_), .. }
             )),
             "the engine never got the child",
         );
@@ -3659,7 +3683,10 @@ mod tests {
         // Another pad, another instrument, another phrase.
         app.sampler_follow_note(64);
         press(&mut app, KeyCode::Char('i'));
-        press(&mut app, KeyCode::Char('j')); // Drum Rack
+        // The Drum Rack: over to the families, down to Drums, back in.
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('p'));
         let _ = app.drain_mixer_commands();
@@ -3678,7 +3705,7 @@ mod tests {
         assert!(
             app.drain_mixer_commands()
                 .iter()
-                .any(|c| matches!(c, MixerCommand::SetSamplerChild { child: Some(_), .. })),
+                .any(|c| matches!(c, MixerCommand::InstallSamplerChild { child: Some(_), .. })),
             "the engine kept the old child",
         );
 
@@ -3687,7 +3714,10 @@ mod tests {
         // that is playing through it.
         app.sampler_follow_note(67);
         press(&mut app, KeyCode::Char('i'));
-        press(&mut app, KeyCode::Char('j')); // Drum Rack again
+        // The Drum Rack again, the same way.
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('p'));
         let _ = app.drain_mixer_commands();
@@ -3695,8 +3725,8 @@ mod tests {
         assert!(
             !app.drain_mixer_commands()
                 .iter()
-                .any(|c| matches!(c, MixerCommand::SetSamplerChild { .. })),
-            "an unchanged child was rebuilt on the audio thread",
+                .any(|c| matches!(c, MixerCommand::SetSamplerChild { .. } | MixerCommand::InstallSamplerChild { .. })),
+            "an unchanged child was rebuilt",
         );
     }
 
@@ -3779,7 +3809,7 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|c| matches!(c, MixerCommand::SetSamplerChild { child: None, .. })),
+                .any(|c| matches!(c, MixerCommand::InstallSamplerChild { child: None, .. })),
             "undo left the child in the engine",
         );
 
@@ -3802,7 +3832,7 @@ mod tests {
         assert!(
             app.drain_mixer_commands()
                 .iter()
-                .any(|c| matches!(c, MixerCommand::SetSamplerChild { child: Some(_), .. })),
+                .any(|c| matches!(c, MixerCommand::InstallSamplerChild { child: Some(_), .. })),
             "the engine was not given the child back",
         );
     }
@@ -4039,7 +4069,7 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|c| matches!(c, MixerCommand::SetSamplerChild { child: Some(_), .. })),
+                .any(|c| matches!(c, MixerCommand::InstallSamplerChild { child: Some(_), .. })),
             "the reloaded sampler has no child",
         );
         assert!(
@@ -4066,7 +4096,7 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|c| matches!(c, MixerCommand::SetSamplerChild { child: Some(_), .. })),
+                .any(|c| matches!(c, MixerCommand::InstallSamplerChild { child: Some(_), .. })),
             "the fresh sampler came back with no child",
         );
         assert!(

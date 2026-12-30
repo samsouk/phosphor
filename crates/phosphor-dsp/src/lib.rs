@@ -3,19 +3,52 @@
 //! Every DSP component implements the `Plugin` trait from phosphor-plugin.
 //! These are the same plugins users can build — no special treatment.
 
+mod bbd_chorus;
+mod blep;
+mod blit;
+mod bucket;
+mod clock_kernel;
+pub mod cs80;
+mod dc_block;
+mod delay_line;
 pub mod drum_rack;
 pub mod dx7;
 pub mod filter;
+mod frame_delay;
 pub mod fx;
+mod glide;
+mod held_bypass;
 pub mod juno;
 pub mod jupiter;
+mod knob;
+mod ladder;
 pub mod level;
 pub mod memo;
+pub mod meter;
+mod midi;
+mod min_deque;
+mod noise;
+mod note_voices;
 pub mod odyssey;
+pub mod organ;
 pub mod oscillator;
+mod oversample;
 pub mod phatty;
+mod pitch_detect;
 pub mod prophet6;
+pub mod reading;
+pub mod resample;
 pub mod rhodes;
+mod sample_clock;
 pub mod sampler;
+mod slop;
+pub mod spectrum;
+pub mod stretch;
+mod switch;
 pub mod synth;
 pub mod teo5;
+#[cfg(test)]
+mod testkit;
+mod turns;
+pub mod wavetable;
+mod word;

@@ -118,13 +118,14 @@ impl App {
         let Some(instrument) = self.nav.preset_modal.instrument else { return };
         let Some(dir) = self.preset_dir().map(std::path::Path::to_path_buf) else { return };
         let track_idx = self.nav.preset_modal.track_idx;
-        let Some(params) = self
-            .nav
-            .tracks
-            .get(track_idx)
-            .map(|t| t.synth_params.clone())
-        else {
-            return;
+        let Some(track) = self.nav.tracks.get(track_idx) else { return };
+        let params = track.synth_params.clone();
+        let extra = match phosphor_app::wavetable::saved::preset_extra(track) {
+            Ok(extra) => extra,
+            Err(e) => {
+                self.status_message = Some((format!("preset not saved: {e}"), std::time::Instant::now()));
+                return;
+            }
         };
 
         // Re-read rather than trusting the list the modal is showing: the
@@ -139,7 +140,7 @@ impl App {
             }
         };
 
-        let outcome = match bank.store(name, instrument, &params) {
+        let outcome = match bank.store_with(name, instrument, &params, extra) {
             Ok(o) => o,
             Err(e) => {
                 self.status_message =
@@ -220,16 +221,25 @@ impl App {
         };
 
         let name = bank.presets[index].name.clone();
-        let undo_before = self.nav.undo_checkpoint(
-            crate::state::undo::UndoScope::SynthParams { track_idx },
-        );
+        // A drum sequencer's rows follow the kit a preset names, and come
+        // back with it on undo.
+        let undo_before = self.nav.undo_checkpoint(self.nav.panel_undo_scope(track_idx, None));
+        let kit = self.nav.rows_kit(track_idx);
         if let Some(track) = self.nav.tracks.get_mut(track_idx) {
             track.synth_params.copy_from_slice(&loaded.params);
+            // A recalled sound is no turn of a knob: the lanes on its
+            // controls stay in charge, as in Ableton.
+            track.automation.forget_seen();
             // A preset is a sound, and a Drum Rack's preset names one of its
             // machines: loading it over a kit of the player's own plays the
             // machine it names. The kit is a knob step (or an undo) away.
             track.kit = None;
+            // A wavetable preset's drawn curves and own tables come with
+            // it; one without plays the defaults.
+            phosphor_app::wavetable::saved::apply_preset_extra(track, loaded.extra.as_ref());
         }
+        self.reconcile_wavetables();
+        self.nav.follow_kit_rows(track_idx, kit);
         // A whole panel in one keypress is one step — and never folded into
         // a knob sweep beside it.
         self.nav.commit_undo(undo_before, "load preset");
@@ -246,7 +256,10 @@ impl App {
                  build no longer has — loading {given}"
             );
         }
-        let note = if loaded.legacy_selectors {
+        let note = if loaded.retired_kit.is_some() {
+            // Said on a line of its own, below.
+            ""
+        } else if loaded.legacy_selectors {
             " (older format: check the patch)"
         } else if !loaded.clamped.is_empty() {
             " (a patch it names is no longer in the bank)"
@@ -258,8 +271,12 @@ impl App {
             "preset loaded: '{name}' ({} controls){note}",
             loaded.params.len()
         ));
-        self.status_message =
-            Some((format!("preset loaded: {name}{note}"), std::time::Instant::now()));
+        // A retired kit has the line to itself, as on a session load.
+        let line = phosphor_app::discrete::retired_note(loaded.retired_kit.as_slice())
+            .unwrap_or_else(|| format!("preset loaded: {name}{note}"));
+        self.status_message = Some((line, std::time::Instant::now()));
+        // Last, so a row that could not follow the kit is what is said.
+        self.send_kit_rows(track_idx);
     }
 
     /// `d` on a preset row: confirm, then delete.
@@ -335,16 +352,6 @@ impl App {
         let Some(mixer_id) = self.nav.tracks.get(track_idx).and_then(|t| t.mixer_id) else {
             return;
         };
-        for (i, &value) in params.iter().enumerate() {
-            let _ = self
-                .engine
-                .shared
-                .mixer_command_tx
-                .send(MixerCommand::SetParameter {
-                    track_id: mixer_id,
-                    param_index: i,
-                    value,
-                });
-        }
+        self.send_built(|out| engine_build::params(mixer_id, params, out));
     }
 }

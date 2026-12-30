@@ -46,9 +46,20 @@ use crate::state::{SeqBand, SeqKnob};
 /// on it says only *when*.
 pub(crate) fn step_knobs(state: &SequencerState) -> &'static [SeqKnob] {
     if state.lane().is_pitched() {
-        &[SeqKnob::Pitch, SeqKnob::Chord, SeqKnob::Voicing, SeqKnob::RootBelow, SeqKnob::Gate]
+        &[
+            SeqKnob::Pitch,
+            SeqKnob::Chord,
+            SeqKnob::Voicing,
+            SeqKnob::RootBelow,
+            SeqKnob::Gate,
+            SeqKnob::Chance,
+            SeqKnob::Hits,
+            SeqKnob::Rot,
+        ]
     } else {
-        &[SeqKnob::Voice, SeqKnob::Mute, SeqKnob::Solo]
+        // A drum step has no pitch or gate of its own, but it has its odds:
+        // a hat that only sometimes ticks is the drum machine's oldest trick.
+        &[SeqKnob::Voice, SeqKnob::Mute, SeqKnob::Solo, SeqKnob::Chance, SeqKnob::Hits, SeqKnob::Rot]
     }
 }
 
@@ -104,6 +115,7 @@ fn knob_ops(state: &SequencerState, knob: SeqKnob, delta: i8, coarse: bool) -> V
             // coarse press is five of them rather than a different control.
             vec![SeqOp::NudgeGate(if coarse { delta.saturating_mul(5) } else { delta })]
         }
+        SeqKnob::Chance => vec![SeqOp::NudgeChance(delta.saturating_mul(if coarse { 25 } else { 5 }))],
         SeqKnob::Voice => {
             let note = state.lane().note;
             let stride = i32::from(delta) * if coarse { 12 } else { 1 };
@@ -116,6 +128,17 @@ fn knob_ops(state: &SequencerState, knob: SeqKnob, delta: i8, coarse: bool) -> V
         SeqKnob::Solo => {
             if state.lane().soloed == up { Vec::new() } else { vec![SeqOp::ToggleLaneSolo] }
         }
+        SeqKnob::Hits => {
+            // From what is on the lane now, so a hand-drawn row picks up
+            // where it is rather than where the knob was last left. A beat's
+            // worth of hits per stride on a sixteen-step bar.
+            let steps = pattern.step_count();
+            let hits = phosphor_app::sequencer::euclid::hit_count(state.lane(), steps) as i32;
+            let stride = i32::from(delta) * if coarse { 4 } else { 1 };
+            let next = (hits + stride).clamp(0, steps as i32);
+            vec![SeqOp::Euclid { hits: next as u8 }]
+        }
+        SeqKnob::Rot => vec![SeqOp::RotateLane(delta)],
         SeqKnob::Length => vec![SeqOp::CycleLength(delta)],
         SeqKnob::Rate => vec![SeqOp::CycleRate(delta)],
         SeqKnob::Swing => vec![SeqOp::NudgeSwing(if coarse { delta.saturating_mul(5) } else { delta })],
@@ -219,9 +242,79 @@ impl App {
             return;
         }
         let ops = knob_ops(state, knob, delta, coarse);
-        for op in ops {
-            self.sequencer_op(op);
+        if knob == SeqKnob::Chance && self.refuse_empty_step() {
+            return;
         }
+        for op in ops {
+            if matches!(op, SeqOp::Euclid { .. } | SeqOp::RotateLane(_)) {
+                self.shape_lane(op);
+            } else {
+                self.sequencer_op(op);
+            }
+        }
+    }
+
+    /// A drum sequencer's rows, after its kit may have moved under them:
+    /// the patterns whose rows moved to the audio thread, and the one thing
+    /// worth saying about it. Nothing at all when no row moved.
+    pub(crate) fn send_kit_rows(&mut self, track_idx: usize) {
+        let Some(followed) = self.nav.kit_rows_followed.take() else { return };
+        for sync in self.nav.sequencer_syncs(track_idx, followed.moved) {
+            let _ = self.engine.shared.mixer_command_tx.send(sync.command());
+        }
+        if let Some(words) = followed.kept {
+            self.flash(words);
+        }
+    }
+
+    /// Respread or turn the lane under the cursor, and say what happened in
+    /// the lane's own name — the hits knob, the rot knob and `<`/`>` all come
+    /// through here, so they cannot word the same change two ways.
+    pub(crate) fn shape_lane(&mut self, op: SeqOp) {
+        let Some(track) = self.nav.current_track() else { return };
+        let Some(state) = track.sequencer.as_deref() else { return };
+        let name = crate::ui::lane_label(state, track.drum_kit(), state.lane_cursor());
+        let steps = state.pattern().step_count();
+        let hits = phosphor_app::sequencer::euclid::hit_count(state.lane(), steps);
+        // At the ends there is nothing to do, and saying why beats a knob
+        // that silently stops: nothing is sent, so nothing lands on undo.
+        let refusal = match op {
+            SeqOp::Euclid { hits: wanted } if usize::from(wanted) == hits && hits == steps => {
+                Some(format!("{steps} hits is every step"))
+            }
+            SeqOp::Euclid { hits: 0 } if hits == 0 => {
+                Some(format!("{name} has no hits \u{00b7} l adds one"))
+            }
+            SeqOp::RotateLane(_) if hits == 0 => {
+                Some(format!("nothing on {name} to turn \u{00b7} n writes a step"))
+            }
+            SeqOp::RotateLane(_)
+                if !phosphor_app::sequencer::euclid::rotation_changes_anything(state.lane(), steps) =>
+            {
+                Some(format!("every step of {name} is the same \u{00b7} nothing to turn"))
+            }
+            _ => None,
+        };
+        if let Some(words) = refusal {
+            self.flash(words);
+            return;
+        }
+        self.sequencer_op(op);
+        // A frozen track was asked about instead; the question is the answer.
+        if self.nav.confirm_modal.open {
+            return;
+        }
+        let message = match op {
+            SeqOp::Euclid { hits } => {
+                format!("{name} \u{00b7} {hits} hits over {steps} \u{00b7} u undoes")
+            }
+            SeqOp::RotateLane(by) => {
+                let to = i32::from(by).rem_euclid(steps as i32) + 1;
+                format!("{name} rotated \u{00b7} step 1 is now step {to}")
+            }
+            _ => return,
+        };
+        self.flash(message);
     }
 
     /// One row down the screen.
@@ -435,8 +528,42 @@ impl App {
             KeyCode::Char('y') => self.sequencer_yank(),
             KeyCode::Char('p') => self.sequencer_paste(),
             KeyCode::Char('X') => self.clear_pattern(),
+            KeyCode::Char('%') => self.sequencer_chance(),
+            // Trig shift, as on an Elektron: the whole row slides a step,
+            // wrapping, whatever band the cursor is standing in.
+            KeyCode::Char('<') => self.shape_lane(SeqOp::RotateLane(-1)),
+            KeyCode::Char('>') => self.shape_lane(SeqOp::RotateLane(1)),
             _ => {}
         }
+    }
+
+    /// `%`: the step under the cursor one rung down the chance ladder, as
+    /// on the piano roll.
+    fn sequencer_chance(&mut self) {
+        if self.refuse_empty_step() {
+            return;
+        }
+        self.sequencer_op(SeqOp::StepChanceDown);
+        let chance = self
+            .nav
+            .current_track()
+            .and_then(|t| t.sequencer.as_deref())
+            .map_or(phosphor_core::chance::ALWAYS, |s| s.step().chance);
+        self.flash(phosphor_app::chance::words(chance));
+    }
+
+    /// A step's chance needs a step: on an empty one, say how to write it
+    /// and answer that the key was refused.
+    fn refuse_empty_step(&mut self) -> bool {
+        let empty = self
+            .nav
+            .current_track()
+            .and_then(|t| t.sequencer.as_deref())
+            .is_none_or(|s| !s.step().on);
+        if empty {
+            self.flash("no step here \u{00b7} n writes one");
+        }
+        empty
     }
 
     /// Whether the pattern on this track is generating notes.
@@ -448,14 +575,22 @@ impl App {
         // machine's start button never needs the machine explained to it.
         // While the transport rolls, `t` is the pattern's mute — stopping the
         // pattern leaves the transport alone, other tracks may be playing.
+        //
+        // A start like any other — with the record switch armed it counts
+        // in — and, like any transport key, a press during the countdown
+        // calls it off.
+        if self.cancel_count_in() {
+            return;
+        }
         if !self.engine.transport.is_playing() {
             self.sequencer_op(SeqOp::SetPlaying(true));
             self.sync_loop_to_transport();
-            self.engine.transport.play();
-            self.status_message = Some((
-                "pattern running · transport started".to_string(),
-                std::time::Instant::now(),
-            ));
+            if !self.roll_from_stopped(super::transport::Roll::Play, Some("")) {
+                self.status_message = Some((
+                    "pattern running · transport started".to_string(),
+                    std::time::Instant::now(),
+                ));
+            }
             return;
         }
         self.sequencer_op(SeqOp::TogglePlaying);
@@ -542,6 +677,7 @@ impl App {
             }
             self.seq_step_clip = Some(step);
             self.flash("step yanked \u{00b7} p drops it on the cursor");
+            self.copied(Cut::Key('x'));
         } else {
             let slot = state.selected_slot();
             self.seq_pattern_clip = Some(Box::new(state.block(slot as usize)));
@@ -549,6 +685,7 @@ impl App {
                 "pattern {} yanked \u{00b7} p pastes it, any track",
                 (b'A' + slot) as char
             ));
+            self.copied(Cut::Key('X'));
         }
     }
 

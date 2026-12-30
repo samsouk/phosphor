@@ -62,6 +62,8 @@ pub(crate) struct LayerTrigger<'a> {
     pub start: f64,
     pub end: f64,
     pub reverse: bool,
+    /// The tempo sync's repitch, 1.0 for none: one more factor in the rate.
+    pub speed: f64,
 }
 
 pub(crate) struct SamplerVoice {
@@ -80,7 +82,6 @@ pub(crate) struct SamplerVoice {
     dir: f64,
     start: f64,
     end: f64,
-    channels: usize,
     stereo_source: bool,
 
     // Envelope.
@@ -119,7 +120,6 @@ impl SamplerVoice {
             dir: 1.0,
             start: 0.0,
             end: 0.0,
-            channels: 1,
             stereo_source: false,
             stage: EnvStage::Dead,
             env: 0.0,
@@ -158,17 +158,16 @@ impl SamplerVoice {
         self.hit = hit;
         self.age = age;
         self.trig = cfg.trig;
-        self.channels = usize::from(pcm.channels.max(1));
         self.stereo_source = pcm.channels >= 2;
 
-        // Pitch: pad coarse/fine + layer tune + keytracking, then the
-        // native-rate ratio. Without the last term a 48 kHz file on a
-        // 44.1 kHz device is 1.5 semitones sharp.
+        // Pitch: pad coarse/fine + layer tune + keytracking, the tempo
+        // sync's repitch, then the native-rate ratio. Without the last term
+        // a 48 kHz file on a 44.1 kHz device is 1.5 semitones sharp.
         let keytrack = if cfg.keytrack { f64::from(note) - f64::from(cfg.root) } else { 0.0 };
         let semis = f64::from(cfg.pitch_st) + f64::from(layer.tune_st) + keytrack
             + (f64::from(cfg.pitch_cents) + f64::from(layer.tune_cents)) / 100.0;
         let ratio = (semis / 12.0).exp2();
-        self.rate = ratio * f64::from(pcm.sample_rate) / engine_sr;
+        self.rate = ratio * layer.speed * f64::from(pcm.sample_rate) / engine_sr;
         self.inv_rate = 1.0 / self.rate.max(1e-9);
 
         self.start = layer.start;
@@ -291,14 +290,7 @@ impl SamplerVoice {
             return (0.0, 0.0);
         };
 
-        let (raw_l, raw_r) = read_cubic(
-            pcm,
-            self.pos,
-            self.start,
-            self.end,
-            self.channels,
-            self.stereo_source,
-        );
+        let (raw_l, raw_r) = pcm.read_cubic(self.pos, self.start, self.end);
 
         // Edge fade, both measured in engine samples: elapsed since the
         // trigger against the way in, distance to the exit boundary
@@ -382,53 +374,6 @@ impl SamplerVoice {
     }
 }
 
-/// Catmull-Rom read at fractional frame `pos`, taps clamped to the trimmed
-/// region so the interpolator never leaks audio the trim cut off.
-#[inline]
-fn read_cubic(
-    pcm: &SamplePcm,
-    pos: f64,
-    start: f64,
-    end: f64,
-    channels: usize,
-    stereo: bool,
-) -> (f32, f32) {
-    let lo = start as usize;
-    // `end` is exclusive and >= start + 1 by the pad table's clamping.
-    let hi = (end as usize).saturating_sub(1).max(lo);
-    let base = pos.floor();
-    let t = (pos - base) as f32;
-    let i = base as usize;
-
-    let clamp = |f: usize| f.clamp(lo, hi);
-    let i0 = clamp(i.saturating_sub(1));
-    let i1 = clamp(i);
-    let i2 = clamp(i + 1);
-    let i3 = clamp(i + 2);
-
-    let tap = |frame: usize, ch: usize| -> f32 {
-        pcm.data.get(frame * channels + ch).copied().unwrap_or(0.0)
-    };
-
-    let interp = |p0: f32, p1: f32, p2: f32, p3: f32| -> f32 {
-        let t2 = t * t;
-        let t3 = t2 * t;
-        0.5 * (2.0 * p1
-            + (p2 - p0) * t
-            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-            + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
-    };
-
-    if stereo {
-        let l = interp(tap(i0, 0), tap(i1, 0), tap(i2, 0), tap(i3, 0));
-        let r = interp(tap(i0, 1), tap(i1, 1), tap(i2, 1), tap(i3, 1));
-        (l, r)
-    } else {
-        let m = interp(tap(i0, 0), tap(i1, 0), tap(i2, 0), tap(i3, 0));
-        (m, m)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +394,7 @@ mod tests {
             start: 0.0,
             end: pcm.frames() as f64,
             reverse: false,
+            speed: 1.0,
         }
     }
 
@@ -552,6 +498,20 @@ mod tests {
         let out = run(&mut v, frames);
         let last = out.iter().rposition(|s| s.abs() > 1e-6).unwrap();
         assert!((last as i64 - (frames / 2) as i64).abs() < 16, "died at {last}");
+    }
+
+    /// A repitched layer is one more factor in the rate: a loop synced from
+    /// 100 to 125 bpm plays a fifth shorter, keytracking or not.
+    #[test]
+    fn a_repitch_speed_shortens_the_region_by_its_factor() {
+        let frames = 4_410;
+        let pcm = mono_pcm(vec![0.25; frames], SR as f32);
+        let cfg = flat_config();
+        let mut v = SamplerVoice::new();
+        v.start(60, 0, 0, 0, &cfg, &LayerTrigger { speed: 1.25, ..trigger(&pcm) }, 1.0, SR);
+        let out = run(&mut v, frames);
+        let last = out.iter().rposition(|s| s.abs() > 1e-6).unwrap();
+        assert!((last as i64 - (frames as f64 / 1.25) as i64).abs() < 16, "died at {last}");
     }
 
     #[test]
@@ -762,6 +722,7 @@ mod tests {
             start: 0.0,
             end: frames as f64,
             reverse: false,
+            speed: 1.0,
         };
         let mut v = SamplerVoice::new();
         v.start(60, 0, 0, 0, &cfg, &layer, 1.0, SR);

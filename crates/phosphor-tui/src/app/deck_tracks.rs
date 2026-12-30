@@ -18,24 +18,26 @@ use phosphor_app::surface::layout::COLUMNS;
 const BANK: usize = COLUMNS as usize;
 
 impl App {
-    /// The tracks the columns hold, left to right.
+    /// The tracks the columns hold, left to right: the rows the tracks
+    /// pane shows, so a folded group's tracks are passed over as the
+    /// cursor passes them.
     pub(crate) fn deck_bank_tracks(&self) -> impl Iterator<Item = usize> {
         let first = self.deck.track_bank * BANK;
-        first..(first + BANK).min(self.nav.tracks.len())
+        self.nav.shown_tracks().into_iter().skip(first).take(BANK)
     }
 
     /// The track under column `n`, if there is one.
     fn column_track(&self, n: u8) -> Option<usize> {
-        let idx = self.deck.track_bank * BANK + usize::from(n);
-        (idx < self.nav.tracks.len()).then_some(idx)
+        self.deck_bank_tracks().nth(usize::from(n))
     }
 
     /// TRACKS ◀ ▶: the next eight tracks.
     pub(crate) fn deck_track_bank(&mut self, delta: i8) {
-        let banks = self.nav.tracks.len().div_ceil(BANK).max(1);
+        let shown = self.nav.shown_tracks().len();
+        let banks = shown.div_ceil(BANK).max(1);
         let at = (self.deck.track_bank as i32 + i32::from(delta)).clamp(0, banks as i32 - 1) as usize;
         self.deck.track_bank = at;
-        let last = ((at + 1) * BANK).min(self.nav.tracks.len());
+        let last = ((at + 1) * BANK).min(shown);
         self.flash(format!("columns: tracks {}-{last}", at * BANK + 1));
     }
 
@@ -45,25 +47,34 @@ impl App {
             return self.flash(format!("no track under column {}", n + 1));
         };
         match self.deck.track_mode {
-            TrackMode::Select => {
-                self.nav.focus_pane(Pane::Tracks);
-                self.nav.element_locked = false;
-                self.nav.track_cursor = idx;
-                self.nav.track_selected = true;
-                self.nav.track_element = crate::state::TrackElement::Label;
-                self.nav.show_current_track_controls();
-            }
+            TrackMode::Select => self.select_track(idx),
             mode => {
                 let saved = self.nav.track_cursor;
                 self.nav.track_cursor = idx;
                 match mode {
                     TrackMode::Mute => self.nav.toggle_mute(),
-                    TrackMode::Solo => self.nav.toggle_solo(),
-                    _ => self.nav.toggle_arm(),
+                    TrackMode::Solo => {
+                        if let Some(refusal) = self.nav.toggle_solo() {
+                            self.flash(refusal);
+                        }
+                    }
+                    _ => self.toggle_arm(),
                 }
                 self.nav.track_cursor = saved;
             }
         }
+    }
+
+    /// Select track `idx` as Enter on its label does: its controls open and
+    /// the keys play it. From a track button, and from a controller's pad
+    /// learned as next or previous track.
+    pub(crate) fn select_track(&mut self, idx: usize) {
+        self.nav.focus_pane(Pane::Tracks);
+        self.nav.element_locked = false;
+        self.nav.track_cursor = idx;
+        self.nav.track_selected = true;
+        self.nav.track_element = crate::state::TrackElement::Label;
+        self.nav.show_current_track_controls();
     }
 
     /// Fader `n` moved to `position`.
@@ -76,13 +87,19 @@ impl App {
         if self.deck.held[slot].is_some_and(|(track, level)| track != idx || level != current) {
             self.deck.pickups[slot].release();
         }
+        // A fader a lane is riding is taken over where the hand is.
+        let lane = phosphor_app::envelope::Param::Control(phosphor_app::lfo::Target::Volume);
+        if self.nav.lane_plays(idx, lane) {
+            self.nav.take_over_lane(idx, lane);
+            self.deck.pickups[slot].take(position);
+        }
         let Some(target) = self.deck.pickups[slot].moved(position, current) else {
             self.deck.held[slot] = Some((idx, current));
             return;
         };
         let steps = steps_between(current, target);
         if steps != 0 {
-            self.step_mix(idx, crate::state::TrackElement::Volume, steps);
+            self.step_mix(idx, phosphor_app::midi_learn::Mix::Volume, steps);
         }
         let now = self.nav.tracks[idx].volume_db().map(|db| db.round() as i32);
         self.deck.held[slot] = Some((idx, now));

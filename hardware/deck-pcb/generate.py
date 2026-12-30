@@ -32,6 +32,11 @@ OUT = os.path.join(HERE, "deck.kicad_pcb")
 
 MM = 1_000_000
 
+# Where a pad sensor's solder tabs land, from its disc's centre, and how
+# long the slots that take them are (see the pads, below).
+FSR_TABS = 19.0
+FSR_SLOT = 7.0
+
 
 def mm(v):
     return int(round(v * MM))
@@ -42,8 +47,7 @@ def vec(x, y):
 
 
 # ── The control table ────────────────────────────────────────────────────
-layout = json.load(open(os.path.join(ROOT, "firmware", "deck-layout.json")))
-controls = layout["controls"]
+from panel import BOARD, MOUNTING_HOLES, controls, panel  # noqa: E402  (the shared panel table)
 
 # Shift-register inputs in table order: a button is one, an encoder three
 # (push, A, B), and the sustain pedal comes last. The firmware's build.rs and
@@ -58,59 +62,6 @@ digital.append(("Sustain", "pedal"))
 CHIPS = 12
 INPUTS = CHIPS * 8
 input_of = {(cid, role): i for i, (cid, role) in enumerate(digital)}
-
-# ── The panel, in millimetres (the design page's top view) ───────────────
-# Each control: centre (x, y) and, for buttons, its cap's width and height.
-panel = {}
-
-
-def button(cid, x, y, w, h):
-    panel[cid] = ("button", x + w / 2, y + h / 2, w, h)
-
-
-for i, cid in enumerate(["Play", "Stop", "Rec", "Overdub", "Loop", "Click", "CountIn", "Tap"]):
-    button(cid, 28 + (i % 4) * 15.5, 46 + (i // 4) * 17, 14, 11)
-panel["Function"] = ("encoder", 107, 66, 0, 0)
-for i, cid in enumerate(["FnTempo", "FnSwing", "FnGrid", "FnMaster", "FnLoop", "FnLast"]):
-    button(cid, 120 + (i % 3) * 13, 54 + (i // 3) * 14, 12, 10)
-panel["Navigate"] = ("encoder", 181, 58, 0, 0)
-for i, cid in enumerate(["Lock", "Back", "Browse"]):
-    button(cid, 198, 41 + i * 9.5, 28, 8)
-button("Shift", 229, 41, 23, 8)
-button("Menu", 229, 50.5, 23, 8)
-button("Part", 229, 60, 23, 8)
-for i, cid in enumerate(["Left", "Up", "Down", "Right"]):
-    button(cid, 198 + i * 13.5, 69.5, 12, 8)
-for i, cid in enumerate(["Undo", "Redo", "Copy", "Paste", "Delete", "Duplicate", "Save", "New"]):
-    button(cid, 261 + (i % 4) * 13.5, 46 + (i // 4) * 17, 12.5, 11)
-for n in range(8):
-    x = 39 + n * 30
-    panel[f"Knob({n})"] = ("encoder", x, 103, 0, 0)
-    button(f"Action({n})", x - 11, 115, 22, 7)
-    button(f"TrackButton({n})", x - 11, 128, 22, 8)
-    # A PTA4543's body is 60 mm long, more than the 48 mm slot: centred at
-    # 167 it clears the track buttons above and the pads below, and the
-    # top plate's slot is 143-191 mm.
-    panel[f"Fader({n})"] = ("fader", x, 167, 0, 0)
-for n in range(16):
-    x = 39 + (n % 8) * 30
-    panel[f"Pad({n})"] = ("pad", x, 212 + (n // 8) * 32, 26, 28)
-button("PagePrev", 269, 95, 21, 9)
-button("PageNext", 292, 95, 21, 9)
-button("MyPage", 269, 108, 44, 8)
-for i, cid in enumerate(["ModeSelect", "ModeMute", "ModeSolo", "ModeArm"]):
-    button(cid, 269 + (i % 2) * 23, 128 + (i // 2) * 11, 21, 9)
-button("TrackBankPrev", 269, 154, 21, 9)
-button("TrackBankNext", 292, 154, 21, 9)
-button("PadsUp", 269, 200, 44, 10)
-button("PadsDown", 269, 213, 44, 10)
-button("StepsLow", 269, 232, 21, 10)
-button("StepsHigh", 292, 232, 21, 10)
-missing = [c["id"] for c in controls if c["id"] not in panel]
-assert not missing, f"controls with no place on the panel: {missing}"
-
-# The board: inside a 300 x 240 base whose corner is at (20, 30).
-BOARD = (22.0, 34.0, 318.0, 268.0)
 
 # ── Board and nets ───────────────────────────────────────────────────────
 board = pcbnew.CreateEmptyBoard()
@@ -269,7 +220,7 @@ def place_bottom(lib, name, prefix, value, x, y, pins=None, angles=(0, 90), radi
 
 
 # Mounting holes first: they claim their space on both sides.
-for hx, hy in [(26, 38), (314, 38), (26, 264), (314, 264), (264, 120), (264, 195)]:
+for hx, hy in MOUNTING_HOLES:
     fp = add("MountingHole", "MountingHole_3.2mm_M3", "H", "M3", hx, hy)
     occupied.append((hx - 3.6, hy - 3.6, hx + 3.6, hy + 3.6, "both"))
 
@@ -291,10 +242,27 @@ for c in controls:
                  pins={"1": "GND", "2": f"FADER{n}", "3": "+3V3", "MP": "GND"})
     elif kind == "Pad":
         n = int(cid[4:-1])
-        # The FSR's two solder tabs, 2.54 mm apart at the end of its tail;
-        # the sensing disc lies on the board above them, under the pad.
-        fp = add("Connector_PinHeader_2.54mm", "PinHeader_1x02_P2.54mm_Vertical", "FSR", c["label"], x, y + 10, 90,
+        # The FSR's two solder tabs, 2.54 mm apart beyond the end of its
+        # tail; the sensing disc lies on the board, centred under the pad.
+        # Interlink dimensions the disc (18.29 mm) but not the tail, which
+        # scales from their drawing to end about 16 mm from the disc's
+        # centre, so the holes are slots running FSR_TABS ± 3.5 mm: wherever
+        # a particular sensor's tabs land in that, its disc sits centred.
+        fp = add("Connector_PinHeader_2.54mm", "PinHeader_1x02_P2.54mm_Vertical", "FSR", c["label"], x, y + FSR_TABS, 90,
                  pins={"1": "+3V3", "2": f"PAD{n}"})
+        for pad in fp.Pads():
+            # In the pad's own frame, turned with the footprint: its x runs
+            # along the board's y.
+            pad.SetShape(pcbnew.PAD_SHAPE_OVAL)
+            pad.SetSize(pcbnew.VECTOR2I(mm(FSR_SLOT + 1.0), mm(2.0)))
+            pad.SetDrillShape(pcbnew.PAD_DRILL_SHAPE_OBLONG)
+            pad.SetDrillSize(pcbnew.VECTOR2I(mm(FSR_SLOT), mm(1.2)))
+        # The header's printed outline is drawn round two small holes and
+        # would lie across the slots; the pad square on the top plate says
+        # where the sensor goes instead.
+        for item in list(fp.GraphicalItems()):
+            if item.GetLayer() in (pcbnew.F_SilkS, pcbnew.B_SilkS):
+                fp.Remove(item)
     claim(fp, "top")
 
 # The pedal jacks' header, top side, by the right-hand rear corner.
@@ -441,11 +409,13 @@ for a, b in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), (
 
 # Text on the bottom: what the board is.
 label = pcbnew.PCB_TEXT(board)
-label.SetText("PHOSPHOR DECK  controller  rev A")
-label.SetPosition(vec(170, 263))
+label.SetText("PHOSPHOR DECK  rev A")
+# Bottom right, under the steps buttons: the bottom edge is the bottom row
+# of pad sensors' slots.
+label.SetPosition(vec(291, 257))
 label.SetLayer(pcbnew.B_SilkS)
 label.SetMirrored(True)
-label.SetTextSize(pcbnew.VECTOR2I(mm(2.5), mm(2.5)))
+label.SetTextSize(pcbnew.VECTOR2I(mm(2.0), mm(2.0)))
 board.Add(label)
 
 # ── Rules ────────────────────────────────────────────────────────────────

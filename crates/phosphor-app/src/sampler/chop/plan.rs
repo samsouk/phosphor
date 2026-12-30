@@ -129,6 +129,16 @@ impl ChopPlan {
         Some(plan)
     }
 
+    /// Start the grid's bar count from what the loop's own tempo says its
+    /// length is, in the song's bar of `quarters_per_bar` quarter notes —
+    /// the guess's own arithmetic. A sound with no tempo keeps one bar.
+    pub fn bars_from_tempo(&mut self, quarters_per_bar: f64) {
+        let Some(bpm) = self.source.bpm else { return };
+        let seconds = (self.region.1 - self.region.0) as f64 / f64::from(self.pcm.sample_rate.max(1.0));
+        let bars = crate::stretch::guess::bars_at(bpm, seconds, quarters_per_bar).round();
+        self.bars = (bars as u32).clamp(1, MAX_BARS);
+    }
+
     pub fn source(&self) -> &LayerState {
         &self.source
     }
@@ -223,6 +233,24 @@ impl ChopPlan {
     /// Move the cut under the cursor, pinning it. Returns where it went.
     pub fn nudge_cut(&mut self, delta: i64, snap: bool) -> Option<u64> {
         self.markers.nudge(&self.pcm, self.selected, delta, snap)
+    }
+
+    /// Put the cut under the cursor at `frame`, pinning it — where a drag
+    /// takes it. Returns where it went.
+    pub fn set_cut(&mut self, frame: u64, snap: bool) -> Option<u64> {
+        self.markers.move_to(&self.pcm, self.selected, frame, snap)
+    }
+
+    /// The cuts as they stand, to be put back by [`Self::restore_cuts`] —
+    /// a drag called off. The plan is not on the undo stack until it
+    /// lands, so a gesture taken back is taken back here.
+    pub fn cuts_now(&self) -> Markers {
+        self.markers.clone()
+    }
+
+    pub fn restore_cuts(&mut self, cuts: Markers) {
+        self.markers = cuts;
+        self.clamp_selected();
     }
 
     /// The keys the slices will land on, first and last.

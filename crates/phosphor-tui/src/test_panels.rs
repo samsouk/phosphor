@@ -71,6 +71,10 @@ mod tests {
         app.nav.clip_view.focus = ClipViewFocus::PianoRoll;
         app.nav.clip_view.clip_tab = ClipTab::InstConfig;
         app.nav.clip_view.synth_param_cursor = 0;
+        // The panel these tests are about, not the face it opens on.
+        for device in phosphor_app::device::FaceDevice::ALL {
+            app.nav.device_views.set_face(device, false);
+        }
         let _ = app.drain_mixer_commands();
         app
     }
@@ -117,11 +121,15 @@ mod tests {
                 InstrumentType::Jupiter8 => &phosphor_dsp::jupiter::PARAM_NAMES[..],
                 InstrumentType::Odyssey => &phosphor_dsp::odyssey::PARAM_NAMES[..],
                 InstrumentType::Juno60 => &phosphor_dsp::juno::PARAM_NAMES[..],
+                InstrumentType::Juno106 => &phosphor_dsp::juno::j106::PARAM_NAMES[..],
                 InstrumentType::Rhodes => &phosphor_dsp::rhodes::PARAM_NAMES[..],
                 InstrumentType::LittlePhatty => &phosphor_dsp::phatty::PARAM_NAMES[..],
                 InstrumentType::Prophet6 => &phosphor_dsp::prophet6::PARAM_NAMES[..],
                 InstrumentType::Teo5 => &phosphor_dsp::teo5::PARAM_NAMES[..],
                 InstrumentType::Sampler => &phosphor_dsp::sampler::PARAM_NAMES[..],
+                InstrumentType::B3 => &phosphor_dsp::organ::PARAM_NAMES[..],
+                InstrumentType::Cs80 => &phosphor_dsp::cs80::PARAM_NAMES[..],
+                InstrumentType::Wavetable => &phosphor_dsp::wavetable::PARAM_NAMES[..],
                 _ => &phosphor_dsp::synth::PARAM_NAMES[..],
             };
             let count = params(&app).len().min(names.len());
@@ -130,6 +138,10 @@ mod tests {
             for (index, name) in names.iter().enumerate().take(count) {
                 app.nav.clip_view.synth_param_cursor = index;
                 let text = screen(&app, 120, 40);
+                // A program control is named by its place in the bank,
+                // `prog 01`, where the instrument's labels carry no number.
+                let shown = phosphor_app::program_bank::name(instrument, &params(&app), index);
+                let name = shown.as_deref().unwrap_or(name);
                 assert!(
                     text.contains(name),
                     "{instrument:?} control {index} ({name}) is not on the screen when the \
@@ -540,10 +552,28 @@ mod help {
         }
     }
 
+    /// On the smallest terminal the list is shorter than the topics: it
+    /// follows the cursor down, so the last topic can be reached and read.
+    #[test]
+    fn the_topic_list_scrolls_on_a_small_terminal() {
+        let last = HELP_TOPICS.len() - 1;
+        let app = open_list(last);
+        let backend = ratatui::backend::TestBackend::new(60, 16);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let snapshot = app.engine.transport.snapshot();
+        terminal.draw(|frame| crate::ui::render(frame, &snapshot, &app.nav, None)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = (0..16u16)
+            .map(|y| (0..60u16).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect();
+        assert!(text.contains(&format!("\u{25B6} {}", HELP_TOPICS[last].title)), "the last topic is off the screen:\n{text}");
+    }
+
     /// The topic list is the application as it is today. Two of the old ones
     /// described things that were never built — "plugins: loading and
     /// managing plugins" promised a runtime plugin loader — and the one a
-    /// player asks for first was not there at all.
+    /// player asks for first was not there at all. Plugins has its topic
+    /// back now that there is a loader for it to describe.
     #[test]
     fn the_topics_are_the_ones_the_application_has() {
         let titles: Vec<&str> = HELP_TOPICS.iter().map(|topic| topic.title).collect();
@@ -556,11 +586,34 @@ mod help {
                 "clips",
                 "piano roll",
                 "step sequencer",
+                "chance",
                 "fingers",
+                "playground",
+                "keys",
                 "effects",
+                "sends & master",
+                "mixer",
+                "tonnetz",
+                "wingman",
+                "lfo",
+                "automation",
                 "instruments",
+                "plugins",
+                "controllers",
+                "external synths",
                 "presets & sessions",
+                "export",
+                "audio tracks",
+                "comping and punch",
+                "midi files",
+                "tempo & ruler",
+                "time-stretch",
+                "arranging",
+                "chord track",
+                "undo history",
                 "themes",
+                "motion",
+                "mouse",
                 "shortcuts",
             ],
         );
@@ -580,7 +633,7 @@ mod help {
         for name in ["Phosphor", "Gruvbox", "Catppuccin", "SpaceVim2"] {
             assert!(text.contains(name), "the theme {name} is not named on the card");
         }
-        // All nine of them, by the theme module's own list.
+        // Every one of them, by the theme module's own list.
         for name in crate::theme::THEME_NAMES {
             assert!(text.contains(name), "the theme {name} is missing from the card");
         }
@@ -676,7 +729,7 @@ mod help {
         );
     }
 
-    /// Nine themes, one card. Nothing in the help browser picks a colour of
+    /// Every theme, one card. Nothing in the help browser picks a colour of
     /// its own — the overlay is drawn from the palette like everything else.
     #[test]
     fn the_card_belongs_to_the_theme() {
@@ -750,7 +803,7 @@ mod help {
 mod fx {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
-    use phosphor_core::fx::SendSlot;
+    use phosphor_core::fx::ReturnSlot;
     use phosphor_core::mixer::MixerCommand;
     use phosphor_core::EngineConfig;
 
@@ -799,14 +852,22 @@ mod fx {
         app.nav.clip_view.focus = ClipViewFocus::FxPanel;
         app.nav.clip_view.fx_panel_tab = FxPanelTab::TrackFx;
         app.nav.clip_view.fx_cursor = 0;
+        on_panels(&mut app);
         let _ = app.drain_mixer_commands();
         app
     }
 
-    /// The panel open on the EQ, in whichever layout the width implies.
-    fn eq_app(wide: bool) -> App {
+    /// Every face device shown as its panel: these tests are the panels'.
+    /// The faces' own are in `test_faces`.
+    fn on_panels(app: &mut App) {
+        for device in phosphor_app::device::FaceDevice::ALL {
+            app.nav.device_views.set_face(device, false);
+        }
+    }
+
+    /// The panel open on the EQ.
+    fn eq_app() -> App {
         let mut app = chain_app();
-        app.nav.clip_view.fx.wide = wide;
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.nav.clip_view.clip_tab, ClipTab::Fx);
         app
@@ -822,6 +883,7 @@ mod fx {
         app.create_instrument_track(InstrumentType::Juno60);
         let outcome = app.nav.add_fx(FxType::Delay);
         app.apply_fx_add(outcome);
+        on_panels(&mut app);
         app.nav.focus_pane(Pane::ClipView);
         app.nav.clip_view.focus = ClipViewFocus::FxPanel;
         app.nav.clip_view.fx_panel_tab = FxPanelTab::TrackFx;
@@ -849,6 +911,7 @@ mod fx {
         app.create_instrument_track(InstrumentType::Juno60);
         let outcome = app.nav.add_fx(FxType::Reverb);
         app.apply_fx_add(outcome);
+        on_panels(&mut app);
         app.nav.focus_pane(Pane::ClipView);
         app.nav.clip_view.focus = ClipViewFocus::FxPanel;
         app.nav.clip_view.fx_panel_tab = FxPanelTab::TrackFx;
@@ -957,13 +1020,11 @@ mod fx {
     /// same keys, same commands, addressed at the strip the cursor is on.
     #[test]
     fn the_chain_works_on_a_bus_and_on_the_master() {
-        for name in ["snd a", "mstr"] {
+        // A return's row has no name of its own until it is given one.
+        for name in ["rvb", "master"] {
             let mut app = chain_app();
-            let index = app
-                .nav
-                .tracks
-                .iter()
-                .position(|t| t.name == name)
+            let index = (0..app.nav.tracks.len())
+                .find(|&i| app.nav.strip_name(i) == name)
                 .unwrap_or_else(|| panic!("no {name} track"));
             app.nav.track_cursor = index;
             // Send A already carries the plate a new session ships with, so
@@ -994,27 +1055,30 @@ mod fx {
 
     // ── The EQ panel ──
 
-    /// The curve is drawn where there is room for it and dropped where there
-    /// is not — and the gain column survives either way, because a player can
-    /// mix off numbers and cannot mix off a picture.
+    /// The curve takes every row the pane can spare — a taller window is a
+    /// taller curve, with no cap — and goes before the numbers do on the
+    /// smallest one, because a player can mix off numbers and cannot mix off
+    /// a picture.
     #[test]
-    fn the_curve_is_wide_only_and_the_numbers_are_not() {
-        let wide = screen(&eq_app(true), 120, 40);
-        assert!(
-            wide.contains('\u{2800}') || wide.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)),
-            "no curve at 120 columns:\n{wide}",
-        );
-        assert!(wide.contains("+12") && wide.contains("-12"), "no gridlines:\n{wide}");
-        assert!(wide.contains("100") && wide.contains("10k"), "no decade ticks:\n{wide}");
-        assert!(wide.contains("gain"), "no gain column at 120");
+    fn the_curve_grows_with_the_pane_and_the_numbers_stay() {
+        // How tall the curve is drawn: the rows from its +12 gridline to its
+        // −12 one.
+        let span = |text: &str| {
+            let row = |label: &str| text.lines().position(|l| l.contains(&format!("{label}  \u{2508}")));
+            row("-12").zip(row("+12")).map_or(0, |(low, high)| low.saturating_sub(high))
+        };
+        let tall = screen(&eq_app(), 120, 40);
+        assert!(tall.contains("+12") && tall.contains("-12"), "no gridlines:\n{tall}");
+        assert!(tall.contains("100") && tall.contains("10k"), "no decade ticks:\n{tall}");
+        let taller = screen(&eq_app(), 120, 60);
+        assert!(span(&taller) > span(&tall), "the curve stopped growing:\n{taller}");
+        assert!(span(&tall) > 10, "the curve is still capped:\n{tall}");
 
-        let narrow = screen(&eq_app(false), 80, 24);
-        assert!(
-            !narrow.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)),
-            "the curve was drawn at 80 columns:\n{narrow}",
-        );
-        assert!(narrow.contains("gain"), "the gain column went:\n{narrow}");
-        assert!(narrow.contains("2.5k"), "the frequencies went:\n{narrow}");
+        for (w, h) in [(120, 40), (80, 24), (60, 16)] {
+            let text = screen(&eq_app(), w, h);
+            assert!(text.contains("hpf 30"), "the band strip went at {w}x{h}:\n{text}");
+            assert!(text.contains("band 1"), "the readout went at {w}x{h}:\n{text}");
+        }
     }
 
     /// A gain edit moves the number and the curve together. The curve is
@@ -1022,15 +1086,14 @@ mod fx {
     /// drawing that is wrong.
     #[test]
     fn a_gain_edit_moves_the_number_and_the_curve() {
-        let mut app = eq_app(true);
-        // Band 5 — the 2.5 kHz bell — and its gain.
+        let mut app = eq_app();
+        // Band 5 — the 2.5 kHz bell — held, and its gain.
         press(&mut app, KeyCode::Char('5'));
-        press(&mut app, KeyCode::Char('j')); // the frequency, then the gain
-        assert_eq!(app.nav.clip_view.fx.control, 2, "not on the gain");
-
         let before = screen(&app, 120, 40);
         press(&mut app, KeyCode::Enter);
         assert!(app.nav.clip_view.fx.locked);
+        press(&mut app, KeyCode::Char('j')); // the frequency, then the gain
+        assert_eq!(app.nav.clip_view.fx.control, 2, "not on the gain");
         // Four coarse presses: +12 dB.
         for _ in 0..4 {
             press_shift(&mut app, KeyCode::Char('L'));
@@ -1065,16 +1128,14 @@ mod fx {
     /// refuses, both from the band type's own answer.
     #[test]
     fn a_control_the_band_does_not_use_refuses_to_move() {
-        let mut app = eq_app(true);
-        // Band 1 is the high-pass: no gain.
+        let mut app = eq_app();
+        // Band 1 is the high-pass: no gain to turn once it is held.
         press(&mut app, KeyCode::Char('1'));
-        // The panel opens on the frequency; one row down is the gain.
-        press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.nav.clip_view.fx.control, 2);
-
         let before = params(&app);
         press(&mut app, KeyCode::Enter);
-        assert!(!app.nav.clip_view.fx.locked, "it held a control that does nothing");
+        // Held on the frequency; one row down is the gain.
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.nav.clip_view.fx.control, 2);
         press(&mut app, KeyCode::Char('l'));
         assert_eq!(params(&app), before, "a greyed control moved");
         assert!(
@@ -1091,46 +1152,47 @@ mod fx {
     /// EQ says out loud.
     #[test]
     fn frequencies_walk_the_iso_centres() {
-        let mut app = eq_app(true);
+        let mut app = eq_app();
         press(&mut app, KeyCode::Char('5'));
         assert_eq!(app.nav.clip_view.fx.control, 1, "the panel does not open on the frequency");
         assert_eq!(params(&app)[4 * FxView::CONTROLS + 1], 2500.0);
 
-        press(&mut app, KeyCode::Enter);
+        // `h`/`l` turn the band's frequency without holding it.
         press(&mut app, KeyCode::Char('l'));
         assert_eq!(params(&app)[4 * FxView::CONTROLS + 1], 2800.0, "not an ISO centre");
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(params(&app)[4 * FxView::CONTROLS + 1], 2500.0);
 
-        // A stride is an octave of them.
+        // Held on it, a stride is an octave of them.
+        press(&mut app, KeyCode::Enter);
         press_shift(&mut app, KeyCode::Char('L'));
         assert_eq!(params(&app)[4 * FxView::CONTROLS + 1], 5000.0);
         assert!(screen(&app, 120, 40).contains("5k"), "the readout is not in kilohertz");
     }
 
-    /// The cursor moves the way the screen looks: bands are columns when
-    /// there is room and rows when there is not, and `h` moves the cursor the
-    /// way `h` points either way.
+    /// The keys are the same at every width: `j`/`k` walk the bands and
+    /// `h`/`l` move the band's frequency, whatever the window. They used to
+    /// trade places when the window narrowed.
     #[test]
-    fn the_cursor_follows_the_layout() {
-        let mut app = eq_app(true);
-        press(&mut app, KeyCode::Char('l'));
-        assert_eq!(app.nav.clip_view.fx.band, 1, "l did not move a column");
-        press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.nav.clip_view.fx.control, 2, "j did not move a row");
-
-        let mut app = eq_app(false);
-        press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.nav.clip_view.fx.band, 1, "j did not move a row of bands");
-        press(&mut app, KeyCode::Char('l'));
-        assert_eq!(app.nav.clip_view.fx.control, 2, "l did not move a column");
+    fn the_keys_are_the_same_at_every_width() {
+        for (w, h) in [(160, 45), (80, 24), (60, 16)] {
+            let mut app = eq_app();
+            let _ = screen(&app, w, h);
+            press(&mut app, KeyCode::Char('j'));
+            assert_eq!(app.nav.clip_view.fx.band, 1, "j did not walk to the next band at {w}x{h}");
+            let freq = params(&app)[FxView::CONTROLS + 1];
+            press(&mut app, KeyCode::Char('l'));
+            assert!(params(&app)[FxView::CONTROLS + 1] > freq, "l did not raise the frequency at {w}x{h}");
+            press(&mut app, KeyCode::Char('k'));
+            assert_eq!(app.nav.clip_view.fx.band, 0, "k did not walk back at {w}x{h}");
+        }
     }
 
     /// Esc walks back out: release the control, then leave the panel for the
     /// chain it was opened from.
     #[test]
     fn escape_releases_then_leaves() {
-        let mut app = eq_app(true);
+        let mut app = eq_app();
         press(&mut app, KeyCode::Enter);
         assert!(app.nav.clip_view.fx.locked);
 
@@ -1146,7 +1208,7 @@ mod fx {
     /// A held control takes the keys that would otherwise leave.
     #[test]
     fn a_held_control_swallows_tab_and_undo() {
-        let mut app = eq_app(true);
+        let mut app = eq_app();
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.nav.clip_view.clip_tab, ClipTab::Fx, "tab left a held control");
@@ -1157,18 +1219,24 @@ mod fx {
     /// The band on switch, and the trim at the end of the strip.
     #[test]
     fn the_band_switch_and_the_trim_are_reachable() {
-        let mut app = eq_app(true);
+        let mut app = eq_app();
         press(&mut app, KeyCode::Char('2'));
         assert_eq!(params(&app)[FxView::CONTROLS + 5], 1.0);
-        press(&mut app, KeyCode::Char('n'));
-        assert_eq!(params(&app)[FxView::CONTROLS + 5], 0.0, "n did not switch the band off");
+        // Held, the last of the band's controls is its switch.
+        press(&mut app, KeyCode::Enter);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(app.nav.clip_view.fx.control, 5);
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(params(&app)[FxView::CONTROLS + 5], 0.0, "h did not switch the band off");
+        press(&mut app, KeyCode::Esc);
 
-        // Off the end of the eight bands is the output trim.
+        // Off the end of the eight bands is the output trim, and `l` turns it.
         for _ in 0..8 {
-            press(&mut app, KeyCode::Char('l'));
+            press(&mut app, KeyCode::Char('j'));
         }
         assert_eq!(app.nav.clip_view.fx.band, FxView::TRIM);
-        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('l'));
         assert!(params(&app)[phosphor_dsp::fx::eq::PARAM_COUNT - 1] > 0.0, "the trim did not move");
         assert!(screen(&app, 120, 40).contains("trim"));
@@ -1183,10 +1251,10 @@ mod fx {
     /// the highlight exists, not which amber it is.
     #[test]
     fn the_selected_bands_trace_is_highlighted() {
-        let mut app = eq_app(true);
+        let mut app = eq_app();
         press(&mut app, KeyCode::Char('5'));
-        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
         for _ in 0..4 {
             press_shift(&mut app, KeyCode::Char('L'));
         }
@@ -1224,11 +1292,11 @@ mod fx {
         );
     }
 
-    /// Nine themes, one panel. The curve, the gridlines and the greyed
+    /// Every theme, one panel. The curve, the gridlines and the greyed
     /// controls all come from the palette.
     #[test]
     fn the_panel_belongs_to_the_theme() {
-        let app = eq_app(true);
+        let app = eq_app();
         let first = screen(&app, 120, 40);
         for index in 0..crate::theme::THEME_COUNT {
             crate::theme::set_theme(index);
@@ -1240,10 +1308,22 @@ mod fx {
             );
         }
         crate::theme::set_theme(0);
-        assert!(
-            !include_str!("ui/fx.rs").contains("Color::Rgb"),
-            "the effect panel names a colour instead of asking the theme for one",
-        );
+        for (file, text) in [
+            ("ui/fx/mod.rs", include_str!("ui/fx/mod.rs")),
+            ("ui/fx/eq.rs", include_str!("ui/fx/eq.rs")),
+            ("ui/fx/comp.rs", include_str!("ui/fx/comp.rs")),
+            ("ui/fx/delay.rs", include_str!("ui/fx/delay.rs")),
+            ("ui/fx/reverb.rs", include_str!("ui/fx/reverb.rs")),
+            ("ui/fx/tape.rs", include_str!("ui/fx/tape.rs")),
+            ("ui/fx/vintage.rs", include_str!("ui/fx/vintage.rs")),
+            ("ui/device/face.rs", include_str!("ui/device/face.rs")),
+            ("ui/device/inst.rs", include_str!("ui/device/inst.rs")),
+            ("ui/device/chain.rs", include_str!("ui/device/chain.rs")),
+            ("ui/device/fm.rs", include_str!("ui/device/fm.rs")),
+        ] {
+            let code = text.split("#[cfg(test)]").next().unwrap_or(text);
+            assert!(!code.contains("Color::Rgb"), "{file} names a colour instead of asking the theme for one");
+        }
     }
 
 
@@ -1454,9 +1534,9 @@ mod fx {
             "Send A did not ship with the plate"
         );
 
-        let index = app.nav.tracks.iter().position(|t| t.name == "snd a").unwrap();
+        let index = app.nav.tracks.iter().position(|t| t.return_slot().is_some()).unwrap();
         app.nav.tracks[index].fx_chain.clear();
-        assert!(screen(&app, 120, 40).contains("snd a"), "an empty bus lost its label");
+        assert!(screen(&app, 120, 40).contains("ret a"), "an empty return lost its label");
 
         app.nav.track_cursor = index;
         app.nav.add_fx(FxType::Eq);
@@ -1471,7 +1551,7 @@ mod fx {
         let app = chain_app();
         assert!(!screen(&app, 120, 40).contains("[fx]"), "a tab with nothing behind it");
 
-        let mut app = eq_app(true);
+        let mut app = eq_app();
         assert!(screen(&app, 120, 40).contains("[fx]"), "the open panel is not a tab");
         press(&mut app, KeyCode::Esc);
         assert!(!screen(&app, 120, 40).contains("[fx]"), "the tab outlived the panel");
@@ -1509,13 +1589,13 @@ mod fx {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('l'));
         assert!(
-            app.nav.current_track().unwrap().send(SendSlot::A) > 0.0,
+            app.nav.current_track().unwrap().send(ReturnSlot::at(0)) > 0.0,
             "the send did not open",
         );
         assert!(
             app.drain_mixer_commands()
                 .iter()
-                .any(|c| matches!(c, MixerCommand::SetSendLevel { send: SendSlot::A, .. })),
+                .any(|c| matches!(c, MixerCommand::SetSends { gains, .. } if gains[0] > 0.0)),
             "the mixer was not told about the send",
         );
 
@@ -1825,6 +1905,7 @@ mod fx {
         app.nav.track_cursor = 1;
         let outcome = app.nav.add_fx(FxType::Compressor);
         app.apply_fx_add(outcome);
+        on_panels(&mut app);
         app.nav.focus_pane(Pane::ClipView);
         app.nav.clip_view.focus = ClipViewFocus::FxPanel;
         app.nav.clip_view.fx_panel_tab = FxPanelTab::TrackFx;
@@ -1835,12 +1916,15 @@ mod fx {
         app
     }
 
-    /// The cursor walked to a named row.
+    /// The cursor walked to a named row, in the order the panel lists its
+    /// rows — the sidechain's together at the end, its filter last.
     fn to_comp_row(app: &mut App, row: usize) {
-        while app.nav.clip_view.fx.band < row {
+        use crate::ui::fx::COMP_LIST_ORDER;
+        let place = COMP_LIST_ORDER.place(row);
+        while COMP_LIST_ORDER.place(app.nav.clip_view.fx.band) < place {
             press(app, KeyCode::Char('j'));
         }
-        while app.nav.clip_view.fx.band > row {
+        while COMP_LIST_ORDER.place(app.nav.clip_view.fx.band) > place {
             press(app, KeyCode::Char('k'));
         }
         assert_eq!(app.nav.clip_view.fx.band, row);
@@ -1860,11 +1944,12 @@ mod fx {
                 comp_row_name(row)
             );
         }
-        // ...and the cursor stops at the end rather than running off it.
+        // ...and the cursor stops at the end rather than running off it: the
+        // last row listed, the sidechain's filter.
         for _ in 0..4 {
             press(&mut app, KeyCode::Char('j'));
         }
-        assert_eq!(app.nav.clip_view.fx.band, COMP_ROWS - 1);
+        assert_eq!(app.nav.clip_view.fx.band, crate::ui::fx::COMP_LIST_ORDER.row(COMP_ROWS - 1));
     }
 
     /// **The ratio turns in slope and strides between printed ratios.**
@@ -2010,11 +2095,13 @@ mod fx {
         use crate::ui::fx::{comp_key_label, COMP_ROW_KEY};
         let mut app = comp_app();
         to_comp_row(&mut app, COMP_ROW_KEY);
-        assert_eq!(comp_key_label(&app.nav), "internal");
+        assert_eq!(comp_key_label(&app.nav), "off");
 
+        // The key is the compressor's own, on its slot.
+        let key_of = |app: &App| app.nav.current_track().unwrap().fx_chain[0].key.source;
         press(&mut app, KeyCode::Char('l'));
         let source = app.nav.tracks[0].mixer_id;
-        assert_eq!(app.nav.current_track().unwrap().key_source, source);
+        assert_eq!(key_of(&app), source);
         assert_eq!(comp_key_label(&app.nav), "Kick");
         assert!(screen(&app, 140, 44).contains("Kick"));
 
@@ -2031,10 +2118,10 @@ mod fx {
         // The end of the list is the end of the list: there is one other
         // track, and a track cannot key off itself.
         press(&mut app, KeyCode::Char('l'));
-        assert_eq!(app.nav.current_track().unwrap().key_source, source);
+        assert_eq!(key_of(&app), source);
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.nav.current_track().unwrap().key_source, None);
-        assert_eq!(comp_key_label(&app.nav), "internal");
+        assert_eq!(key_of(&app), None);
+        assert_eq!(comp_key_label(&app.nav), "off");
     }
 
     /// **Key listen arms from the panel, and leaving the panel disarms it.**
@@ -2046,7 +2133,8 @@ mod fx {
     fn key_listen_arms_from_the_panel_and_leaves_with_it() {
         use crate::ui::fx::COMP_ROW_KEY_LISTEN;
         let mut app = comp_app();
-        let here = app.nav.current_track().unwrap().mixer_id;
+        // The compressor's slot is what is listened to.
+        let here = app.nav.current_track().unwrap().mixer_id.map(|track| phosphor_core::fx::KeyListen { track, slot: 0 });
         to_comp_row(&mut app, COMP_ROW_KEY_LISTEN);
         assert_eq!(app.nav.key_listen, None);
 
@@ -2068,7 +2156,7 @@ mod fx {
         assert!(
             app.drain_mixer_commands()
                 .iter()
-                .any(|c| matches!(c, MixerCommand::SetKeyListen { track } if *track == here)),
+                .any(|c| matches!(c, MixerCommand::SetKeyListen { listen } if *listen == here)),
             "the key listen never reached the audio thread"
         );
 

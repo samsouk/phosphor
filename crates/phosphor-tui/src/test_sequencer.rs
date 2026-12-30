@@ -28,6 +28,13 @@ fn headless() -> App {
 /// commands it queued are taken out of the channel and applied to one made
 /// here. Same commands, same mixer, same order.
 fn mixer_from(app: &App) -> (Mixer, Arc<Transport>) {
+    let (mixer, _tx, transport) = bridge(app);
+    (mixer, transport)
+}
+
+/// [`mixer_from`], with the sender kept, so a test can forward what the
+/// app queues later on.
+pub(crate) fn bridge(app: &App) -> (Mixer, crossbeam_channel::Sender<MixerCommand>, Arc<Transport>) {
     let (tx, rx) = phosphor_core::mixer::mixer_command_channel();
     let (clip_tx, _clip_rx) = clip_snapshot_channel();
     for command in app.drain_mixer_commands() {
@@ -48,7 +55,7 @@ fn mixer_from(app: &App) -> (Mixer, Arc<Transport>) {
     if was_playing {
         transport.play();
     }
-    (mixer, transport)
+    (mixer, tx, transport)
 }
 
 fn render(mixer: &mut Mixer, transport: &Transport, blocks: usize) -> f32 {
@@ -95,6 +102,41 @@ fn a_sequencer_track_is_created_given_a_pattern_and_heard() {
     assert!(peak > 0.001, "a fresh sequencer + play made no sound, peak={peak}");
 }
 
+/// A new sequencer's kit knob turned to Platinum Era, a kit that
+/// lays its sounds out its own way — and every one of its eight rows is
+/// heard: the rows moved onto sounds the kit has, and reached the engine.
+///
+/// The hit is written first, on the 808's rows, so the only road its moved
+/// row has to the engine is the kit knob's own send — one, after the whole
+/// sweep, which also proves the steps before it lost nothing: the tom rows
+/// move on the step to Basement Twelve, and nothing moves on the last.
+#[test]
+fn every_row_sounds_after_the_kit_knob_moves_to_platinum() {
+    use phosphor_dsp::drum_rack::{knob_kits, DrumKit, P_KIT};
+    // Its place among the kits the knob reaches, the retired ones stepped past.
+    let presses = knob_kits().position(|k| k == DrumKit::KitPlatinum.index()).unwrap();
+    for row in 0..phosphor_core::pattern::LANES as u8 {
+        let mut app = headless();
+        app.create_instrument_track(InstrumentType::Sequencer);
+        app.sequencer_op(SeqOp::SelectLane(row));
+        app.sequencer_op(SeqOp::ToggleStep);
+        app.nav.clip_view.synth_param_cursor = P_KIT;
+        for _ in 1..=presses {
+            app.nav.adjust_synth_param(0.05);
+        }
+        app.send_panel_param(P_KIT);
+        assert_eq!(app.nav.current_track().and_then(|t| t.drum_kit()), Some(DrumKit::KitPlatinum));
+        if let Some(track) = app.nav.current_track_mut() {
+            track.volume = 1.0;
+            track.sync_to_audio();
+        }
+        let (mut mixer, transport) = mixer_from(&app);
+        transport.play();
+        let peak = render(&mut mixer, &transport, 16);
+        assert!(peak > 0.001, "row {row} is silent on platinum, peak={peak}");
+    }
+}
+
 /// A sequencer that has been STOPPED is silent — `t` is a real mute. (A
 /// fresh one runs by default; the silence that needs guaranteeing is the one
 /// the player asked for by stopping it.)
@@ -127,7 +169,7 @@ fn changing_the_child_replaces_the_instrument_in_the_slot() {
     assert!(
         commands
             .iter()
-            .any(|c| matches!(c, MixerCommand::SetInstrument { .. })),
+            .any(|c| matches!(c, MixerCommand::InstallInstrument { .. })),
         "the plugin slot was not replaced"
     );
     assert!(
@@ -246,7 +288,7 @@ fn the_sequencer_is_at_the_end_of_the_menu() {
         Some(&InstrumentType::Sequencer),
         "adding it anywhere but the end moves every instrument after it"
     );
-    assert_eq!(InstrumentType::ALL.len(), 12);
+    assert_eq!(InstrumentType::ALL.len(), 16);
 }
 
 // ── The step grid: keys, and what reaches the screen ──
@@ -260,7 +302,7 @@ mod grid {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
     use phosphor_app::sequencer::ops::SeqOp;
-    use phosphor_app::state::{ClipTab, ClipViewFocus, InstrumentType, Pane, SeqBand};
+    use phosphor_app::state::{ClipTab, ClipViewFocus, InstrumentType, Pane, SeqBand, SeqKnob};
     use phosphor_core::mixer::MixerCommand;
     use phosphor_core::pattern::{Mode, Step, LANES};
 
@@ -337,6 +379,46 @@ mod grid {
         assert_eq!(app.nav.clip_view.piano_roll.column, 3, "the key reached the piano roll");
         assert_eq!(app.nav.current_track().unwrap().clips.len(), clips_before);
         assert_eq!(app.nav.focused_pane, Pane::ClipView);
+    }
+
+    /// `%` on the grid walks the step under the cursor down the chance
+    /// ladder and says so; on an empty step it says how to write one; the
+    /// step panel's chance knob turns it in fives and twenty-fives; a run
+    /// of presses is one undo step; and the step carries it to the engine.
+    #[test]
+    fn percent_and_the_knob_set_a_steps_chance() {
+        let mut app = grid_app();
+        press_shift(&mut app, KeyCode::Char('%'));
+        assert_eq!(app.live_status().unwrap_or_default(), "no step here \u{00b7} n writes one");
+        assert_eq!(state(&app).step().chance, 100);
+
+        press(&mut app, KeyCode::Char('n'));
+        press_shift(&mut app, KeyCode::Char('%'));
+        press_shift(&mut app, KeyCode::Char('%'));
+        assert_eq!(state(&app).step().chance, 75);
+        assert_eq!(app.live_status().unwrap_or_default(), "chance 75%");
+        let sent = app.drain_mixer_commands();
+        assert!(
+            sent.iter().any(|c| matches!(c, MixerCommand::SetPattern { block, .. } if block.lanes[0].steps[0].chance == 75)),
+            "the engine was not told the step's chance"
+        );
+        app.perform_undo();
+        assert_eq!(state(&app).step().chance, 100, "one undo did not take back the run");
+
+        // The knob: enter opens the step panel, walk to chance, hold it.
+        press(&mut app, KeyCode::Enter);
+        let knobs = crate::app::sequencer_keys::step_knobs(state(&app));
+        let at = knobs.iter().position(|&k| k == SeqKnob::Chance).expect("the step panel has a chance knob");
+        for _ in 0..at {
+            press(&mut app, KeyCode::Char('l'));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(state(&app).step().chance, 95);
+        press_shift(&mut app, KeyCode::Char('H'));
+        assert_eq!(state(&app).step().chance, 70);
+        (0..10).for_each(|_| press_shift(&mut app, KeyCode::Char('H')));
+        assert_eq!(state(&app).step().chance, 1, "the knob went below one");
     }
 
     /// `j`/`k` walks *down the screen*: the sounds first, because on a kit
@@ -1077,14 +1159,13 @@ mod screen {
         }
     }
 
-    /// Nine themes, one grid. Nothing here picks a colour of its own: a view
-    /// that hardcodes one is a view that is unreadable in eight of them.
+    /// Every theme, one grid. Nothing here picks a colour of its own: a view
+    /// that hardcodes one is a view that is unreadable in most of them.
     #[test]
     fn the_grid_belongs_to_the_theme() {
-        assert!(
-            !include_str!("ui/sequencer.rs").contains("Color::Rgb"),
-            "the step grid names a colour instead of asking the theme for one",
-        );
+        for (name, source) in GRID_SOURCES {
+            assert!(!source.contains("Color::Rgb"), "{name} names a colour instead of asking the theme for one");
+        }
 
         let mut app = grid_app();
         four_on_the_floor(&mut app);
@@ -1244,7 +1325,7 @@ mod screen {
         let state = state(app);
         let block = state.block(state.selected_slot() as usize);
         let mut events = Vec::new();
-        phosphor_core::pattern::compile_cycle(&block, 0, &mut events);
+        phosphor_core::pattern::compile_cycle(&block, 0, None, &mut events);
         let mut pitches: Vec<u8> = events
             .iter()
             .filter(|event| event.is_note_on() && event.tick == tick)
@@ -1440,19 +1521,27 @@ mod screen {
             ("app/sequencer_keys.rs", include_str!("app/sequencer_keys.rs")),
             ("app/sequencer_bounce.rs", include_str!("app/sequencer_bounce.rs")),
             ("app/sequencer_record.rs", include_str!("app/sequencer_record.rs")),
-            ("ui/sequencer.rs", include_str!("ui/sequencer.rs")),
-        ] {
+        ]
+        .into_iter()
+        .chain(GRID_SOURCES)
+        {
             assert!(
                 !source.contains("sequencer.as_mut") && !source.contains("as_deref_mut"),
                 "{name} takes a mutable sequencer out of a track",
             );
         }
         // ...and the renderer does not edit at all.
-        assert!(
-            !include_str!("ui/sequencer.rs").contains("sequencer_op"),
-            "the step grid's renderer dispatches an operation",
-        );
+        for (name, source) in GRID_SOURCES {
+            assert!(!source.contains("sequencer_op"), "{name}, the step grid's renderer, dispatches an operation");
+        }
     }
+
+    /// The step grid's renderer, every file of it.
+    const GRID_SOURCES: [(&str, &str); 3] = [
+        ("ui/sequencer/mod.rs", include_str!("ui/sequencer/mod.rs")),
+        ("ui/sequencer/grid.rs", include_str!("ui/sequencer/grid.rs")),
+        ("ui/sequencer/panels.rs", include_str!("ui/sequencer/panels.rs")),
+    ];
 
     /// The step grid is a tab, and it is only a tab on a track that has a
     /// sequencer: Tab on an ordinary track steps straight over it.

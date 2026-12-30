@@ -21,11 +21,17 @@
 
 use std::sync::Arc;
 
+mod band_meter;
 mod gain;
+mod key;
 mod meter;
+mod slot;
 
+pub use band_meter::{BandBlock, BandFlags, BandMeter, BAND_FLOOR_DB, BAND_LANES};
 pub use gain::Gain;
+pub use key::{window as key_window, ChainKeys, KeyListen, KeySignal, SlotKey, NO_KEYS};
 pub use meter::{GrBallistics, GrMeter};
+pub use slot::{FxScratch, FxSlot};
 
 /// How many effects one chain holds.
 ///
@@ -55,31 +61,51 @@ pub const BYPASS_FADE_SECONDS: f32 = 0.008;
 pub enum FxTarget {
     /// The insert chain on the track with this id.
     Track(usize),
-    /// The chain on send bus A.
-    BusA,
-    /// The chain on send bus B.
-    BusB,
+    /// The chain on a return.
+    Return(ReturnSlot),
     /// The chain on the master bus, ahead of the safety limiter.
     Master,
 }
 
-/// Which of the two send buses a level is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SendSlot {
-    A,
-    B,
-}
+/// The most returns a song has. Eight covers how people mix — two to four
+/// is usual, a mix engineer's template six or more — and bounds what every
+/// strip's sends cost a block: a fixed array of eight levels, 32 bytes, and
+/// at most eight returns' worth of work on a Raspberry Pi.
+pub const MAX_RETURNS: usize = 8;
 
-impl SendSlot {
-    /// The two, in the order they are drawn.
-    pub const ALL: [SendSlot; 2] = [SendSlot::A, SendSlot::B];
+/// Which return a send feeds, by the slot it holds in the mixer.
+///
+/// An identity rather than a place: a return keeps its slot when another
+/// is deleted, so no send ever points at the wrong return. The letter a
+/// player sees — A, B, C — is the return's *place* among the live returns,
+/// worked out where it is drawn, as Ableton letters them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ReturnSlot(u8);
 
+impl ReturnSlot {
+    /// The return in slot `index`, if there is such a slot.
     #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::A => "a",
-            Self::B => "b",
-        }
+    pub const fn new(index: usize) -> Option<Self> {
+        if index < MAX_RETURNS { Some(Self(index as u8)) } else { None }
+    }
+
+    /// Slot `index`, which must be below [`MAX_RETURNS`]: for the fixed
+    /// slots a new song opens with.
+    #[must_use]
+    pub const fn at(index: usize) -> Self {
+        assert!(index < MAX_RETURNS);
+        Self(index as u8)
+    }
+
+    /// Where this return's level sits in a strip's sends.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Every slot, in order.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..MAX_RETURNS as u8).map(Self)
     }
 }
 
@@ -184,10 +210,15 @@ pub struct FxContext<'a> {
     pub tempo_bpm: f32,
     /// Whether the transport is rolling.
     pub playing: bool,
-    /// The resolved sidechain key, left and right, or `None` when this chain
-    /// asked for none or the track it named is gone. Both slices are exactly
-    /// as long as the block being rendered.
-    pub key: Option<(&'a [f32], &'a [f32])>,
+    /// Where the song is at the start of the block, its tempo and its
+    /// signature there — for a hosted plugin that syncs to the song. Made
+    /// once a block, for the instruments and the effects alike.
+    pub transport: phosphor_plugin::TransportInfo,
+    /// This slot's resolved sidechain key, left and right, or `None` when
+    /// the slot asked for none or the track it named is gone. Both slices
+    /// are exactly as long as the block being rendered. Each slot has a key
+    /// of its own (see [`SlotKey`]); the chain hands every slot its own.
+    pub key: KeySignal<'a>,
 }
 
 impl FxContext<'_> {
@@ -199,6 +230,7 @@ impl FxContext<'_> {
             sample_rate,
             tempo_bpm: 120.0,
             playing: false,
+            transport: phosphor_plugin::TransportInfo::default(),
             key: None,
         }
     }
@@ -249,6 +281,14 @@ pub trait Effect: Send {
     /// effect's to clamp; an unknown index is ignored.
     fn set_parameter(&mut self, index: usize, value: f32);
 
+    /// Move a parameter to `value`, in its natural unit, for now, on behalf
+    /// of an LFO — see `phosphor_plugin::Plugin::modulate_parameter`. A
+    /// built-in takes it as an ordinary setting, through the same smoothing
+    /// a knob gets.
+    fn modulate_parameter(&mut self, index: usize, value: f32) {
+        self.set_parameter(index, value);
+    }
+
     /// Whether this effect reads [`FxContext::key`]. Resolving a key costs a
     /// lookup, so the mixer only does it for chains that say yes.
     fn wants_key(&self) -> bool {
@@ -268,150 +308,41 @@ pub trait Effect: Send {
         None
     }
 
-    /// Samples of delay this effect adds. Zero for everything built so far,
-    /// and the reason there is no delay compensation to go with it: nothing
-    /// in the box has any latency to compensate.
+    /// The meter this effect publishes a level a band to, if it is a
+    /// filter bank with bands to show — the vocoder. Cloned once when the
+    /// effect is built, as [`Effect::gr_meter`] is.
+    fn band_meter(&self) -> Option<Arc<BandMeter>> {
+        None
+    }
+
+    /// Samples of delay this effect adds. Zero for every effect built in
+    /// but the pitch shifter and the limiter, which their tests hold them
+    /// to; a hosted plugin reports its own. The front end compensates from
+    /// the plugin's own report, and from a built-in's settings (see
+    /// `phosphor_app::plugins::latency`).
     fn latency(&self) -> usize {
         0
     }
-}
 
-// ── A slot ──
-
-/// One effect and the bypass switch in front of it.
-pub struct FxSlot {
-    effect: Box<dyn Effect>,
-    /// Where the switch is. The audible state is [`FxSlot::fade`], which
-    /// walks towards this.
-    bypass: bool,
-    /// How much of the effect is in the signal: 1.0 fully wet, 0.0 fully dry.
-    fade: f32,
-    /// How far `fade` moves per sample. Derived from the sample rate, so the
-    /// crossfade lasts [`BYPASS_FADE_SECONDS`] at any rate.
-    fade_step: f32,
-}
-
-impl FxSlot {
-    fn new(effect: Box<dyn Effect>, sample_rate: f32) -> Self {
-        Self {
-            effect,
-            bypass: false,
-            fade: 1.0,
-            fade_step: 1.0 / (BYPASS_FADE_SECONDS * sample_rate.max(1.0)),
-        }
-    }
-
-    #[must_use]
-    pub fn name(&self) -> &'static str {
-        self.effect.name()
-    }
-
-    #[must_use]
-    pub fn is_bypassed(&self) -> bool {
-        self.bypass
-    }
-
-    /// Whether the crossfade has finished — a steady state, wet or dry.
-    #[must_use]
-    pub fn is_settled(&self) -> bool {
-        if self.bypass {
-            self.fade <= 0.0
-        } else {
-            self.fade >= 1.0
-        }
-    }
-
-    #[must_use]
-    pub fn effect(&self) -> &dyn Effect {
-        self.effect.as_ref()
-    }
-
-    #[must_use]
-    pub fn effect_mut(&mut self) -> &mut dyn Effect {
-        self.effect.as_mut()
-    }
-
-    /// Run this slot over a block.
+    /// Take the bypass switch into the effect itself, for an effect that
+    /// delays its sound.
     ///
-    /// Three paths, and the first two are the whole point:
-    ///
-    /// * **Settled wet** — the effect is handed the buffer and nothing else
-    ///   happens to it. No crossfade arithmetic, so a chain of one effect is
-    ///   exactly that effect.
-    /// * **Settled dry** — the buffer is not read or written at all. Bypass
-    ///   is bit-identical because the samples are never touched, not because
-    ///   a multiply by one happened to round back to where it started.
-    /// * **Crossfading** — the dry signal is copied aside, the effect runs,
-    ///   and the two are mixed sample by sample. Linear, because the two ends
-    ///   have to land exactly on the steady states above.
-    fn process(&mut self, left: &mut [f32], right: &mut [f32], ctx: &FxContext<'_>, dry: &mut FxScratch) {
-        if self.is_settled() {
-            if !self.bypass {
-                self.effect.process(left, right, ctx);
-            }
-            return;
-        }
-
-        let frames = left.len().min(right.len());
-        let (dry_l, dry_r) = dry.slices(frames);
-        dry_l.copy_from_slice(&left[..frames]);
-        dry_r.copy_from_slice(&right[..frames]);
-
-        self.effect.process(left, right, ctx);
-
-        let step = if self.bypass { -self.fade_step } else { self.fade_step };
-        let mut fade = self.fade;
-        for i in 0..frames {
-            fade = (fade + step).clamp(0.0, 1.0);
-            left[i] = left[i] * fade + dry_l[i] * (1.0 - fade);
-            right[i] = right[i] * fade + dry_r[i] * (1.0 - fade);
-        }
-        self.fade = fade;
-
-        // The switch has finished closing: drop the tail rather than freezing
-        // it. A reverb that is switched back on a bar later starts from
-        // silence instead of resuming a stale tail mid-decay, which is what
-        // "bypass is hard" means.
-        if self.bypass && self.fade <= 0.0 {
-            self.effect.reset();
-        }
-    }
-}
-
-// ── Scratch ──
-
-/// The dry copy a bypass crossfade needs.
-///
-/// One per mixer rather than one per chain: only one slot is ever mid-fade
-/// inside a single `process` call, because the slots run one after another.
-/// Sixty-four tracks each holding two spare buffers would be a quarter of a
-/// megabyte to make that fact invisible.
-pub struct FxScratch {
-    l: Vec<f32>,
-    r: Vec<f32>,
-}
-
-impl FxScratch {
-    #[must_use]
-    pub fn new(max_buffer_size: usize) -> Self {
-        Self {
-            l: vec![0.0; max_buffer_size],
-            r: vec![0.0; max_buffer_size],
-        }
+    /// Switched off, such an effect keeps passing its input delayed by its
+    /// own latency, crossfading to that rather than to the undelayed dry
+    /// the slot would hold. The track then never moves in time and nothing
+    /// re-plans — as a bypassed plugin keeps its delay in the DAWs players
+    /// know — and the switch cannot comb, which a fade between a late wet
+    /// and an on-time dry does. Answers whether it took the switch; the
+    /// default answers no, and the slot switches as it always has.
+    /// Real-time: called on the audio thread whenever the switch moves.
+    fn bypass_inside(&mut self, _bypassed: bool) -> bool {
+        false
     }
 
-    /// Two buffers of exactly `frames` samples.
-    ///
-    /// Grows only if a device hands the callback a block larger than the
-    /// maximum it promised — the same deliberately-dead branch the mixer's
-    /// own buffers carry, for the same reason.
-    fn slices(&mut self, frames: usize) -> (&mut [f32], &mut [f32]) {
-        if self.l.len() < frames {
-            self.l.resize(frames, 0.0);
-            self.r.resize(frames, 0.0);
-        }
-        (&mut self.l[..frames], &mut self.r[..frames])
-    }
+    /// The mix is done with this effect: called on the audio thread before
+    /// it is sent away to be dropped, for whatever must stop there — a
+    /// hosted plugin's processing. A no-op for every effect built in.
+    fn release(&mut self) {}
 }
 
 // ── The chain ──
@@ -497,16 +428,27 @@ impl FxChain {
         }
     }
 
-    pub fn set_bypass(&mut self, index: usize, bypass: bool) {
+    /// [`Effect::modulate_parameter`] on the effect in slot `index`.
+    pub fn modulate_parameter(&mut self, index: usize, param: usize, value: f32) {
         if let Some(slot) = self.slots.get_mut(index) {
-            slot.bypass = bypass;
+            slot.effect.modulate_parameter(param, value);
         }
     }
 
-    /// Whether any slot reads the sidechain key.
-    #[must_use]
-    pub fn wants_key(&self) -> bool {
-        self.slots.iter().any(|s| s.effect.wants_key())
+    pub fn set_bypass(&mut self, index: usize, bypass: bool) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            slot.set_bypass(bypass);
+        }
+    }
+
+    /// The slots, to resolve their keys.
+    pub(crate) fn slots_mut(&mut self) -> impl Iterator<Item = &mut FxSlot> {
+        self.slots.iter_mut()
+    }
+
+    /// The key of the slot at `index`, to set.
+    pub(crate) fn key_mut(&mut self, index: usize) -> Option<&mut SlotKey> {
+        self.slots.get_mut(index).map(|s| &mut s.key)
     }
 
     /// The gain-reduction meter of the effect in a slot, if it has one.
@@ -515,14 +457,8 @@ impl FxChain {
         self.slots.get(index).and_then(|s| s.effect.gr_meter())
     }
 
-    /// Total latency of the chain. Zero today; the place a delay compensator
-    /// would read.
-    #[must_use]
-    pub fn latency(&self) -> usize {
-        self.slots.iter().map(|s| s.effect.latency()).sum()
-    }
-
-    /// Run every slot, in order.
+    /// Run every slot, in order, each handed `ctx` as it is: a chain with
+    /// no keys of its own — a bus's, the master's, a loop's.
     pub fn process(
         &mut self,
         left: &mut [f32],
@@ -530,8 +466,21 @@ impl FxChain {
         ctx: &FxContext<'_>,
         scratch: &mut FxScratch,
     ) {
-        for slot in &mut self.slots {
-            slot.process(left, right, ctx, scratch);
+        self.process_keyed(left, right, ctx, &[ctx.key; MAX_FX_SLOTS], scratch);
+    }
+
+    /// Run every slot, in order, each handed its own key from `keys`: a
+    /// track's chain, whose slots key off other tracks.
+    pub fn process_keyed(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        ctx: &FxContext<'_>,
+        keys: &ChainKeys<'_>,
+        scratch: &mut FxScratch,
+    ) {
+        for (slot, &key) in self.slots.iter_mut().zip(keys) {
+            slot.process(left, right, &FxContext { key, ..*ctx }, scratch);
         }
     }
 
@@ -539,8 +488,15 @@ impl FxChain {
     /// was heading. Called by the panic path.
     pub fn reset(&mut self) {
         for slot in &mut self.slots {
-            slot.effect.reset();
-            slot.fade = if slot.bypass { 0.0 } else { 1.0 };
+            slot.reset();
+        }
+    }
+
+    /// [`Effect::release`] on every effect: the mix is done with the whole
+    /// chain, which is on its way to be dropped off the audio thread.
+    pub fn release(&mut self) {
+        for slot in &mut self.slots {
+            slot.effect.release();
         }
     }
 

@@ -1,27 +1,7 @@
 //! App methods: piano roll.
 
 use super::*;
-
-/// Whether a note belongs to the highlighted column/row region — the one
-/// membership rule every column/row operation shares. Column membership is
-/// judged by the note's centre, in ticks, with doubled arithmetic so the
-/// half-tick centre stays exact.
-fn note_in_selection(
-    n: &phosphor_core::clip::NoteSnapshot,
-    length_ticks: i64,
-    col_range: Option<(usize, usize)>,
-    row_range: Option<(u8, u8)>,
-    col_count: usize,
-) -> bool {
-    let center2 = 2 * n.start_tick + n.duration_ticks;
-    let in_col = col_range.is_none_or(|(cs, ce)| {
-        let rs2 = 2 * (cs as i64 * length_ticks) / col_count.max(1) as i64;
-        let re2 = 2 * ((ce + 1) as i64 * length_ticks) / col_count.max(1) as i64;
-        center2 >= rs2 && center2 < re2
-    });
-    let in_row = row_range.is_none_or(|(lo, hi)| n.note >= lo && n.note <= hi);
-    in_col && in_row
-}
+use phosphor_app::state::note_in_selection;
 
 impl App {
 
@@ -39,66 +19,30 @@ impl App {
         // Checkpointed before the implicit clip below, so that undoing the
         // first note drawn on an empty track takes the clip it conjured with
         // it rather than leaving an empty box on the timeline.
-        let undo_track = self
-            .nav
-            .clip_view_target
-            .map(|(ti, _)| ti)
-            .unwrap_or(self.nav.track_cursor);
-        let undo_before = self.nav.undo_checkpoint(
-            crate::state::undo::UndoScope::TrackClips { track_idx: undo_track },
-        );
+        let undo_before = self.checkpoint_viewed_track().unwrap_or_else(|| {
+            self.nav.undo_checkpoint(crate::state::undo::UndoScope::TrackClips { track_idx: self.nav.track_cursor })
+        });
 
         // If there's no clip yet, create one on both TUI and audio thread
         if self.nav.active_clip().is_none() {
+            if self.refuse_clipless(self.nav.track_cursor) {
+                return;
+            }
             let start_tick = self.nav.loop_editor.start_ticks();
             let loop_len = self.nav.loop_editor.end_ticks() - start_tick;
-            let length_ticks = if loop_len > 0 { loop_len } else { Transport::PPQ * 4 * 4 };
-
-            if let Some(track) = self.nav.tracks.get_mut(self.nav.track_cursor) {
-                let clip_number = track.clips.len() + 1;
-                let beats = (length_ticks as f64 / Transport::PPQ as f64).ceil() as u16;
-                track.clips.push(crate::state::Clip {
-                    number: clip_number,
-                    width: beats.max(2),
-                    has_content: true,
-                    start_tick,
-                    length_ticks,
-                    notes: Vec::new(),
-                    hidden_notes: Vec::new(),
-                    controls: Vec::new(),
-                });
-                self.nav.clip_view_target = Some((self.nav.track_cursor, track.clips.len() - 1));
-
-                // Also create the clip on the audio thread
-                if let Some(mixer_id) = track.mixer_id {
-                    let _ = self.engine.shared.mixer_command_tx.send(
-                        MixerCommand::CreateClip {
-                            track_id: mixer_id,
-                            start_tick,
-                            length_ticks,
-                        }
-                    );
-                }
-                crate::debug_log::system(&format!("created clip: {} ticks (TUI + audio)", length_ticks));
-
-                // Say so. Drawing the first note on an empty track makes a
-                // clip out of nothing, and the only other sign of it is a
-                // block appearing in a pane the player is not looking at.
-                let bars = (length_ticks as f64 / (Transport::PPQ * 4) as f64).ceil() as i64;
-                self.status_message = Some((
-                    format!(
-                        "clip {clip_number} created \u{00B7} {bars} bar{} from bar {}",
-                        if bars == 1 { "" } else { "s" },
-                        start_tick / (Transport::PPQ * 4) + 1,
-                    ),
-                    std::time::Instant::now(),
-                ));
-            }
+            let length_ticks = if loop_len > 0 {
+                loop_len
+            } else {
+                // Four of the song's bars from where it starts.
+                let map = &self.nav.tempo;
+                map.bar_start(map.bar_at(start_tick) + 4) - start_tick
+            };
+            self.make_clip(self.nav.track_cursor, start_tick, length_ticks);
         }
 
         let mut label = "draw note";
         if let Some(clip) = self.nav.active_clip_mut() {
-            let len = clip.length_ticks.max(1);
+            let len = clip.content_ticks().max(1);
             let ppq = Transport::PPQ;
             let col_w_ticks = (len / col_count.max(1) as i64).max(1);
             let duration_ticks = grid.step_ticks(ppq);
@@ -121,13 +65,11 @@ impl App {
                 label = "remove note";
                 crate::debug_log::system(&format!("removed note {} at col {}", note_num, col));
             } else {
-                clip.notes.push(phosphor_core::clip::NoteSnapshot {
-                    note: note_num, velocity, start_tick, duration_ticks, muted: false,
-                });
+                clip.notes.push(phosphor_core::clip::NoteSnapshot::new(note_num, velocity, start_tick, duration_ticks));
                 crate::debug_log::system(&format!("drew note {} at col {}", note_num, col));
             }
         }
-        self.nav.commit_undo(undo_before, label);
+        self.commit_viewed_track(Some(undo_before), label);
     }
 
     // ── Vertical navigation: snap between note-bearing pitches ──
@@ -165,19 +107,16 @@ impl App {
     /// the clip.
     pub(crate) fn jump_to_playhead(&mut self) {
         let Some(clip) = self.nav.active_clip() else { return };
-        if clip.length_ticks <= 0 {
+        if clip.content_ticks() <= 0 {
             return;
         }
-        let pos = self.engine.transport.position_ticks() - clip.start_tick;
         let col_count = self.nav.clip_view.piano_roll.column_count.max(1);
-        let col = if pos >= 0 && pos < clip.length_ticks {
-            ((pos * col_count as i64) / clip.length_ticks) as usize
-        } else {
-            0
-        };
+        let col = clip
+            .content_position(self.engine.transport.position_ticks())
+            .map_or(0, |pos| Self::column_of_tick(pos, col_count, clip.content_ticks()) as usize);
         // A note sounding in this column, nearest the cursor pitch, if any.
-        let col_lo = (col as i64 * clip.length_ticks) / col_count as i64;
-        let col_hi = ((col + 1) as i64 * clip.length_ticks) / col_count as i64;
+        let col_lo = (col as i64 * clip.content_ticks()) / col_count as i64;
+        let col_hi = ((col + 1) as i64 * clip.content_ticks()) / col_count as i64;
         let cursor_pitch = self.nav.clip_view.piano_roll.cursor_note;
         let target = clip
             .notes
@@ -189,6 +128,8 @@ impl App {
         let pr = &mut self.nav.clip_view.piano_roll;
         pr.column = col.min(col_count - 1);
         pr.ensure_column_visible();
+        // Where the music is, so the window follows it again.
+        pr.follow_paused = false;
         if let Some(note) = target {
             pr.cursor_to_note(note);
             self.flash("at the playhead");
@@ -197,156 +138,20 @@ impl App {
         }
     }
 
-    // ── Automation lane ──
-
-    /// The controller streams the viewed clip offers, or empty when no clip
-    /// is in view.
-    pub(crate) fn automation_streams(&self) -> Vec<crate::state::AutomationStream> {
-        self.nav.active_clip().map(|c| c.control_streams()).unwrap_or_default()
-    }
-
-    /// The stream the lane is currently pointed at, its index clamped to
-    /// what the clip offers.
-    pub(crate) fn current_automation_stream(&self) -> Option<crate::state::AutomationStream> {
-        let streams = self.automation_streams();
-        if streams.is_empty() {
-            return None;
-        }
-        let idx = self.nav.clip_view.piano_roll.automation_lane.min(streams.len() - 1);
-        Some(streams[idx])
-    }
-
-    /// Open the lane and give it the keys, or (if already focused) hand the
-    /// keys back to the note grid. Toggled with `A` from the piano roll.
-    pub(crate) fn toggle_automation_lane(&mut self) {
-        let pr = &mut self.nav.clip_view.piano_roll;
-        if pr.automation_open && pr.automation_focus {
-            pr.automation_focus = false;
-            self.flash("automation: note grid has the keys");
-        } else {
-            pr.automation_open = true;
-            pr.automation_focus = true;
-            let label = self
-                .current_automation_stream()
-                .map(|s| s.label())
-                .unwrap_or_else(|| "mod".to_string());
-            self.flash(format!("automation: {label} \u{00b7} jk draw, r ramp, [ ] lane, d clear, A note grid"));
-        }
-    }
-
-    /// Close the lane entirely (Esc from a focused lane).
-    pub(crate) fn close_automation_lane(&mut self) {
-        let pr = &mut self.nav.clip_view.piano_roll;
-        pr.automation_open = false;
-        pr.automation_focus = false;
-    }
-
-    /// Point the lane at the next or previous controller stream.
-    pub(crate) fn automation_cycle_stream(&mut self, delta: i32) {
-        let count = self.automation_streams().len();
-        if count == 0 {
-            return;
-        }
-        let pr = &mut self.nav.clip_view.piano_roll;
-        let cur = pr.automation_lane.min(count - 1) as i32;
-        pr.automation_lane = (cur + delta).rem_euclid(count as i32) as usize;
-        if let Some(stream) = self.current_automation_stream() {
-            self.flash(format!("automation lane: {}", stream.label()));
-        }
-    }
-
-    /// Raise or lower the curve at the cursor column, drawing a point there.
-    /// A sweep of these — held, or walked across columns — folds into one
-    /// undo step; the value carries between columns so a ramp is just h then
-    /// k, k, k.
-    pub(crate) fn automation_draw(&mut self, delta: i32) {
-        let Some(stream) = self.current_automation_stream() else { return };
-        let (col, col_count) = {
-            let pr = &self.nav.clip_view.piano_roll;
-            (pr.column, pr.column_count.max(1))
-        };
-        let track_idx = match self.nav.clip_view_target {
-            Some((ti, _)) => ti,
-            None => return,
-        };
-
-        // Start from what this column already holds — which, because a value
-        // holds until the next event, is the value carried from the last
-        // column drawn. An untouched lane reads zero, so a ramp is built by
-        // walking right and pressing up.
-        let current = self
-            .nav
-            .active_clip()
-            .and_then(|c| c.control_value_at_column(stream, col, col_count))
-            .unwrap_or(0);
-        let value = (current as i32 + delta).clamp(0, 127) as u8;
-
-        let undo_before = self.checkpoint_viewed_track();
-        if let Some(clip) = self.nav.active_clip_mut() {
-            clip.set_control_point(stream, col, col_count, value);
-        }
-        self.commit_viewed_track_coalesced(
-            undo_before,
-            "automation",
-            crate::state::undo::UndoGesture::Automation { track_idx },
-        );
-        self.send_clip_update();
-    }
-
-
-    /// Pull a straight line back from the cursor column to the stream's
-    /// previous point. The far end is drawn first with jk; r fills the gap.
-    /// One undo step — a ramp is one deliberate action, not a sweep.
-    pub(crate) fn automation_ramp(&mut self) {
-        let Some(stream) = self.current_automation_stream() else { return };
-        let (col, col_count) = {
-            let pr = &self.nav.clip_view.piano_roll;
-            (pr.column, pr.column_count.max(1))
-        };
-        let undo_before = self.checkpoint_viewed_track();
-        let written = self
-            .nav
-            .active_clip_mut()
-            .and_then(|c| c.ramp_control_to(stream, col, col_count));
-        match written {
-            None => self.flash("ramp needs a point here and one earlier \u{00b7} draw with jk"),
-            Some(0) => self.flash("nothing between the points to fill"),
-            Some(n) => {
-                self.commit_viewed_track(undo_before, "ramp automation");
-                self.send_clip_update();
-                self.flash(format!("ramp \u{00b7} {n} points"));
-            }
-        }
-    }
-
-    /// Remove the stream's point in the cursor column.
-    pub(crate) fn automation_clear_point(&mut self) {
-        let Some(stream) = self.current_automation_stream() else { return };
-        let (col, col_count) = {
-            let pr = &self.nav.clip_view.piano_roll;
-            (pr.column, pr.column_count.max(1))
-        };
-        let undo_before = self.checkpoint_viewed_track();
-        let cleared = self
-            .nav
-            .active_clip_mut()
-            .map(|c| c.clear_control_point(stream, col, col_count))
-            .unwrap_or(false);
-        if cleared {
-            self.commit_viewed_track(undo_before, "clear automation point");
-            self.send_clip_update();
-        }
-    }
-
-    /// Wipe the viewed clip's recorded controllers — the one eraser for a
-    /// flubbed wheel sweep until automation lanes give them a face. Undoable
-    /// like any clip edit, and honest about what it found.
+    /// Wipe the viewed clip's recorded controllers, and every note's key
+    /// pressure with them — the one eraser for a flubbed wheel sweep or a
+    /// heavy hand. Undoable like any clip edit, and honest about what it
+    /// found.
     pub(crate) fn clear_clip_controls(&mut self) {
         let undo_before = self.checkpoint_viewed_track();
         let count = match self.nav.active_clip_mut() {
             Some(clip) => {
-                let count = clip.controls.len();
+                let mut count = clip.controls.len();
                 clip.controls.clear();
+                for note in clip.notes.iter_mut().chain(clip.hidden_notes.iter_mut()) {
+                    count += note.pressure.points().len();
+                    note.pressure = phosphor_core::note_pressure::NotePressure::NONE;
+                }
                 count
             }
             None => 0,
@@ -367,6 +172,11 @@ impl App {
         use crate::debug_log as dbg;
         // The rack's ghost render reads the clip; it is stale now.
         self.nav.ghost_dirty = true;
+        // Every linked copy plays the edit too — the edits that take no
+        // undo step reach them here.
+        for (t, c) in self.spread_viewed_clip() {
+            self.sync_clip_to_audio(t, c);
+        }
         if let Some((track_idx, clip_idx)) = self.nav.clip_view_target {
             if let Some(track) = self.nav.tracks.get(track_idx) {
                 if let (Some(mixer_id), Some(clip)) = (track.mixer_id, track.clips.get(clip_idx)) {
@@ -401,8 +211,8 @@ impl App {
     pub(crate) fn adjust_note_edge(&mut self, col: usize, note_num: u8, delta_ticks: i64, right_edge: bool) {
         let col_count = self.nav.clip_view.piano_roll.column_count;
         if let Some(clip) = self.nav.active_clip_mut() {
-            let (col_start, col_end) = Self::column_tick_range(col, col_count, clip.length_ticks);
-            let len = clip.length_ticks;
+            let (col_start, col_end) = Self::column_tick_range(col, col_count, clip.content_ticks());
+            let len = clip.content_ticks();
             for note in &mut clip.notes {
                 if note.note == note_num && note.start_tick >= col_start && note.start_tick < col_end {
                     Self::apply_edge_delta(note, delta_ticks, right_edge, len);
@@ -415,16 +225,7 @@ impl App {
     /// Get indices of notes that fall within a column's time range.
     pub(crate) fn note_indices_in_column(&self, col: usize) -> Vec<usize> {
         let col_count = self.nav.clip_view.piano_roll.column_count;
-        match self.nav.active_clip() {
-            Some(clip) => {
-                let (col_start, col_end) = Self::column_tick_range(col, col_count, clip.length_ticks);
-                clip.notes.iter().enumerate()
-                    .filter(|(_, n)| n.start_tick >= col_start && n.start_tick < col_end)
-                    .map(|(i, _)| i)
-                    .collect()
-            }
-            None => Vec::new(),
-        }
+        self.nav.active_clip().map_or_else(Vec::new, |clip| clip.notes_starting_in(col, col_count))
     }
 
     /// Adjust notes by their stored indices (captured when column was selected).
@@ -432,7 +233,7 @@ impl App {
         let indices = self.nav.clip_view.piano_roll.selected_note_indices.clone();
         let count = indices.len();
         if let Some(clip) = self.nav.active_clip_mut() {
-            let len = clip.length_ticks;
+            let len = clip.content_ticks();
             for &idx in &indices {
                 if let Some(note) = clip.notes.get_mut(idx) {
                     Self::apply_edge_delta(note, delta_ticks, right_edge, len);
@@ -446,6 +247,18 @@ impl App {
     pub(crate) fn column_tick_range(col: usize, col_count: usize, length_ticks: i64) -> (i64, i64) {
         let cc = col_count.max(1) as i64;
         ((col as i64 * length_ticks) / cc, ((col + 1) as i64 * length_ticks) / cc)
+    }
+
+    /// The column a tick of a clip falls in: the other way round from
+    /// [`Self::column_tick_range`].
+    pub(crate) fn column_of_tick(tick: i64, col_count: usize, length_ticks: i64) -> i64 {
+        tick * col_count.max(1) as i64 / length_ticks.max(1)
+    }
+
+    /// The column a note's middle is in — the column a highlight holds it
+    /// by (see `note_in_selection`).
+    fn middle_column(note: &phosphor_core::clip::NoteSnapshot, col_count: usize, length_ticks: i64) -> i64 {
+        Self::column_of_tick(note.start_tick + note.duration_ticks / 2, col_count, length_ticks)
     }
 
     /// Apply a delta to a note's left or right edge. The floor is a 64th
@@ -463,14 +276,13 @@ impl App {
             note.duration_ticks = (note.duration_ticks + delta_ticks).clamp(min, room);
         } else {
             let end = note.end_tick();
-            note.start_tick = (note.start_tick + delta_ticks).clamp(0, (end - min).max(0));
-            note.duration_ticks = end - note.start_tick;
+            note.trim_front((note.start_tick + delta_ticks).clamp(0, (end - min).max(0)));
         }
     }
 
     /// If a synth param was just adjusted, send the update to the audio thread.
     /// When the patch selector (index 0) changes, sends ALL params to sync preset.
-    pub(crate) fn send_synth_param_update(&self) {
+    pub(crate) fn send_synth_param_update(&mut self) {
         // Either view of the instrument's panel: the narrow strip on the left
         // and the full one in the `[inst]` tab are the same controls on the
         // same cursor, so a knob turned in either has to reach the audio
@@ -483,7 +295,14 @@ impl App {
         if self.nav.focused_pane != Pane::ClipView || !on_panel {
             return;
         }
-        let idx = self.nav.clip_view.synth_param_cursor;
+        self.send_panel_param(self.nav.clip_view.synth_param_cursor);
+    }
+
+    /// Send control `idx` of the panel to the audio thread — or the whole
+    /// panel, when `idx` is a preset selector. From the keys above, and from
+    /// a learned knob on a controller, which moves the panel wherever the
+    /// screen happens to be.
+    pub(crate) fn send_panel_param(&mut self, idx: usize) {
         // Whose panel this is: the track's, or — while source mode has the
         // slot on loan — the instrument a pad is being recorded from. Either
         // way it is *this* track's slot playing it, so the command goes to
@@ -513,10 +332,37 @@ impl App {
                 value: val,
             });
         }
+        if idx == phosphor_dsp::drum_rack::P_KIT && self.nav.panel_source().is_none() {
+            self.send_kit_rows(self.nav.track_cursor);
+        }
     }
 
 
     // ── Combined column+row selection operations ──
+
+    /// After an edit moved or stretched `chosen`: they are what the
+    /// highlight, as it now stands, holds.
+    fn carry_chosen(&mut self, chosen: &[usize]) {
+        let Some(clip) = self.nav.active_clip() else { return };
+        let placed: Vec<_> = chosen.iter().filter_map(|&i| clip.notes.get(i).map(|n| (i, n.note, n.start_tick))).collect();
+        self.nav.clip_view.piano_roll.carry(placed);
+    }
+
+    /// The notes of the open clip an edit of `col_range` and `row_range`
+    /// reaches: when those are the highlight's own, the notes the highlight
+    /// holds — the set it has carried, so a note it passed over is never
+    /// swept in (see `Carried`) — and otherwise every note inside them:
+    /// with neither, every note of the clip.
+    fn notes_in(&self, col_range: Option<(usize, usize)>, row_range: Option<(u8, u8)>) -> Vec<usize> {
+        let pr = &self.nav.clip_view.piano_roll;
+        let Some(clip) = self.nav.active_clip() else { return Vec::new() };
+        let some = col_range.is_some() || row_range.is_some();
+        if some && (col_range, row_range) == (pr.highlight_range(), pr.row_highlight_range()) {
+            return pr.highlighted_notes(clip);
+        }
+        let len = clip.content_ticks();
+        (0..clip.notes.len()).filter(|&i| note_in_selection(&clip.notes[i], len, col_range, row_range, pr.column_count)).collect()
+    }
 
     /// Delete notes matching the selected columns and/or rows.
     pub(crate) fn delete_selected_notes(
@@ -527,14 +373,14 @@ impl App {
         let col_count = self.nav.clip_view.piano_roll.column_count;
         if col_count == 0 { return; }
         let undo_before = self.checkpoint_viewed_track();
+        let chosen = self.notes_in(col_range, row_range);
 
         if let Some(clip) = self.nav.active_clip_mut() {
             let mut removed = Vec::new();
             let mut kept = Vec::new();
-            let len = clip.length_ticks;
 
-            for n in clip.notes.drain(..) {
-                if note_in_selection(&n, len, col_range, row_range, col_count) {
+            for (i, n) in clip.notes.drain(..).enumerate() {
+                if chosen.contains(&i) {
                     removed.push(n);
                 } else {
                     kept.push(n);
@@ -555,6 +401,21 @@ impl App {
         self.commit_viewed_track(undo_before, "delete notes");
     }
 
+    /// `d` on a highlight: its notes gone, the highlight with them, and
+    /// whatever they were sounding stopped. Ctrl+X's second half too.
+    pub(crate) fn delete_highlighted_notes(
+        &mut self,
+        col_range: Option<(usize, usize)>,
+        row_range: Option<(u8, u8)>,
+    ) {
+        self.delete_selected_notes(col_range, row_range);
+        self.nav.clip_view.piano_roll.clear_all_highlights();
+        self.send_clip_update();
+        // Kill any currently sounding notes from the deleted events
+        self.engine.panic();
+        crate::debug_log::user("piano roll: deleted highlighted notes");
+    }
+
     /// Yank notes matching the selected columns and/or rows.
     pub(crate) fn yank_selected_notes(
         &mut self,
@@ -565,17 +426,16 @@ impl App {
         if col_count == 0 { return; }
         let _row_base = row_range.map_or(self.nav.clip_view.piano_roll.cursor_note, |(lo, _)| lo);
 
+        let chosen = self.notes_in(col_range, row_range);
         if let Some(clip) = self.nav.active_clip() {
-            let len = clip.length_ticks;
+            let len = clip.content_ticks();
             let col_start_tick =
                 col_range.map_or(0, |(cs, _)| (cs as i64 * len) / col_count as i64);
             let mut yanked = Vec::new();
-            for n in &clip.notes {
-                if note_in_selection(n, len, col_range, row_range, col_count) {
-                    let mut copied = *n;
-                    copied.start_tick -= col_start_tick;
-                    yanked.push(copied);
-                }
+            for &i in &chosen {
+                let mut copied = clip.notes[i].clone();
+                copied.start_tick -= col_start_tick;
+                yanked.push(copied);
             }
             let num_cols = col_range.map_or(col_count, |(cs, ce)| ce - cs + 1);
             self.nav.clip_view.piano_roll.yank_buffer = yanked.clone();
@@ -585,6 +445,7 @@ impl App {
                 format!("{} note{} yanked", yanked.len(), if yanked.len() == 1 { "" } else { "s" }),
                 std::time::Instant::now(),
             ));
+            self.copied(Cut::Notes(col_range, row_range));
         }
     }
 
@@ -602,29 +463,29 @@ impl App {
         }
 
         let undo_before = self.checkpoint_viewed_track();
-        let mut pasted_notes = Vec::new();
+        let mut count = 0usize;
 
         if let Some(clip) = self.nav.active_clip_mut() {
-            let paste_tick = (paste_col as i64 * clip.length_ticks) / col_count as i64;
+            let paste_tick = (paste_col as i64 * clip.content_ticks()) / col_count as i64;
             for n in &yank_buf {
                 let new_note = (n.note as i16 + note_shift).clamp(0, 127) as u8;
                 let new_start = n.start_tick + paste_tick;
-                if new_start + n.duration_ticks <= clip.length_ticks {
+                if new_start + n.duration_ticks <= clip.content_ticks() {
+                    // Velocity, length, chance and the key's pressure come
+                    // with it.
                     let pasted = phosphor_core::clip::NoteSnapshot {
                         note: new_note,
-                        velocity: n.velocity,
                         start_tick: new_start,
-                        duration_ticks: n.duration_ticks,
                         muted: false,
+                        ..n.clone()
                     };
                     clip.notes.push(pasted);
-                    pasted_notes.push(pasted);
+                    count += 1;
                 }
             }
         }
 
-        if !pasted_notes.is_empty() {
-            let count = pasted_notes.len();
+        if count > 0 {
             self.commit_viewed_track(undo_before, "paste notes");
             // Invalidate stale note indices
             self.nav.clip_view.piano_roll.selected_note_indices.clear();
@@ -648,18 +509,31 @@ impl App {
 
         if col_count == 0 { return; }
 
-        let mut touched = 0usize;
+        let chosen = self.notes_in(col_range, row_range);
+        let touched = chosen.len();
+        // The columns the stretched notes' middles have reached.
+        let (mut lowest, mut highest) = (i64::MAX, i64::MIN);
         if let Some(clip) = self.nav.active_clip_mut() {
-            let len = clip.length_ticks;
-            for note in clip.notes.iter_mut() {
-                if note_in_selection(note, len, col_range, row_range, col_count) {
-                    touched += 1;
-                    Self::apply_edge_delta(note, delta_ticks, right_edge, len);
-                }
+            let len = clip.content_ticks();
+            for &i in &chosen {
+                let note = &mut clip.notes[i];
+                Self::apply_edge_delta(note, delta_ticks, right_edge, len);
+                let middle = Self::middle_column(note, col_count, len);
+                (lowest, highest) = (lowest.min(middle), highest.max(middle));
             }
         }
 
         if touched > 0 {
+            // A note is in the highlight by its middle, which a stretch
+            // moves: the highlight reaches as far as the middles went and
+            // no further, so the next press stretches the same notes and
+            // takes in none beside them.
+            let pr = &mut self.nav.clip_view.piano_roll;
+            if let Some((s, e)) = col_range {
+                pr.highlight_start = Some(s.min(lowest.max(0) as usize));
+                pr.highlight_end = Some(e.max(highest.max(0) as usize).min(col_count - 1));
+            }
+            self.carry_chosen(&chosen);
             self.commit_viewed_track(undo_before, "stretch notes");
             self.send_clip_update();
             dbg::system(&format!("piano roll: stretched highlighted notes edge={} delta={}",
@@ -683,30 +557,54 @@ impl App {
         let _ = total_beats;
         let step = grid.step_ticks(Transport::PPQ);
 
+        // The notes the highlight holds, as a set: those it is carrying, so
+        // a note it passes over on the way stays where it is.
+        let chosen = self.notes_in(col_range, row_range);
         let mut touched = 0usize;
+        // How far the first note moved, in columns and semitones: what the
+        // highlight follows, once clamping and the grid have had their say.
+        let mut moved = (0i64, 0i32);
         if let Some(clip) = self.nav.active_clip_mut() {
-            let len = clip.length_ticks;
-            for note in clip.notes.iter_mut() {
-                if note_in_selection(note, len, col_range, row_range, col_count) {
-                    touched += 1;
-                    if grid_steps != 0 {
-                        let new_tick = note.start_tick + grid_steps as i64 * step;
-                        let new_tick = if snap {
-                            grid.snap_ticks(new_tick, Transport::PPQ)
-                        } else {
-                            new_tick
-                        };
-                        note.start_tick = new_tick.clamp(0, (len - note.duration_ticks).max(0));
-                    }
-                    if semitones != 0 {
-                        let new_note = note.note as i32 + semitones;
-                        note.note = new_note.clamp(0, 127) as u8;
-                    }
+            let len = clip.content_ticks();
+            for &i in &chosen {
+                let note = &mut clip.notes[i];
+                let was = (Self::middle_column(note, col_count, len), i32::from(note.note));
+                if grid_steps != 0 {
+                    let new_tick = note.start_tick + grid_steps as i64 * step;
+                    let new_tick = if snap {
+                        grid.snap_ticks(new_tick, Transport::PPQ)
+                    } else {
+                        new_tick
+                    };
+                    note.start_tick = new_tick.clamp(0, (len - note.duration_ticks).max(0));
                 }
+                if semitones != 0 {
+                    let new_note = note.note as i32 + semitones;
+                    note.note = new_note.clamp(0, 127) as u8;
+                }
+                if touched == 0 {
+                    moved = (Self::middle_column(note, col_count, len) - was.0, i32::from(note.note) - was.1);
+                }
+                touched += 1;
             }
         }
 
         if touched > 0 {
+            // The highlight goes with the notes it moved, as far as they
+            // went, so the next press carries the same ones on rather than
+            // finding the place they left empty.
+            let pr = &mut self.nav.clip_view.piano_roll;
+            if let Some((s, e)) = col_range {
+                let by = moved.0.clamp(-(s as i64), col_count.saturating_sub(1 + e) as i64);
+                pr.highlight_start = Some((s as i64 + by) as usize);
+                pr.highlight_end = Some((e as i64 + by) as usize);
+            }
+            if let Some((lo, hi)) = row_range {
+                let by = moved.1.clamp(-i32::from(lo), 127 - i32::from(hi));
+                pr.row_highlight_low = Some((i32::from(lo) + by) as u8);
+                pr.row_highlight_high = Some((i32::from(hi) + by) as u8);
+            }
+            self.carry_chosen(&chosen);
             self.commit_viewed_track(undo_before, "move notes");
             self.send_clip_update();
             dbg::system(&format!("piano roll: moved highlighted notes steps={} semi={}", grid_steps, semitones));
@@ -720,7 +618,7 @@ impl App {
 
         let mut touched = 0usize;
         if let Some(clip) = self.nav.active_clip_mut() {
-            let len = clip.length_ticks;
+            let len = clip.content_ticks();
             for note in clip.notes.iter_mut() {
                 let snapped = grid.snap_ticks(note.start_tick, Transport::PPQ);
                 if snapped != note.start_tick {

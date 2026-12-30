@@ -20,9 +20,10 @@
 mod tests {
     use std::sync::Arc;
 
+    use phosphor_app::sidechain::KeyAt;
     use phosphor_app::state::{FxType, InstrumentType, TrackState};
-    use phosphor_core::clip::ClipSnapshot;
     use phosphor_core::engine::VuLevels;
+    use phosphor_core::fx::KeyListen;
     use phosphor_core::mixer::{clip_snapshot_channel, Mixer, MixerCommand};
     use phosphor_core::project::TrackKind;
     use phosphor_core::transport::Transport;
@@ -176,7 +177,7 @@ mod tests {
         app: App,
         mixer: Mixer,
         transport: Arc<Transport>,
-        _clip_rx: crossbeam_channel::Receiver<ClipSnapshot>,
+        _clip_rx: phosphor_core::mixer::Takes,
         /// How many frames the sources have produced so far, so a test can say
         /// where in the render a kick lands rather than guessing.
         frames: usize,
@@ -198,8 +199,8 @@ mod tests {
             let transport = app.engine.transport.clone();
             let mut rig = Self { app, mixer, transport, _clip_rx: clip_rx, frames: 0 };
             // The send buses ship loaded; nothing here is about them.
-            rig.clear_bus(TrackKind::SendA);
-            rig.clear_bus(TrackKind::SendB);
+            rig.clear_bus(TrackKind::Return(phosphor_core::fx::ReturnSlot::at(0)));
+            rig.clear_bus(TrackKind::Return(phosphor_core::fx::ReturnSlot::at(1)));
             rig
         }
 
@@ -242,6 +243,7 @@ mod tests {
                 phosphor_app::state::FxAdd::NotBuilt(_) => panic!("the compressor is not built"),
                 phosphor_app::state::FxAdd::ChainFull => panic!("the chain was full"),
                 phosphor_app::state::FxAdd::Nothing => panic!("no strip under the cursor"),
+                phosphor_app::state::FxAdd::Refused(why) => panic!("refused: {why}"),
             };
             self.app.apply_fx_add(outcome);
             slot
@@ -436,7 +438,7 @@ mod tests {
         // that is what makes the measurement the pad alone.
         rig.app.nav.tracks[kick_track].muted = true;
         rig.app.nav.tracks[kick_track].sync_to_audio();
-        rig.app.set_key_source(pad_track, Some(kick_id));
+        rig.app.set_key(KeyAt { track: pad_track, slot }, Some(kick_id), None);
 
         rig.transport.play();
         rig.warm_up();
@@ -532,7 +534,7 @@ mod tests {
 
         // With the key back on internal, the pad's own level is under the
         // threshold and the gain stops moving at all.
-        rig.app.set_key_source(pad_track, None);
+        rig.app.set_key(KeyAt { track: pad_track, slot }, None, None);
         rig.warm_up();
         let (_, internal) = rig.render_with_gr(blocks, pad_track);
         let moved = internal.iter().fold(0.0f32, |worst, g| worst.min(*g));
@@ -568,7 +570,7 @@ mod tests {
             dial_the_pump(&mut rig, pad_track, slot);
             rig.app.nav.tracks[kick_track].muted = true;
             rig.app.nav.tracks[kick_track].sync_to_audio();
-            rig.app.set_key_source(pad_track, Some(kick_id));
+            rig.app.set_key(KeyAt { track: pad_track, slot }, Some(kick_id), None);
             rig.transport.play();
             rig.warm_up();
             let (out, _) = rig.render_with_gr(2 * (FS as usize) / BLOCK, pad_track);
@@ -607,7 +609,7 @@ mod tests {
         dial_the_pump(&mut rig, pad_track, slot);
         rig.app.nav.tracks[kick_track].muted = true;
         rig.app.nav.tracks[kick_track].sync_to_audio();
-        rig.app.set_key_source(pad_track, Some(kick_id));
+        rig.app.set_key(KeyAt { track: pad_track, slot }, Some(kick_id), None);
         rig.transport.play();
         rig.warm_up();
 
@@ -637,7 +639,9 @@ mod tests {
         let kick_id = rig.app.nav.tracks[kick_track].mixer_id.unwrap();
         let slot = rig.add_comp(pad_track);
         dial_the_pump(&mut rig, pad_track, slot);
-        rig.app.set_key_source(pad_track, Some(kick_id));
+        rig.app.set_key(KeyAt { track: pad_track, slot }, Some(kick_id), None);
+        // The label read is the open compressor's: a key is a slot's.
+        rig.app.nav.clip_view.fx.open(slot);
         rig.transport.play();
         rig.warm_up();
 
@@ -691,7 +695,9 @@ mod tests {
         let kick_id = rig.app.nav.tracks[kick_track].mixer_id.unwrap();
         let slot = rig.add_comp(pad_track);
         dial_the_pump(&mut rig, pad_track, slot);
-        rig.app.set_key_source(pad_track, Some(kick_id));
+        rig.app.set_key(KeyAt { track: pad_track, slot }, Some(kick_id), None);
+        // The label read is the open compressor's: a key is a slot's.
+        rig.app.nav.clip_view.fx.open(slot);
         assert_eq!(crate::ui::fx::comp_key_label(&rig.app.nav), "Kick");
 
         rig.app.nav.track_cursor = kick_track;
@@ -725,7 +731,7 @@ mod tests {
             .expect("the kick came back");
         assert_ne!(restored, kick_id, "the restored track kept its old identity");
         assert_eq!(
-            rig.app.nav.tracks[pad_now].key_source,
+            rig.app.nav.tracks[pad_now].fx_chain[slot].key.source,
             Some(restored),
             "the key did not find the restored track"
         );
@@ -770,7 +776,7 @@ mod tests {
         // A compressor doing nothing at all, so what is measured is the swap.
         rig.app.set_fx_param(pad_track, slot, PARAM_THRESHOLD_DB, 0.0);
         rig.app.set_fx_param(pad_track, slot, PARAM_AUTO_MAKEUP, 0.0);
-        rig.app.set_key_source(pad_track, Some(kick_id));
+        rig.app.set_key(KeyAt { track: pad_track, slot }, Some(kick_id), None);
         rig.app.nav.tracks[kick_track].muted = true;
         rig.app.nav.tracks[kick_track].sync_to_audio();
         rig.transport.play();
@@ -788,7 +794,7 @@ mod tests {
 
         // On: the strip plays the kick, which is silent between beats and
         // much louder on them. Both halves are the measurement.
-        rig.app.set_key_listen(Some(pad_id));
+        rig.app.set_key_listen(Some(KeyListen { track: pad_id, slot }));
         rig.warm_up();
         let listened = rig.render((FS as usize) / BLOCK);
         // The key is silent between beats and loud on them, and both halves
@@ -830,11 +836,12 @@ mod tests {
             rig.app.nav.tracks[a].mixer_id.unwrap(),
             rig.app.nav.tracks[b].mixer_id.unwrap(),
         );
-        rig.app.set_key_listen(Some(id_a));
-        assert_eq!(rig.app.nav.key_listen, Some(id_a));
+        let (on_a, on_b) = (KeyListen { track: id_a, slot: 0 }, KeyListen { track: id_b, slot: 0 });
+        rig.app.set_key_listen(Some(on_a));
+        assert_eq!(rig.app.nav.key_listen, Some(on_a));
         assert_eq!(rig.app.nav.key_listen_track_name(), Some("A"));
-        rig.app.set_key_listen(Some(id_b));
-        assert_eq!(rig.app.nav.key_listen, Some(id_b), "the second arming did not take");
+        rig.app.set_key_listen(Some(on_b));
+        assert_eq!(rig.app.nav.key_listen, Some(on_b), "the second arming did not take");
         assert!(rig.app.nav.is_key_listening(b));
         assert!(!rig.app.nav.is_key_listening(a), "two strips were armed at once");
 
@@ -886,7 +893,7 @@ mod tests {
         dial_the_pump(&mut rig, pad_track, slot);
         rig.app.nav.tracks[kick_track].muted = true;
         rig.app.nav.tracks[kick_track].sync_to_audio();
-        rig.app.set_key_source(pad_track, Some(kick_id));
+        rig.app.set_key(KeyAt { track: pad_track, slot }, Some(kick_id), None);
         rig.transport.play();
         rig.warm_up();
 
@@ -977,7 +984,7 @@ mod tests {
         for (index, value) in written {
             saving.set_fx_param(keyed_index, slot, index, value);
         }
-        saving.set_key_source(keyed_index, Some(source_id));
+        saving.set_key(KeyAt { track: keyed_index, slot }, Some(source_id), None);
         saving.do_save(&path.to_string_lossy());
 
         let mut reopened = App::new(
@@ -1000,7 +1007,7 @@ mod tests {
             assert_eq!(restored.fx_chain[0].params[index], value, "control {index}");
         }
         assert_eq!(
-            restored.key_source,
+            restored.fx_chain[0].key.source,
             tracks[0].mixer_id,
             "the key did not come back pointing at the first track"
         );
@@ -1012,6 +1019,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// **A keyed song saved before the automatic makeup rested keeps its
+    /// level.** Its file has no `keyed_makeup_rests`; opening it turns the
+    /// automatic makeup into the manual makeup the old rule gave, so it
+    /// plays as it did rather than 10 dB quieter. The same song saved now
+    /// carries the marker and keeps the new rule: 0 dB while keyed.
+    #[test]
+    fn an_old_keyed_song_keeps_its_makeup_and_a_new_one_rests() {
+        use phosphor_dsp::fx::compressor::{auto_makeup_on, makeup_db_of, PARAM_AUTO_MAKEUP, PARAM_MAKEUP_DB};
+        let dir = std::env::temp_dir().join(format!("phosphor-comp-{}-keyedmakeup", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new_path, old_path) = (dir.join("new.phos"), dir.join("old.phos"));
+        let config = EngineConfig { buffer_size: BLOCK as u32, sample_rate: SAMPLE_RATE };
+
+        let mut saving = App::new(config, false, false);
+        saving.create_instrument_track(InstrumentType::Synth);
+        let source_id = saving.nav.tracks[saving.nav.track_cursor].mixer_id.unwrap();
+        saving.create_instrument_track(InstrumentType::DX7);
+        let keyed = saving.nav.track_cursor;
+        let outcome = saving.nav.add_fx(FxType::Compressor);
+        let slot = match &outcome {
+            phosphor_app::state::FxAdd::Added { slot, .. } => *slot,
+            _ => panic!("the compressor did not go in"),
+        };
+        saving.apply_fx_add(outcome);
+        saving.set_fx_param(keyed, slot, PARAM_THRESHOLD_DB, -24.0);
+        saving.set_fx_param(keyed, slot, PARAM_RATIO, ratio_to_percent(10.0));
+        saving.set_key(KeyAt { track: keyed, slot }, Some(source_id), None);
+        assert!(saving.do_save(&new_path.to_string_lossy()));
+        let text = std::fs::read_to_string(&new_path).unwrap();
+        assert!(text.contains("\"keyed_makeup_rests\": true"), "a new keyed song does not say so");
+        std::fs::write(&old_path, text.replace("\"keyed_makeup_rests\": true", "\"keyed_makeup_rests\": false")).unwrap();
+
+        let open = |path: &std::path::Path| {
+            let mut app = App::new(config, false, false);
+            app.do_load(&path.to_string_lossy());
+            let track = app.nav.tracks.iter().find(|t| !phosphor_app::sidechain::sources_of(t).is_empty()).expect("the keyed track").clone();
+            track.fx_chain[0].params.clone()
+        };
+        let now = open(&new_path);
+        assert!(auto_makeup_on(&now), "a new song's automatic makeup was taken away");
+        assert_eq!(makeup_db_of(&now, true), 0.0, "a new keyed song makes up");
+
+        let old = open(&old_path);
+        assert!(!auto_makeup_on(&old), "an old keyed song's makeup was left on the automatic");
+        assert_eq!(old[PARAM_AUTO_MAKEUP], 0.0);
+        assert!((old[PARAM_MAKEUP_DB] - 10.8).abs() < 1.0e-5, "the old makeup was not kept: {}", old[PARAM_MAKEUP_DB]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **A session written before the compressor existed still opens**, and
@@ -1049,7 +1105,7 @@ mod tests {
             .find(|t| t.name == "Old")
             .expect("the old session's track did not load");
         assert!(track.fx_chain.is_empty(), "a chain appeared out of nowhere");
-        assert_eq!(track.key_source, None);
+        assert!(phosphor_app::sidechain::sources_of(track).is_empty());
         assert!((track.volume - 0.8).abs() < 1.0e-6);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1066,20 +1122,22 @@ mod tests {
         rig.app.nav.clip_view.fx.open(slot);
         rig.app.nav.clip_view.clip_tab = crate::state::ClipTab::Fx;
         rig.app.nav.clip_view.focus = crate::state::ClipViewFocus::PianoRoll;
+        // The panel, not the face it opens on: every row at once.
+        rig.app.nav.device_views.set_face(phosphor_app::device::FaceDevice::Compressor, false);
 
         let text = screen(&rig.app, 140, 44);
         assert!(text.contains("cmp"), "the panel does not name itself:\n{text}");
         assert!(text.contains("latency 0"), "the panel does not say it adds no delay:\n{text}");
         for name in [
             "char", "thresh", "ratio", "knee", "attack", "releas", "arel", "makeup", "mkauto",
-            "mix", "sense", "schpf", "key", "klistn",
+            "mix", "sense", "sidechain", "source", "listen", "sc hpf",
         ] {
             assert!(text.contains(name), "the panel is missing `{name}`:\n{text}");
         }
         assert!(text.contains("3.0:1"), "the ratio does not read as a ratio:\n{text}");
         assert!(text.contains("basic"), "the character does not read:\n{text}");
         assert!(text.contains("gr "), "the gain-reduction meter is not on the panel:\n{text}");
-        assert!(text.contains("internal"), "the key row does not read:\n{text}");
+        assert!(text.contains("source off"), "the key row does not read:\n{text}");
         // The makeup is greyed because the automatic has it, and says so.
         assert!(text.contains("auto"), "the automatic makeup does not read:\n{text}");
     }

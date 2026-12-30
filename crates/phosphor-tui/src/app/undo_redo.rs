@@ -20,31 +20,72 @@ impl App {
     // ── Undo / Redo ──
 
     pub(crate) fn perform_undo(&mut self) {
-        use crate::debug_log as dbg;
+        // A carry on the ruler, or a held key, becomes its undo step first,
+        // so this `u` takes it back whole.
+        self.drop_held_edit();
+        // The clips put back are not the ones that were selected.
+        self.nav.clip_marks.clear();
+        // Knob moves being recorded, and nothing done since they began:
+        // `u` scraps what this run wrote, and the song plays on, still
+        // armed — as an undo scraps a pass. A step taken while it writes
+        // is newer: `u` takes that back, and the writes carry on.
+        if self.nav.record_owns_top() && self.nav.close_record_run() {
+            self.step_back();
+            return self.flash("scrapped this run \u{00b7} still writing");
+        }
         if self.undo_while_recording() {
             return;
         }
-        let Some(step) = self.nav.undo_stack.pop_undo() else {
-            dbg::system("undo: stack empty");
-            self.flash("nothing to undo");
-            return;
-        };
-        dbg::system(&format!("undo: {}", step.label));
-        self.apply_slice(&step.before);
-        self.flash(format!("undo: {}", step.label));
-        self.nav.undo_stack.push_redo(step);
+        match self.step_back() {
+            Some(label) => self.flash(format!("undo: {label}")),
+            None => {
+                crate::debug_log::system("undo: stack empty");
+                self.flash("nothing to undo");
+            }
+        }
     }
 
     pub(crate) fn perform_redo(&mut self) {
-        use crate::debug_log as dbg;
-        let Some(step) = self.nav.undo_stack.pop_redo() else {
-            self.flash("nothing to redo");
-            return;
-        };
-        dbg::system(&format!("redo: {}", step.label));
+        self.drop_held_edit();
+        self.nav.clip_marks.clear();
+        match self.step_forward() {
+            Some(label) => self.flash(format!("redo: {label}")),
+            None => self.flash("nothing to redo"),
+        }
+    }
+
+    /// One step back, without a word on the status bar: the road `u` and
+    /// the undo history's jump both take. Answers the step's label, or
+    /// `None` when there was nothing to undo.
+    pub(crate) fn step_back(&mut self) -> Option<&'static str> {
+        // The writes on the tracks the step puts back become a step of
+        // their own first — the newest, so it is the one undone; writes on
+        // other tracks carry on.
+        self.nav.end_writes_for_next(true);
+        let step = self.nav.undo_stack.pop_undo()?;
+        crate::debug_log::system(&format!("undo: {}", step.label));
+        self.apply_slice(&step.before);
+        // A turn undone gives its lanes their control back.
+        self.nav.set_turned(&step.turned, false);
+        self.open_input_if_armed();
+        let label = step.label;
+        self.nav.undo_stack.push_redo(step);
+        Some(label)
+    }
+
+    /// [`Self::step_back`]'s other direction: one redo.
+    pub(crate) fn step_forward(&mut self) -> Option<&'static str> {
+        // Writes on the tracks the redo puts back end first (their step is
+        // a new change, so there is no redo past it); others carry on.
+        self.nav.end_writes_for_next(false);
+        let step = self.nav.undo_stack.pop_redo()?;
+        crate::debug_log::system(&format!("redo: {}", step.label));
         self.apply_slice(&step.after);
-        self.flash(format!("redo: {}", step.label));
+        self.nav.set_turned(&step.turned, true);
+        self.open_input_if_armed();
+        let label = step.label;
         self.nav.undo_stack.push_undo_only(step);
+        Some(label)
     }
 
     /// Put a brief line on the status bar.
@@ -56,18 +97,30 @@ impl App {
     /// `None` when it is looking at nothing, which is also when the piano
     /// roll's edits have nothing to land on. Pair with
     /// [`App::commit_viewed_track`].
-    pub(crate) fn checkpoint_viewed_track(&self) -> Option<StateSlice> {
-        let (track_idx, _) = self.nav.clip_view_target?;
-        Some(self.nav.undo_checkpoint(crate::state::undo::UndoScope::TrackClips { track_idx }))
+    pub(crate) fn checkpoint_viewed_track(&mut self) -> Option<StateSlice> {
+        let (track_idx, clip_idx) = self.nav.clip_view_target?;
+        // The whole song's clips when a linked copy is on another track.
+        Some(self.nav.undo_checkpoint(self.nav.clip_edit_scope(track_idx, clip_idx)))
     }
 
+    /// Commit a piano roll edit — after the viewed clip's linked copies
+    /// have taken it, so its undo step puts them back too.
     pub(crate) fn commit_viewed_track(
         &mut self,
         before: Option<StateSlice>,
         label: &'static str,
     ) {
+        self.spread_viewed_clip();
         if let Some(before) = before {
             self.nav.commit_undo(before, label);
+        }
+    }
+
+    /// Give the viewed clip's linked copies its music. Returns them.
+    pub(crate) fn spread_viewed_clip(&mut self) -> Vec<(usize, usize)> {
+        match self.nav.clip_view_target {
+            Some((t, c)) => self.nav.spread_link(t, c),
+            None => Vec::new(),
         }
     }
 
@@ -80,6 +133,7 @@ impl App {
         label: &'static str,
         gesture: crate::state::undo::UndoGesture,
     ) {
+        self.spread_viewed_clip();
         if let Some(before) = before {
             self.nav.commit_undo_coalesced(before, label, gesture);
         }
@@ -110,15 +164,17 @@ impl App {
     ///
     /// Returns true when the press was handled here.
     fn undo_while_recording(&mut self) -> bool {
-        let transport = &self.engine.transport;
-        if !(transport.is_recording() && transport.is_playing()) {
+        if !self.recording_rolls() {
             return false;
         }
         if !self.nav.tracks.iter().any(|t| t.armed && t.is_live()) {
             return false;
         }
 
-        if self.live_take_notes > 0 && !self.in_wrap_grace() {
+        // An armed audio track's pass always has something in it: the
+        // input never stops arriving.
+        let audio_pass = self.nav.tracks.iter().any(|t| t.armed && t.is_audio());
+        if (self.live_take_notes > 0 || audio_pass) && !self.in_wrap_grace() {
             let _ = self
                 .engine
                 .shared
@@ -131,15 +187,20 @@ impl App {
         }
 
         if self.nav.undo_stack.top_is_take() {
-            let step = self.nav.undo_stack.pop_undo().expect("top_is_take saw one");
-            self.apply_slice(&step.before);
-            self.nav.undo_stack.push_redo(step);
+            self.step_back();
             crate::debug_log::system("undo: peeled last take");
             self.flash("undo: take removed · still recording");
         } else {
             self.flash("nothing recorded to undo · stop to undo edits");
         }
         true
+    }
+
+    /// Whether a take is being made: recording, with the transport
+    /// rolling. Armed and stopped records nothing.
+    pub(crate) fn recording_rolls(&self) -> bool {
+        let transport = &self.engine.transport;
+        transport.is_recording() && transport.is_playing()
     }
 
     /// Whether the playhead is within the first eighth of the loop — the
@@ -161,38 +222,59 @@ impl App {
     /// audio thread. Direction-blind: undo hands it a `before`, redo an
     /// `after`, and nothing here knows the difference.
     fn apply_slice(&mut self, slice: &StateSlice) {
+        // A step of the song's, not the circles': the fx panel hands the
+        // clip view back first, so the step's own tidying of it lands on
+        // the track's place and never on the one it lent a circle.
+        if !matches!(slice, StateSlice::Playground { .. }) {
+            self.nav.drop_loop_fx();
+        }
+        // An undo or a redo is no hand on a knob: whatever it puts back
+        // under a lane leaves the lane playing.
+        for track in &mut self.nav.tracks {
+            track.automation.forget_seen();
+        }
         match slice {
             StateSlice::TrackClips { track_idx, clips } => {
                 self.apply_clips_slice(*track_idx, clips);
             }
             StateSlice::Track { track_idx, track } => match track {
                 Some(saved) => self.restore_track_from_slice(*track_idx, saved),
-                None => self.remove_instrument_track(*track_idx),
+                None => self.remove_track(*track_idx),
             },
-            StateSlice::TrackFx { track_idx, chain } => {
+            StateSlice::TrackFx { track_idx, chain, lfos, lanes } => {
                 self.apply_fx_slice(*track_idx, chain);
+                self.apply_lfo_slice(*track_idx, lfos);
+                self.apply_lanes_slice(*track_idx, lanes);
             }
-            StateSlice::TrackMidiFx { track_idx, chain } => {
+            StateSlice::TrackAutomation { track_idx, lanes } => self.apply_lanes_slice(*track_idx, lanes),
+            StateSlice::TrackMidiFx { track_idx, chain, follow } => {
                 let chain = chain.clone();
                 self.apply_midi_fx_slice(*track_idx, &chain);
+                self.write_follow(*track_idx, *follow);
             }
-            StateSlice::Song { tracks } => {
-                for (track_idx, clips) in tracks.clone() {
-                    self.apply_clips_slice(track_idx, &clips);
-                }
+            StateSlice::Song { tracks, chords, lanes } => {
+                self.apply_song_clips(tracks);
+                self.apply_chords_slice(chords);
+                self.apply_song_lanes(lanes);
             }
-            StateSlice::ClipsAndMidiFx { track_idx, clips, chain } => {
+            StateSlice::Chords { track } => self.apply_chords_slice(track),
+            StateSlice::Playground { circles } => self.apply_playground_slice(circles),
+            StateSlice::ClipsAndMidiFx { track_idx, clips, chain, follow } => {
                 self.apply_clips_slice(*track_idx, clips);
                 let chain = chain.clone();
                 self.apply_midi_fx_slice(*track_idx, &chain);
+                self.write_follow(*track_idx, *follow);
             }
-            StateSlice::SynthParams { track_idx, params, kit } => {
+            StateSlice::SynthParams { track_idx, params, kit, curves, tables } => {
                 if let Some(track) = self.nav.tracks.get_mut(*track_idx) {
                     track.synth_params = params.clone();
                     track.kit = kit.clone();
+                    track.lfo_curves = curves.clone();
+                    track.user_tables = tables.clone();
                 }
                 self.push_params_to_audio(*track_idx);
                 self.reconcile_user_kits();
+                self.reconcile_wavetables();
             }
             StateSlice::Sequencer { track_idx, content } => {
                 if let Some(content) = content {
@@ -211,13 +293,21 @@ impl App {
                 self.apply_clips_slice(*track_idx, clips);
             }
             StateSlice::SeqChild { track_idx, instrument, params, content } => {
+                let mut swapped = false;
                 if let Some(track) = self.nav.tracks.get_mut(*track_idx) {
+                    swapped = track.instrument_type != *instrument;
                     track.instrument_type = *instrument;
                     track.synth_params = params.clone();
                 }
                 // The plugin slot follows the track's word, the same road a
-                // live child swap takes.
-                self.reload_child_instrument(*track_idx);
+                // live child swap takes. A kit knob undone under the same
+                // child is only its panel: rebuilding the instrument would
+                // cut off whatever it is still ringing.
+                if swapped {
+                    self.reload_child_instrument(*track_idx);
+                } else {
+                    self.push_params_to_audio(*track_idx);
+                }
                 if let Some(content) = content {
                     for sync in self.nav.restore_sequencer_content(*track_idx, content) {
                         let _ = self.engine.shared.mixer_command_tx.send(sync.command());
@@ -230,31 +320,79 @@ impl App {
                     self.nav.clip_view.synth_param_cursor = len - 1;
                 }
             }
-            StateSlice::TrackMix { track_idx, volume, pan, sends, muted } => {
+            StateSlice::TrackMix { track_idx, volume, pan, sends, pre_fader, muted, input, eq } => {
+                let eq_moved = self.nav.tracks.get(*track_idx).is_some_and(|t| t.eq != *eq);
                 if let Some(track) = self.nav.tracks.get_mut(*track_idx) {
                     track.volume = *volume;
                     track.pan = *pan;
                     track.sends = *sends;
+                    track.pre_fader = *pre_fader;
                     track.muted = *muted;
+                    track.input = *input;
+                    track.eq = *eq;
                     // Volume and mute ride the handle's atomics; pan and the
                     // sends go as commands. Same two roads every fader press
                     // takes.
                     track.sync_to_audio();
                 }
                 self.sync_routing(*track_idx);
+                if eq_moved {
+                    self.sync_eq(*track_idx);
+                }
             }
             StateSlice::TrackName { track_idx, name } => {
                 if let Some(track) = self.nav.tracks.get_mut(*track_idx) {
                     track.name = name.clone();
                 }
             }
-            StateSlice::Tempo { bpm } => {
-                self.engine.transport.set_tempo(f64::from(*bpm));
-                self.nav.tempo_bpm = *bpm;
+            // The engine's route and the synth's program follow on the next
+            // frame, as after any change: see `midi_out`.
+            StateSlice::External { track_idx, external } => {
+                if let Some(track) = self.nav.tracks.get_mut(*track_idx) {
+                    track.external = external.clone();
+                }
+            }
+            StateSlice::Tempo { map } => {
+                self.nav.tempo = Arc::clone(map);
+                self.push_tempo_map();
+            }
+            // In the order an arranging edit installs itself: the map
+            // first, through which clips that follow the tempo are laid.
+            StateSlice::Arrangement { tracks, map, chords, lanes } => {
+                self.nav.tempo = Arc::clone(map);
+                self.push_tempo_map();
+                self.apply_song_clips(tracks);
+                self.apply_chords_slice(chords);
+                self.apply_song_lanes(lanes);
+            }
+            StateSlice::Frozen { track_idx, frozen, armed } => {
+                if let Some(track) = self.nav.tracks.get_mut(*track_idx) {
+                    track.frozen = frozen.clone();
+                    if track.armed != *armed {
+                        track.armed = *armed;
+                        track.sync_to_audio();
+                    }
+                }
+                self.sync_frozen();
+            }
+            StateSlice::TrackGroup { at, strip, held } => {
+                let strip = strip.as_deref().cloned();
+                self.apply_group_slice(*at, strip.as_ref(), *held);
+            }
+            StateSlice::Return { slot, at, strip, sends, lfos, lanes } => {
+                let strip = strip.as_deref().cloned();
+                self.apply_return_slice(*slot, *at, strip.as_ref(), &sends.clone());
+                self.follow_return_lfos(*slot, strip.is_some(), &lfos.clone());
+                self.follow_return_lanes(*slot, strip.is_some(), &lanes.clone());
             }
             StateSlice::LoopRange { start, end } => {
                 self.nav.loop_editor.set_region(*start, *end);
                 self.sync_loop_to_transport();
+            }
+            StateSlice::Group(slices) => {
+                for slice in slices {
+                    self.apply_slice(slice);
+                }
             }
         }
     }
@@ -267,7 +405,7 @@ impl App {
     /// same calls the panel uses: the effects keep running and a delay's
     /// tail survives its own knob being undone. A different shape rebuilds
     /// the chain the way a session load does.
-    fn apply_fx_slice(&mut self, track_idx: usize, chain: &[crate::state::FxInstance]) {
+    pub(crate) fn apply_fx_slice(&mut self, track_idx: usize, chain: &[crate::state::FxInstance]) {
         let same_shape = self.nav.tracks.get(track_idx).is_some_and(|t| {
             t.fx_chain.len() == chain.len()
                 && t.fx_chain.iter().zip(chain).all(|(a, b)| a.fx_type == b.fx_type)
@@ -276,6 +414,7 @@ impl App {
         if same_shape {
             let mut params = Vec::new();
             let mut switches = Vec::new();
+            let mut keys = Vec::new();
             if let Some(track) = self.nav.tracks.get(track_idx) {
                 for (slot, wanted) in chain.iter().enumerate() {
                     let current = &track.fx_chain[slot];
@@ -287,6 +426,10 @@ impl App {
                     if current.bypass != wanted.bypass {
                         switches.push((slot, wanted.bypass));
                     }
+                    // Each slot's key, its remembered name with it.
+                    if current.key != wanted.key {
+                        keys.push((slot, wanted.key.clone()));
+                    }
                 }
             }
             for (slot, param, value) in params {
@@ -294,6 +437,12 @@ impl App {
             }
             for (slot, bypass) in switches {
                 self.write_fx_bypass(track_idx, slot, bypass);
+            }
+            for (slot, key) in keys {
+                self.write_key_source(phosphor_app::sidechain::KeyAt { track: track_idx, slot }, key.source, key.pad);
+                if let Some(fx) = self.nav.tracks.get_mut(track_idx).and_then(|t| t.fx_chain.get_mut(slot)) {
+                    fx.key.source_name = key.source_name;
+                }
             }
             return;
         }
@@ -307,12 +456,25 @@ impl App {
         // The cursor and any open panel follow the chain that now exists.
         let len = self.nav.tracks.get(track_idx).map(|t| t.fx_chain.len()).unwrap_or(0);
         self.nav.clip_view.fx_cursor = self.nav.clip_view.fx_cursor.min(len.saturating_sub(1));
-        if let Some(open) = self.nav.clip_view.fx.slot {
-            if open >= len {
-                self.nav.clip_view.fx.close();
-                self.nav.clip_view.clip_tab = crate::state::ClipTab::InstConfig;
-                self.nav.clip_view.focus = crate::state::ClipViewFocus::FxPanel;
+        // A panel left open on a slot that is gone closes the one way every
+        // panel closes — back to a strip's page, where a strip has one.
+        if self.nav.clip_view.fx.slot.is_some_and(|open| open >= len) {
+            self.close_fx_panel();
+        }
+    }
+
+    /// Every instrument track's clips put back, as the section clipboard
+    /// and the arranging moves captured them.
+    ///
+    /// Only the tracks the step changed are rebuilt on the audio thread: a
+    /// song-wide step — a linked edit, the brace's scissors — usually
+    /// touches a few, and every other track is left playing undisturbed.
+    fn apply_song_clips(&mut self, tracks: &[(usize, Vec<crate::state::Clip>)]) {
+        for (track_idx, clips) in tracks {
+            if self.nav.tracks.get(*track_idx).is_some_and(|t| t.clips == *clips) {
+                continue;
             }
+            self.apply_clips_slice(*track_idx, clips);
         }
     }
 
@@ -321,7 +483,12 @@ impl App {
         // What the audio thread holds right now is what the UI held a moment
         // ago — the resync needs that count to clear it fully.
         let audio_clip_count = track.clips.len();
-        track.clips = clips.to_vec();
+        let outgoing = std::mem::replace(&mut track.clips, clips.to_vec());
+        // What the clips were playing, carried to the same recordings
+        // before the lookup: a render the table no longer has must not
+        // leave a synced clip playing at its own speed.
+        phosphor_app::stretch::follow::carry_clips(&outgoing, &mut track.clips);
+        self.resolve_follows(track_idx);
         self.nav.clamp_clip_selection(track_idx);
         self.nav.sync_clip_view_target();
         self.resync_track_clips_to_audio(track_idx, audio_clip_count);
@@ -345,8 +512,9 @@ impl App {
     /// with a fresh audio identity.
     pub(crate) fn materialize_track(&mut self, track_idx: usize, saved: &crate::state::TrackState) {
         use crate::debug_log as dbg;
-        let Some(instrument) = saved.instrument_type else { return };
-        self.create_instrument_track(instrument);
+        if !self.create_track_like(saved) {
+            return;
+        }
 
         // The new track went in at the end of the instruments; the saved one
         // may have lived higher up. Put it back where it was so undo does
@@ -356,54 +524,32 @@ impl App {
         if final_idx != created_idx {
             let track = self.nav.tracks.remove(created_idx);
             self.nav.tracks.insert(final_idx, track);
+            // The roll's track goes with the move: making the track aimed it
+            // at the end of the list, and a roll left there would show
+            // whichever track the move put at the end, under this track's
+            // tabs. The rows the track passed over each moved down one.
+            if let Some((t, clip)) = self.nav.clip_view_target {
+                let t = match t {
+                    t if t == created_idx => final_idx,
+                    t if (final_idx..created_idx).contains(&t) => t + 1,
+                    t => t,
+                };
+                self.nav.clip_view_target = Some((t, clip));
+            }
         }
         self.nav.track_cursor = final_idx;
 
+        // The kit, the sequencer and the sounds travel with the track; the
+        // fresh engine is handed all of it in one build.
         if let Some(track) = self.nav.tracks.get_mut(final_idx) {
-            track.name = saved.name.clone();
-            track.muted = saved.muted;
-            track.soloed = saved.soloed;
-            track.armed = saved.armed;
-            track.volume = saved.volume;
-            track.color_index = saved.color_index;
-            track.pan = saved.pan;
-            track.sends = saved.sends;
-            track.synth_params = saved.synth_params.clone();
-            track.clips = saved.clips.clone();
-            track.fx_chain = saved.fx_chain.clone();
-            track.midi_fx = saved.midi_fx.clone();
-            // The kit travels with the track. The buffers are `Arc`s the
-            // captured state has been holding all along, so a sampler track
-            // that comes back from the undo stack comes back with its
-            // sounds rather than with 88 empty pads.
-            track.sampler = saved.sampler.clone();
-            // And a Drum Rack's own kit, for the same reason; the restore
-            // below hands it to the fresh engine.
-            track.kit = saved.kit.clone();
-            track.sync_to_audio();
+            track.adopt(saved);
         }
-        self.push_params_to_audio(final_idx);
-        self.restore_sampler_pads(final_idx);
+        self.nav.repair_group(final_idx);
+        self.resolve_follows(final_idx);
+        self.install_track(final_idx);
 
-        // The freshly created track has no clips on the audio side yet.
-        self.resync_track_clips_to_audio(final_idx, 0);
-        self.install_chain(final_idx);
-        self.install_midi_fx(final_idx);
-        self.sync_routing(final_idx);
-
-        if let Some(sequencer) = saved.sequencer.clone() {
-            for sync in self.nav.attach_sequencer(*sequencer) {
-                let _ = self.engine.shared.mixer_command_tx.send(sync.command());
-            }
-        }
-
-        // Its own key first, then anyone who was keying off it.
-        if let Some(source) = saved.key_source {
-            let live = self.nav.tracks.iter().any(|t| t.mixer_id == Some(source));
-            if live {
-                self.set_key_source(final_idx, Some(source));
-            }
-        }
+        // Its own slots' keys came back with its chain; now anyone who was
+        // keying off it.
         self.reattach_dangling_keys(final_idx);
 
         dbg::system(&format!(
@@ -412,7 +558,8 @@ impl App {
         ));
     }
 
-    /// Point any dangling sidechain key that named this track back at it.
+    /// Point any dangling sidechain key — and any wingman — that named this
+    /// track back at it.
     ///
     /// A key is stored as a track *identity*, and a track that comes back
     /// from the undo stack comes back with a new one — so the key would stay
@@ -430,19 +577,25 @@ impl App {
             return;
         };
         let live: Vec<usize> = self.nav.tracks.iter().filter_map(|t| t.mixer_id).collect();
-        let repaired: Vec<usize> = self
-            .nav
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                t.key_source.is_some_and(|id| !live.contains(&id))
-                    && t.key_source_name.as_deref() == Some(name.as_str())
-            })
-            .map(|(index, _)| index)
-            .collect();
-        for index in repaired {
-            self.set_key_source(index, Some(restored_id));
+        let mut repaired = Vec::new();
+        for (index, track) in self.nav.tracks.iter().enumerate() {
+            for (slot, key) in phosphor_app::sidechain::keys_of(track) {
+                if key.source.is_some_and(|id| !live.contains(&id)) && key.source_name.as_deref() == Some(name.as_str()) {
+                    repaired.push((phosphor_app::sidechain::KeyAt { track: index, slot }, key.pad));
+                }
+            }
+        }
+        for (at, pad) in repaired {
+            self.write_key_source(at, Some(restored_id), pad);
+        }
+        // A wingman that lit it lights it again, on the same terms: only
+        // one whose source is gone, and only by the name it was chosen by.
+        for track in &mut self.nav.tracks {
+            for slot in track.midi_fx.iter_mut() {
+                if let Some(source) = slot.source.as_mut().filter(|s| !live.contains(&s.id) && s.name == name) {
+                    source.id = restored_id;
+                }
+            }
         }
     }
 }

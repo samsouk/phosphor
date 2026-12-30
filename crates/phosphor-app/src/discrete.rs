@@ -25,18 +25,22 @@
 //! control with the instrument's own stepping function: down until it stops
 //! moving, then up, counting, until it stops moving again.
 //!
-//! That makes the position numbering exactly what the player sees when they
-//! hold the key down, and it needs nothing from an instrument that it does not
-//! already publish.
+//! That makes the position numbering what the player sees when they hold
+//! the key down, and it needs nothing from an instrument that it does not
+//! already publish. The one difference is the drum rack's three retired
+//! kits: a keypress steps past them, but the walk still counts their slots,
+//! so that no kit after them is renumbered under a saved song. See
+//! [`retire`].
 
 use crate::state::InstrumentType;
 
 /// A ceiling on how far a selector will be walked.
 ///
-/// The longest in the project is the phosphor synth's 49-position coarse tune,
-/// and the widest thing this could ever reasonably be is a bank of a few
-/// hundred. It exists so that an instrument whose stepping function does not
-/// converge cannot hang the save.
+/// The longest in the project is the CS-80's patch knob, some seven hundred
+/// positions through all its banks (a test holds it under this), and the
+/// widest thing this could ever reasonably be is a bank of a few hundred
+/// more. It exists so that an instrument whose
+/// stepping function does not converge cannot hang the save.
 const MAX_POSITIONS: usize = 1_024;
 
 /// Whether `param` picks a thing rather than sets a level.
@@ -50,21 +54,72 @@ pub fn is_discrete(instrument: InstrumentType, param: usize) -> bool {
         InstrumentType::Jupiter8 => phosphor_dsp::jupiter::is_discrete(param),
         InstrumentType::Odyssey => phosphor_dsp::odyssey::is_discrete(param),
         InstrumentType::Juno60 => phosphor_dsp::juno::is_discrete(param),
+        InstrumentType::Juno106 => phosphor_dsp::juno::j106::is_discrete(param),
         InstrumentType::Rhodes => phosphor_dsp::rhodes::is_discrete(param),
         InstrumentType::LittlePhatty => phosphor_dsp::phatty::is_discrete(param),
         InstrumentType::Prophet6 => phosphor_dsp::prophet6::is_discrete(param),
         InstrumentType::Teo5 => phosphor_dsp::teo5::is_discrete(param),
+        InstrumentType::B3 => phosphor_dsp::organ::is_discrete(param),
+        InstrumentType::Cs80 => phosphor_dsp::cs80::is_discrete(param),
+        InstrumentType::Wavetable => phosphor_dsp::wavetable::panel::is_discrete(param),
         // The sequencer has no plugin panel at all: its controls are pattern
         // data, edited through `SeqOp`, and the panel the clip view shows on
         // one of its tracks belongs to the child instrument.
-        InstrumentType::Sequencer => false,
+        // An external synth has no panel of knobs here at all.
+        InstrumentType::Sequencer | InstrumentType::External => false,
+        // A plugin says which of its controls are stepped.
+        InstrumentType::Plugin(id) => crate::plugins::steps(id, param) > 1,
     }
 }
 
-/// The knob position one step up or down from `value`, or `value` unchanged
-/// when `param` is not a selector or the knob is already at the end.
+/// The knob position a keypress moves `value` to: one step up or down, or
+/// `value` unchanged when `param` is not a selector or the knob is already
+/// at the end. The drum rack's kit knob steps past its retired kits.
 #[must_use]
 pub fn step(instrument: InstrumentType, param: usize, value: f32, up: bool) -> f32 {
+    match instrument {
+        InstrumentType::DrumRack => phosphor_dsp::drum_rack::step_played(param, value, up),
+        _ => walk(instrument, param, value, up),
+    }
+}
+
+/// How many notches a continuous control's travel is stepped in by the
+/// keys — an organ drawbar's eight positions, a split point's semitones —
+/// or `None` for a control the keys move by a fraction of its travel.
+///
+/// Not a selector: the value is stored as it is, so a drawbar a learned
+/// fader left part way is saved part way, where a selector would be saved
+/// as its nearest position.
+#[must_use]
+pub fn notches(instrument: InstrumentType, param: usize) -> Option<u16> {
+    match instrument {
+        InstrumentType::B3 => phosphor_dsp::organ::notches(param),
+        InstrumentType::Wavetable => phosphor_dsp::wavetable::panel::notches(param),
+        _ => None,
+    }
+}
+
+/// `value` moved `by` notches of `count` up (positive) or down. A value
+/// between two notches goes to the next one in the direction of travel, and
+/// every answer is exactly `n / count`, so a stepped control lands on the
+/// same bits its defaults were written with.
+#[must_use]
+pub fn step_notches(value: f32, count: u16, by: i32) -> f32 {
+    // A value within a thousandth of a notch counts as on it, so rounding in
+    // whatever wrote it cannot make a press skip one.
+    const ON: f32 = 1.0e-3;
+    if by == 0 || count == 0 {
+        return value;
+    }
+    let at = value.clamp(0.0, 1.0) * f32::from(count);
+    let from = if by > 0 { (at + ON).floor() } else { (at - ON).ceil() };
+    (from + by as f32).clamp(0.0, f32::from(count)) / f32::from(count)
+}
+
+/// One position up or down, through every position the selector has —
+/// the retired drum kits' slots included, because [`positions`] numbers
+/// what sessions store with this walk and those slots keep their numbers.
+fn walk(instrument: InstrumentType, param: usize, value: f32, up: bool) -> f32 {
     match instrument {
         InstrumentType::Synth => phosphor_dsp::synth::step_discrete(param, value, up),
         InstrumentType::Sampler => phosphor_dsp::sampler::step_discrete(param, value, up),
@@ -73,13 +128,18 @@ pub fn step(instrument: InstrumentType, param: usize, value: f32, up: bool) -> f
         InstrumentType::Jupiter8 => phosphor_dsp::jupiter::step_discrete(param, value, up),
         InstrumentType::Odyssey => phosphor_dsp::odyssey::step_discrete(param, value, up),
         InstrumentType::Juno60 => phosphor_dsp::juno::step_discrete(param, value, up),
+        InstrumentType::Juno106 => phosphor_dsp::juno::j106::step_discrete(param, value, up),
         InstrumentType::Rhodes => phosphor_dsp::rhodes::step_discrete(param, value, up),
         InstrumentType::LittlePhatty => {
             phosphor_dsp::phatty::step_discrete(param, value, up)
         }
         InstrumentType::Prophet6 => phosphor_dsp::prophet6::step_discrete(param, value, up),
         InstrumentType::Teo5 => phosphor_dsp::teo5::step_discrete(param, value, up),
-        InstrumentType::Sequencer => value,
+        InstrumentType::B3 => phosphor_dsp::organ::step_discrete(param, value, up),
+        InstrumentType::Cs80 => phosphor_dsp::cs80::step_discrete(param, value, up),
+        InstrumentType::Wavetable => phosphor_dsp::wavetable::panel::step_discrete(param, value, up),
+        InstrumentType::Sequencer | InstrumentType::External => value,
+        InstrumentType::Plugin(id) => crate::plugins::step(id, param, value, up),
     }
 }
 
@@ -112,12 +172,19 @@ pub fn is_preset_selector(instrument: InstrumentType, param: usize) -> bool {
         | InstrumentType::Jupiter8
         | InstrumentType::Odyssey
         | InstrumentType::Juno60
+        | InstrumentType::Juno106
         | InstrumentType::Rhodes
-        | InstrumentType::LittlePhatty => param == 0,
+        | InstrumentType::LittlePhatty
+        | InstrumentType::B3
+        | InstrumentType::Cs80
+        | InstrumentType::Wavetable => param == 0,
+        // A plugin's programs live inside it, behind its saved state.
         InstrumentType::Sampler
         | InstrumentType::DrumRack
         | InstrumentType::DX7
-        | InstrumentType::Sequencer => false,
+        | InstrumentType::Sequencer
+        | InstrumentType::External
+        | InstrumentType::Plugin(_) => false,
     }
 }
 
@@ -155,9 +222,22 @@ pub fn reload_panel_for_selector(
         InstrumentType::Juno60 => {
             phosphor_dsp::juno::Juno60Synth::params_for_patch(at(param)).to_vec()
         }
+        // The 106 keeps its performance controls (assign, portamento, the
+        // bender) through a patch change, as the instrument does.
+        InstrumentType::Juno106 => {
+            phosphor_dsp::juno::j106::params_for_patch_keeping(at(param), params).to_vec()
+        }
         InstrumentType::Rhodes => {
             phosphor_dsp::rhodes::RhodesPiano::params_for_patch(at(param)).to_vec()
         }
+        // The organ keeps the Leslie's speed, the expression pedal and how
+        // the keys are routed through a change of registration.
+        InstrumentType::B3 => phosphor_dsp::organ::params_for_patch_keeping(at(param), params).to_vec(),
+        // The CS-80 keeps the player's TUNE, VOLUME, bend lever and drift
+        // through a patch change.
+        InstrumentType::Cs80 => phosphor_dsp::cs80::params_for_patch_keeping(at(param), params).to_vec(),
+        // The wavetable's patch is the whole panel.
+        InstrumentType::Wavetable => phosphor_dsp::wavetable::bank::params_for_patch(at(param)).to_vec(),
         InstrumentType::LittlePhatty => {
             phosphor_dsp::phatty::LittlePhatty::params_for_patch(at(param)).to_vec()
         }
@@ -177,7 +257,9 @@ pub fn reload_panel_for_selector(
         InstrumentType::Sampler
         | InstrumentType::DrumRack
         | InstrumentType::DX7
-        | InstrumentType::Sequencer => return false,
+        | InstrumentType::Sequencer
+        | InstrumentType::External
+        | InstrumentType::Plugin(_) => return false,
     };
     for (slot, value) in params.iter_mut().zip(loaded) {
         *slot = value;
@@ -199,7 +281,7 @@ pub fn positions(instrument: InstrumentType, param: usize) -> Option<Vec<f32>> {
     // knob that arrived out of range.
     let mut knob = 0.0f32;
     for _ in 0..MAX_POSITIONS {
-        let down = step(instrument, param, knob, false);
+        let down = walk(instrument, param, knob, false);
         if down == knob {
             break;
         }
@@ -208,7 +290,7 @@ pub fn positions(instrument: InstrumentType, param: usize) -> Option<Vec<f32>> {
 
     let mut found = vec![knob];
     for _ in 0..MAX_POSITIONS {
-        let up = step(instrument, param, knob, true);
+        let up = walk(instrument, param, knob, true);
         if up == knob {
             break;
         }
@@ -225,7 +307,12 @@ pub fn positions(instrument: InstrumentType, param: usize) -> Option<Vec<f32>> {
 /// the boundary between two centres is the boundary between two buckets.
 #[must_use]
 pub fn index_of(instrument: InstrumentType, param: usize, value: f32) -> Option<usize> {
-    let found = positions(instrument, param)?;
+    Some(nearest(&positions(instrument, param)?, value))
+}
+
+/// The entry of `found` — a selector's [`positions`] — nearest `value`.
+#[must_use]
+pub fn nearest(found: &[f32], value: f32) -> usize {
     let mut best = 0;
     let mut best_distance = f32::INFINITY;
     for (i, knob) in found.iter().enumerate() {
@@ -238,7 +325,19 @@ pub fn index_of(instrument: InstrumentType, param: usize, value: f32) -> Option<
             best_distance = distance;
         }
     }
-    Some(best)
+    best
+}
+
+/// The positions a player can reach: [`positions`] less the drum rack's
+/// retired kits. What a hardware knob learned onto a selector sweeps, so its
+/// travel lands only on what the keys can choose.
+#[must_use]
+pub fn played_positions(instrument: InstrumentType, param: usize) -> Option<Vec<f32>> {
+    let mut found = positions(instrument, param)?;
+    if instrument == InstrumentType::DrumRack && param == phosphor_dsp::drum_rack::P_KIT {
+        found.retain(|&knob| phosphor_dsp::drum_rack::retired_kit(knob).is_none());
+    }
+    Some(found)
 }
 
 /// The knob position that selects `index`, clamped to the last one when the
@@ -247,6 +346,42 @@ pub fn index_of(instrument: InstrumentType, param: usize, value: f32) -> Option<
 pub fn knob_at(instrument: InstrumentType, param: usize, index: usize) -> Option<f32> {
     let found = positions(instrument, param)?;
     found.get(index).or_else(|| found.last()).copied()
+}
+
+/// The retired drum kit a panel's kit knob points at, by name, or `None`
+/// when it points at one the rack plays — or is not a drum rack's panel.
+#[must_use]
+pub fn retired(instrument: InstrumentType, params: &[f32]) -> Option<&'static str> {
+    use phosphor_dsp::drum_rack;
+    if instrument != InstrumentType::DrumRack {
+        return None;
+    }
+    drum_rack::retired_kit(*params.get(drum_rack::P_KIT)?)
+}
+
+/// Put a panel whose kit knob points at a retired kit on the kit that plays
+/// its part, and name the kit it was on. The one door every road to a panel
+/// goes through — a session's tracks (a step sequencer's drum child is its
+/// track's panel), a preset, a knob set from outside — so a retired kit is
+/// never what the knob shows or what is saved.
+pub fn retire(instrument: InstrumentType, params: &mut [f32]) -> Option<&'static str> {
+    use phosphor_dsp::drum_rack;
+    let name = retired(instrument, params)?;
+    params[drum_rack::P_KIT] = drum_rack::kit_knob(drum_rack::STAND_IN.index());
+    Some(name)
+}
+
+/// The one line a load shows when [`retire`] moved panels off retired kits,
+/// each kit named once: `jazz kit retired · LinnDrum plays its part`. Sixty
+/// columns at most, all three named. "LinnDrum" is `drum_rack::STAND_IN`
+/// spelled out, as in `session_load`'s log line.
+#[must_use]
+pub fn retired_note(kits: &[&str]) -> Option<String> {
+    match kits {
+        [] => None,
+        [one] => Some(format!("{one} kit retired \u{b7} LinnDrum plays its part")),
+        many => Some(format!("{} kits retired \u{b7} LinnDrum plays their parts", many.join(", "))),
+    }
 }
 
 #[cfg(test)]
@@ -284,6 +419,11 @@ mod tests {
             positions(InstrumentType::LittlePhatty, phatty::P_PATCH).unwrap().len(),
             phatty::PATCH_COUNT
         );
+        // The longest walk: every patch of the CS-80's banks, inside the
+        // ceiling with room to grow.
+        let cs80 = positions(InstrumentType::Cs80, phosphor_dsp::cs80::P_PATCH).unwrap().len();
+        assert_eq!(cs80, phosphor_dsp::cs80::PATCH_COUNT);
+        assert!(cs80 < MAX_POSITIONS);
         // Its velocity sensitivity is the instrument's own -8..+8, seventeen
         // positions, which is the second longest selector in the project.
         assert_eq!(
@@ -462,13 +602,138 @@ mod tests {
         let fifteen_kit_knob =
             knob_at(InstrumentType::DrumRack, drum_rack::P_KIT, 1).unwrap();
 
-        // The fraction, reread against fifteen kits, is the 707.
-        assert_eq!(drum_rack::discrete_label(drum_rack::P_KIT, ten_kit_knob), Some("707"));
+        // The fraction, reread against the kits there are now, is another
+        // kit — which one depends on how many there are.
+        assert_ne!(drum_rack::discrete_label(drum_rack::P_KIT, ten_kit_knob), Some("909"));
         // The index is still the 909.
         assert_eq!(
             drum_rack::discrete_label(drum_rack::P_KIT, fifteen_kit_knob),
             Some("909")
         );
+    }
+
+    /// A preset on a retired kit — stored by position, or as a version 1
+    /// fraction alone — loads on LinnDrum and names the kit it was on.
+    #[test]
+    fn a_preset_on_a_retired_kit_loads_on_linndrum() {
+        use crate::preset::PresetFile;
+        let drums = InstrumentType::DrumRack;
+        let linn = drum_rack::kit_knob(drum_rack::STAND_IN.index());
+        for (slot, name) in [(15, "jazz"), (16, "funk"), (17, "studio")] {
+            let mut bank = PresetFile::new(drums);
+            bank.store("old", drums, &drum_rack::PARAM_DEFAULTS).unwrap();
+            let preset = &mut bank.presets[0];
+            preset.params[drum_rack::P_KIT] = drum_rack::kit_knob(slot);
+            for selector in &mut preset.discrete {
+                selector.index = slot;
+            }
+            let loaded = bank.params_at(0, drums, drum_rack::PARAM_COUNT).unwrap().unwrap();
+            assert_eq!(loaded.params[drum_rack::P_KIT], linn, "{name} by position");
+            assert_eq!(loaded.retired_kit, Some(name));
+            assert!(loaded.clamped.is_empty());
+
+            let preset = &mut bank.presets[0];
+            preset.version = 1;
+            preset.discrete.clear();
+            let loaded = bank.params_at(0, drums, drum_rack::PARAM_COUNT).unwrap().unwrap();
+            assert_eq!(loaded.params[drum_rack::P_KIT], linn, "{name} by fraction");
+            assert_eq!(loaded.retired_kit, None, "a fraction predates the retired kits");
+            assert!(loaded.legacy_selectors, "so the older format's note is the one said");
+        }
+        // Anything else loads as it always did, with nothing to say.
+        let mut panel = drum_rack::PARAM_DEFAULTS.to_vec();
+        assert_eq!(retire(drums, &mut panel), None);
+        assert_eq!(panel, drum_rack::PARAM_DEFAULTS.to_vec());
+        let mut juno = phosphor_dsp::juno::PARAM_DEFAULTS.to_vec();
+        juno[0] = drum_rack::kit_knob(15);
+        assert_eq!(retire(InstrumentType::Juno60, &mut juno), None, "only a drum rack has kits");
+    }
+
+    /// A learned hardware knob sweeps only the kits the keys reach: the kit
+    /// knob's played positions skip the three retired slots, and every other
+    /// selector's are all of its positions.
+    #[test]
+    fn a_learned_knob_sweeps_only_the_kits_the_keys_reach() {
+        let played = played_positions(InstrumentType::DrumRack, drum_rack::P_KIT).unwrap();
+        let labels: Vec<_> =
+            played.iter().map(|&k| drum_rack::discrete_label(drum_rack::P_KIT, k).unwrap()).collect();
+        let reached: Vec<_> = drum_rack::knob_kits().map(|k| drum_rack::KIT_LABELS[k]).collect();
+        assert_eq!(labels, reached);
+        assert_eq!(&labels[14..16], ["cr-78", "basement"]);
+        assert_eq!(
+            played_positions(InstrumentType::Juno60, phosphor_dsp::juno::P_PATCH),
+            positions(InstrumentType::Juno60, phosphor_dsp::juno::P_PATCH)
+        );
+        assert!(played_positions(InstrumentType::DrumRack, drum_rack::P_BD_LEVEL).is_none());
+    }
+
+    /// Every built-in panel a session can hold — the defaults and every
+    /// factory sound — the way its selectors are written and read back.
+    fn every_panel() -> Vec<(InstrumentType, Vec<f32>)> {
+        InstrumentType::ALL
+            .iter()
+            .filter(|i| **i != InstrumentType::Sequencer)
+            .flat_map(|&i| {
+                let sounds = crate::factory::sounds(i).into_iter().map(|s| s.params);
+                std::iter::once(crate::preset::defaults(i)).chain(sounds).map(move |p| (i, p))
+            })
+            .collect()
+    }
+
+    /// A selector opens exactly where it was saved. A fresh panel's kit or
+    /// patch knob sits at 0.0, which selects the first position without
+    /// being its centre; reading the stored position back used to move it
+    /// to the centre, so the first reopen rewrote the file. The knob that
+    /// comes back is the same `f32`, so the instrument picks the same kit or
+    /// patch from it.
+    #[test]
+    fn a_selector_opens_exactly_where_it_was_saved() {
+        for (instrument, saved) in every_panel() {
+            let stored = crate::session::selectors_of(instrument, &saved);
+            let mut opened = saved.clone();
+            let clamped = crate::session::apply_selectors(instrument, &mut opened, &stored);
+            assert!(clamped.is_empty());
+            let bits = |p: &[f32]| p.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&opened), bits(&saved), "{instrument:?} moved a knob on open");
+        }
+        // The case that showed it: a new drum track is the 808 at 0.0, and
+        // it is the 808 at 0.0 after an open.
+        let mut kit = vec![0.0];
+        let stored = [crate::session::SessionSelector { param: drum_rack::P_KIT, index: 0 }];
+        crate::session::apply_selectors(InstrumentType::DrumRack, &mut kit, &stored);
+        assert_eq!(kit, [0.0]);
+        assert_eq!(drum_rack::discrete_label(drum_rack::P_KIT, 0.0), Some("808"));
+    }
+
+    /// A knob whose fraction names a different position than the one stored
+    /// — a session from before the bank grew — is still moved to the stored
+    /// one: keeping a knob as saved is only for a knob already pointing there.
+    #[test]
+    fn a_knob_from_a_smaller_bank_still_moves_to_its_position() {
+        let ten_kit_909 = 1.5 / 10.0;
+        let mut params = drum_rack::PARAM_DEFAULTS.to_vec();
+        params[drum_rack::P_KIT] = ten_kit_909;
+        let stored = [crate::session::SessionSelector { param: drum_rack::P_KIT, index: 1 }];
+        crate::session::apply_selectors(InstrumentType::DrumRack, &mut params, &stored);
+        assert_eq!(drum_rack::discrete_label(drum_rack::P_KIT, params[drum_rack::P_KIT]), Some("909"));
+    }
+
+    /// Every number a panel holds is written as the shortest text that reads
+    /// back as the same `f32`, and that text writes back unchanged — so a
+    /// default spelled short in the source (`0.166667`) is saved and reread
+    /// as `0.166667`, never widened to `0.16666667`.
+    #[test]
+    fn every_panel_value_round_trips_through_its_text() {
+        for (instrument, panel) in every_panel() {
+            for value in panel {
+                let text = serde_json::to_string(&value).unwrap();
+                let read: f32 = serde_json::from_str(&text).unwrap();
+                assert_eq!(read.to_bits(), value.to_bits(), "{instrument:?}: {value} read back as {read}");
+                assert_eq!(serde_json::to_string(&read).unwrap(), text, "{instrument:?}: {text} rewritten");
+            }
+        }
+        let read: f32 = serde_json::from_str("0.166667").unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), "0.166667");
     }
 
     /// Nothing in the walk can be made to hang or to index off the end by a
@@ -480,5 +745,31 @@ mod tests {
             let index = index_of(InstrumentType::DrumRack, drum_rack::P_KIT, value).unwrap();
             assert!(index < drum_rack::KIT_COUNT, "{value} landed on position {index}");
         }
+    }
+
+    /// A notched control steps notch to notch, landing on exactly `n /
+    /// count`; part way it goes to the next notch in the direction it is
+    /// pushed; it stops at both ends; and it is not a selector, so nothing
+    /// saves it by position.
+    #[test]
+    fn a_drawbar_steps_notch_to_notch_and_saves_as_it_is() {
+        use phosphor_dsp::organ;
+        let bar = organ::P_UPPER_B;
+        let count = notches(InstrumentType::B3, bar).unwrap();
+        assert_eq!(count, 8);
+        let mut value = 0.0;
+        for n in 1..=8 {
+            value = step_notches(value, count, 1);
+            assert_eq!(value.to_bits(), (n as f32 / 8.0).to_bits());
+        }
+        assert_eq!(step_notches(value, count, 1), 1.0);
+        assert_eq!(step_notches(3.4 / 8.0, count, 1), 4.0 / 8.0);
+        assert_eq!(step_notches(3.4 / 8.0, count, -1), 3.0 / 8.0);
+        assert_eq!(step_notches(0.0, count, -1), 0.0);
+        assert_eq!(step_notches(0.25, count, 5), 7.0 / 8.0);
+        let split = notches(InstrumentType::B3, organ::P_SPLIT).unwrap();
+        assert_eq!(step_notches(60.0 / 127.0, split, 1).to_bits(), (61.0f32 / 127.0).to_bits());
+        assert!(!is_discrete(InstrumentType::B3, bar));
+        assert_eq!(notches(InstrumentType::Rhodes, 1), None);
     }
 }

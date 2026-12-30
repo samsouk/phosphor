@@ -7,6 +7,7 @@
 //! land on another.
 
 use crate::sampler::chop::controls::{rows, ChopRow};
+use crate::sampler::chop::markers::Markers;
 use crate::sampler::chop::plan::ChopPlan;
 use crate::sampler::trim::NudgeUnit;
 
@@ -24,6 +25,15 @@ pub struct ChopScreen {
     /// How far one press moves a held cut — `j`/`k` walk it, the trim
     /// strip's ladder.
     pub unit: NudgeUnit,
+}
+
+/// A chop screen's cuts and cursor at one moment — see [`ChopScreen::mark`].
+#[derive(Debug, Clone)]
+pub struct ChopMark {
+    cuts: Markers,
+    selected: usize,
+    row: usize,
+    held: bool,
 }
 
 impl ChopScreen {
@@ -48,6 +58,36 @@ impl ChopScreen {
     pub fn move_row(&mut self, delta: i32) {
         let last = self.rows().len() as i32 - 1;
         self.row = (self.row as i32 + delta).clamp(0, last) as usize;
+    }
+
+    /// Whether a moved cut lands on a zero crossing: always, but at the
+    /// single-sample unit — the snap reaches a millisecond and would undo
+    /// the very step a player moving a sample at a time asked for.
+    pub fn snaps(&self) -> bool {
+        self.unit != NudgeUnit::Sample
+    }
+
+    /// Put the cursor on the cuts row, where h/l walk the slices — the
+    /// row a click on the waveform means.
+    pub fn to_cuts_row(&mut self) {
+        if let Some(row) = self.rows().iter().position(|r| *r == ChopRow::Cuts) {
+            self.row = row;
+        }
+    }
+
+    /// The cuts and the cursor as they stand, for [`Self::restore`].
+    pub fn mark(&self) -> ChopMark {
+        ChopMark { cuts: self.plan.cuts_now(), selected: self.plan.selected, row: self.row, held: self.held }
+    }
+
+    /// The cuts and the cursor put back as [`Self::mark`] found them: a
+    /// mouse drag called off with Esc. The plan is not on the undo stack
+    /// until it lands, so this is its undo.
+    pub fn restore(&mut self, mark: ChopMark) {
+        self.plan.restore_cuts(mark.cuts);
+        self.plan.selected = mark.selected;
+        (self.row, self.held) = (mark.row, mark.held);
+        self.clamp();
     }
 
     /// Pull the cursor back inside the rows the mode has.

@@ -5,29 +5,82 @@
 //! the one path that also tells the mixer.
 
 use phosphor_core::fx::FxParamInfo;
-use phosphor_core::midi_fx::{
-    ARP_PARAMS, CHORD_PARAMS, COLOR_LABELS, MODE_LABELS, NOTE_NAMES, PROG_LABELS, RATE_LABELS,
-    SCALE_LABELS, STYLE_LABELS, VOICING_LABELS,
+use phosphor_core::midi_fx::tonnetz::colour::Colour;
+use phosphor_core::midi_fx::tonnetz::pads::{Grid, GRID_LABELS};
+use phosphor_core::midi_fx::tonnetz::{
+    Mode, BASS_LABELS, KEYS_LABELS, TONNETZ_BASS_PARAM, TONNETZ_CHORD_PARAM, TONNETZ_FIRST_PARAM, TONNETZ_HIGH_PARAM,
+    TONNETZ_KEYS_PARAM, TONNETZ_LATCH_PARAM, TONNETZ_LOW_PARAM, TONNETZ_MODE_LABELS, TONNETZ_MODE_PARAM, TONNETZ_PADS_PARAM,
+    TONNETZ_PARAMS, TONNETZ_REPEAT_PARAM, TONNETZ_SPLIT_PARAM, TONNETZ_START_PARAM, TONNETZ_TRAIL_PARAM,
+    TONNETZ_VOICING_PARAM, REPEAT_LABELS, TRIAD_LABELS,
 };
+use phosphor_core::midi_fx::{
+    ARP_PARAMS, CHORDULATOR_PARAMS, CHORDULATOR_SPLIT_PARAM, CHORD_PARAMS, COLOR_LABELS, FIT_LABELS, HOLD_LABELS,
+    KEY_LABELS, LEFT_LABELS, MODE_LABELS, NOTE_NAMES, PROG_LABELS, RATE_LABELS, SCALE_LABELS, STYLE_LABELS,
+    VOICING_LABELS,
+};
+
+mod pitched;
+mod print;
+pub use pitched::*;
+pub use print::*;
 
 /// Which MIDI effect a slot holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiFxType {
     Chord,
+    Chordulator,
+    Tonnetz,
     Arp,
+    /// Lights another track's sounding keys on this track's roll — see
+    /// [`crate::wingman`]. It makes no sound and never reaches the audio
+    /// thread, so it stands last, after every device that does.
+    Wingman,
 }
 
 impl MidiFxType {
-    /// Every type, in menu order — chord first, because it leads the chain.
-    pub const ALL: [MidiFxType; 2] = [MidiFxType::Chord, MidiFxType::Arp];
+    /// Every type, in menu order — which is the chain's order: the chord
+    /// device leads, the chordulator fits what it plays, the Tonnetz walks
+    /// its chords, the arp runs last, and the wingman, which plays nothing,
+    /// after them all.
+    pub const ALL: [MidiFxType; 5] =
+        [MidiFxType::Chord, MidiFxType::Chordulator, MidiFxType::Tonnetz, MidiFxType::Arp, MidiFxType::Wingman];
 
     /// What the menu and the chain list call it.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Chord => "chord",
+            Self::Chordulator => "chordulator",
+            Self::Tonnetz => "tonnetz",
             Self::Arp => "arp",
+            Self::Wingman => "wingman",
         }
+    }
+
+    /// Whether the device reads its notes as pitches — harmony a drum
+    /// kit's keys or a sampler's pads would turn into the wrong sounds.
+    /// The arp only repeats notes, and a rolled hi-hat is an arp on a kit.
+    /// The wingman lights pitches, which a kit's rows are not.
+    #[must_use]
+    pub fn needs_pitches(self) -> bool {
+        !matches!(self, Self::Arp)
+    }
+
+    /// Whether the device is in the signal path at all: everything but the
+    /// wingman, which only draws. Its slot sits after every one that is,
+    /// so the audio thread's rack and this one number their devices alike
+    /// and a command for the wingman's slot finds nothing there.
+    #[must_use]
+    pub fn in_signal_path(self) -> bool {
+        self != Self::Wingman
+    }
+
+    /// Where the device goes in a rack holding `rack`: its place in the
+    /// canonical chain, whatever order the devices were added in.
+    #[must_use]
+    pub fn slot_in(self, rack: &[MidiFxInstance]) -> usize {
+        let order = |t: MidiFxType| Self::ALL.iter().position(|&a| a == t).unwrap_or(0);
+        rack.iter().take_while(|s| order(s.fx_type) < order(self)).count()
     }
 
     /// What the add menu calls it — marked, because it lands in the MIDI
@@ -36,26 +89,30 @@ impl MidiFxType {
     pub fn menu_label(self) -> &'static str {
         match self {
             Self::Chord => "chord \u{00b7} midi",
+            Self::Chordulator => "chordulator \u{00b7} midi",
+            Self::Tonnetz => "tonnetz \u{00b7} midi",
             Self::Arp => "arp \u{00b7} midi",
+            Self::Wingman => "wingman \u{00b7} midi",
         }
     }
 
-    /// The stable name sessions store and the mixer builds from.
+    /// The stable name sessions store and the mixer builds from. The
+    /// mixer builds nothing from `wingman`, and a build that does not know
+    /// the name drops the slot and opens the song.
     #[must_use]
     pub fn key(self) -> &'static str {
         match self {
             Self::Chord => "chord",
+            Self::Chordulator => "chordulator",
+            Self::Tonnetz => "tonnetz",
             Self::Arp => "arp",
+            Self::Wingman => "wingman",
         }
     }
 
     #[must_use]
     pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "chord" => Some(Self::Chord),
-            "arp" => Some(Self::Arp),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|t| t.key() == key)
     }
 
     /// The type's parameter table, shared with the audio-thread effect.
@@ -63,7 +120,12 @@ impl MidiFxType {
     pub fn params(self) -> &'static [FxParamInfo] {
         match self {
             Self::Chord => &CHORD_PARAMS,
+            Self::Chordulator => &CHORDULATOR_PARAMS,
+            Self::Tonnetz => &TONNETZ_PARAMS,
             Self::Arp => &ARP_PARAMS,
+            // Its one setting is a track, not a number: see
+            // [`MidiFxInstance::source`].
+            Self::Wingman => &[],
         }
     }
 
@@ -85,6 +147,20 @@ impl MidiFxType {
             (Self::Chord, 7) => MODE_LABELS.get(idx).copied(),
             (Self::Chord, 8) if idx < PROG_LABELS.len() => PROG_LABELS.get(idx).copied(),
             (Self::Chord, 8) => Some("user"),
+            (Self::Chord, 10) => KEY_LABELS.get(idx).copied(),
+            (Self::Chordulator, 1) => FIT_LABELS.get(idx).copied(),
+            (Self::Chordulator, 2) => LEFT_LABELS.get(idx).copied(),
+            (Self::Chordulator, 3) => HOLD_LABELS.get(idx).copied(),
+            (Self::Tonnetz, 0) => TONNETZ_MODE_LABELS.get(idx).copied(),
+            (Self::Tonnetz, TONNETZ_START_PARAM) => TRIAD_LABELS.get(idx).copied(),
+            (Self::Tonnetz, TONNETZ_VOICING_PARAM) => VOICING_LABELS.get(idx.min(1)).copied(),
+            (Self::Tonnetz, TONNETZ_BASS_PARAM) => BASS_LABELS.get(idx).copied(),
+            (Self::Tonnetz, TONNETZ_CHORD_PARAM) => Some(Colour::from_knob(idx.min(255) as u8).label()),
+            (Self::Tonnetz, TONNETZ_LATCH_PARAM) => HOLD_LABELS.get(idx).copied(),
+            (Self::Tonnetz, TONNETZ_TRAIL_PARAM) if idx == 0 => Some("off"),
+            (Self::Tonnetz, TONNETZ_PADS_PARAM) => GRID_LABELS.get(idx).copied(),
+            (Self::Tonnetz, TONNETZ_KEYS_PARAM) => KEYS_LABELS.get(idx.min(1)).copied(),
+            (Self::Tonnetz, TONNETZ_REPEAT_PARAM) => REPEAT_LABELS.get(idx.min(1)).copied(),
             _ => None,
         }
     }
@@ -102,6 +178,50 @@ pub const ARP_PRESETS: [(&str, [(usize, f32); 5]); 4] = [
 ];
 
 impl MidiFxType {
+    /// The split knob's index, on the devices that split the keyboard.
+    #[must_use]
+    pub fn split_param(self) -> Option<usize> {
+        match self {
+            Self::Chord => Some(4),
+            Self::Chordulator => Some(CHORDULATOR_SPLIT_PARAM),
+            Self::Tonnetz => Some(TONNETZ_SPLIT_PARAM),
+            Self::Arp | Self::Wingman => None,
+        }
+    }
+
+    /// Whether a parameter is a key on the keyboard — a split, or the
+    /// Tonnetz's range — and reads as a note name.
+    #[must_use]
+    pub fn is_note_param(self, param: usize) -> bool {
+        Some(param) == self.split_param()
+            || (self == Self::Tonnetz && matches!(param, TONNETZ_LOW_PARAM | TONNETZ_HIGH_PARAM | TONNETZ_FIRST_PARAM))
+    }
+
+    /// Whether a knob does anything with the others where they are: the
+    /// Tonnetz's split only in the simple layout, its pad layout only on
+    /// the pads — and the first pad only for a layout that has one to set;
+    /// its range everywhere but the grid, whose keys set the register; the
+    /// keys knob only on the grid, and latch there only for one chord at a
+    /// time; repeat everywhere but the grid, whose keys never move. The
+    /// panel draws the rest dim, so no knob turns without a sound.
+    #[must_use]
+    pub fn param_active(self, params: &[f32], param: usize) -> bool {
+        if self != Self::Tonnetz {
+            return true;
+        }
+        let at = |i: usize| params.get(i).copied().unwrap_or(TONNETZ_PARAMS[i].default).round().max(0.0) as u8;
+        let mode = tonnetz_mode(params);
+        match param {
+            TONNETZ_SPLIT_PARAM => mode == Mode::Simple,
+            TONNETZ_PADS_PARAM => mode == Mode::Pads,
+            TONNETZ_FIRST_PARAM => mode == Mode::Pads && Grid::from_index(at(TONNETZ_PADS_PARAM)) != Grid::Launchpad,
+            TONNETZ_LOW_PARAM | TONNETZ_HIGH_PARAM | TONNETZ_REPEAT_PARAM => mode != Mode::Grid,
+            TONNETZ_KEYS_PARAM => mode == Mode::Grid,
+            TONNETZ_LATCH_PARAM => mode != Mode::Grid || at(TONNETZ_KEYS_PARAM) == 0,
+            _ => true,
+        }
+    }
+
     /// The words a parameter's value reads as on the panel — the label
     /// where the number names a thing, the note name for the split, the
     /// plain number with its unit for everything else.
@@ -110,12 +230,20 @@ impl MidiFxType {
         if let Some(label) = self.value_label(param, value) {
             return label.to_string();
         }
-        if self == Self::Chord && param == 4 {
+        if self.is_note_param(param) {
             return crate::format::note_name(value.round().clamp(0.0, 127.0) as u8);
         }
         let unit = self.params().get(param).map(|p| p.unit).unwrap_or("");
         format!("{value:.0}{unit}")
     }
+}
+
+/// How a Tonnetz's knobs read its keys: its mode knob, or the default for
+/// a session too old to hold one.
+#[must_use]
+pub fn tonnetz_mode(params: &[f32]) -> Mode {
+    let value = params.get(TONNETZ_MODE_PARAM).copied().unwrap_or(TONNETZ_PARAMS[TONNETZ_MODE_PARAM].default);
+    Mode::from_index(value.round().max(0.0) as u8)
 }
 
 /// Which half of a track's combined rack a cursor position names. The
@@ -125,6 +253,13 @@ impl MidiFxType {
 pub enum RackSlot {
     Midi(usize),
     Audio(usize),
+    /// An LFO, by its place on the track (see [`crate::lfo::Lfos`]).
+    Lfo(usize),
+    /// The track's send into the return in this slot: the sends block,
+    /// one row a return, in the order the returns stand.
+    Send(phosphor_core::fx::ReturnSlot),
+    /// The sends block's last row, `+ new return`.
+    NewReturn,
 }
 
 /// One slot's front-end state: the type, the switch, the settings.
@@ -139,6 +274,9 @@ pub struct MidiFxInstance {
     pub custom_chords: Vec<phosphor_core::midi_fx::UserChord>,
     /// What the panel calls the loaded progression.
     pub custom_name: String,
+    /// The wingman's source: the track whose keys it lights. `None` on
+    /// every other device, and on a wingman not pointed anywhere yet.
+    pub source: Option<crate::wingman::Source>,
 }
 
 impl MidiFxInstance {
@@ -151,13 +289,15 @@ impl MidiFxInstance {
             params: fx_type.params().iter().map(|p| p.default).collect(),
             custom_chords: Vec::new(),
             custom_name: String::new(),
+            source: None,
         }
     }
 
-    /// In the signal path right now.
+    /// In the signal path right now: switched on, and a device that plays
+    /// notes — the wingman only ever draws.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        !self.bypass
+        !self.bypass && self.fx_type.in_signal_path()
     }
 }
 
@@ -178,248 +318,6 @@ mod tests {
             assert_eq!(theirs, *info, "param {i} diverged");
             assert_eq!(arp.get_parameter(i), info.default, "default {i} diverged");
         }
-    }
-}
-/// Fresh effect instances from the front end's mirror, ready to run
-/// offline.
-///
-/// The one place a rack is built from what the panel holds: the ghost
-/// render below and the sampler's resampler
-/// ([`crate::sampler::render`]) both call it, so a device that gains a
-/// setting cannot end up applied in one render and not the other.
-/// Bypassed slots are left out — bypassed is absent, everywhere.
-#[must_use]
-pub fn build_offline_rack(
-    rack: &[MidiFxInstance],
-    sample_rate: f32,
-    max_block: usize,
-) -> Vec<Box<dyn phosphor_core::midi_fx::MidiEffect>> {
-    let mut chain: Vec<Box<dyn phosphor_core::midi_fx::MidiEffect>> = Vec::new();
-    for slot in rack.iter().filter(|s| !s.bypass) {
-        let Some(mut fx) = phosphor_core::midi_fx::build_midi_fx(slot.fx_type.key()) else {
-            continue;
-        };
-        for (index, &value) in slot.params.iter().enumerate() {
-            fx.set_parameter(index, value);
-        }
-        if !slot.custom_chords.is_empty() {
-            fx.set_progression(&slot.custom_chords);
-        }
-        fx.init(f64::from(sample_rate), max_block);
-        fx.reset();
-        chain.push(fx);
-    }
-    chain
-}
-
-/// Render a clip through a MIDI rack, offline — the one code path under
-/// both the piano roll's ghost notes and the commit action, so what the
-/// ghosts show is exactly what a commit would print.
-///
-/// Fresh effect instances are built from the mirror and run from reset
-/// state in fixed blocks, which is what makes the render deterministic:
-/// the same clip through the same settings always produces the same notes.
-/// Only note events come back, clip-relative and clamped to the clip;
-/// controllers pass through the chain unchanged and the clip already owns
-/// them.
-#[must_use]
-pub fn render_clip_through_rack(
-    clip: &super::Clip,
-    rack: &[MidiFxInstance],
-    clip_start_tick: i64,
-    sample_rate: f32,
-    tempo_bpm: f64,
-) -> Vec<phosphor_core::clip::ClipEvent> {
-    use phosphor_core::midi_fx::MidiFxContext;
-
-    let mut chain = build_offline_rack(rack, sample_rate, 256);
-    let input = clip.events_for_audio();
-    if chain.is_empty() {
-        return input.into_iter().filter(|e| matches!(e.status & 0xF0, 0x90 | 0x80)).collect();
-    }
-
-    const BLOCK: u32 = 256;
-    let ticks_per_sample = (tempo_bpm * phosphor_core::transport::Transport::PPQ as f64)
-        / (60.0 * f64::from(sample_rate));
-    let block_ticks = f64::from(BLOCK) * ticks_per_sample;
-    let length = clip.length_ticks.max(1);
-    // A beat of tail lets gates that reach past the end close on their own.
-    let total_ticks = length as f64 + phosphor_core::transport::Transport::PPQ as f64;
-    let blocks = (total_ticks / block_ticks).ceil() as i64;
-
-    let mut events = Vec::new();
-    let mut feed: Vec<phosphor_plugin::MidiEvent> = Vec::new();
-    let mut buf_a: Vec<phosphor_plugin::MidiEvent> = Vec::with_capacity(1024);
-    let mut buf_b: Vec<phosphor_plugin::MidiEvent> = Vec::with_capacity(1024);
-    let mut cursor = 0usize; // next input event to feed
-    let mut sorted = input;
-    sorted.sort_by_key(|e| (e.tick, phosphor_core::clip::same_tick_order(e.status)));
-
-    for b in 0..blocks {
-        let start_rel = (b as f64 * block_ticks) as i64;
-        let end_rel = ((b + 1) as f64 * block_ticks) as i64;
-        feed.clear();
-        while cursor < sorted.len() && sorted[cursor].tick < end_rel {
-            let e = &sorted[cursor];
-            let offset = ((e.tick - start_rel).max(0) as f64 / ticks_per_sample) as u32;
-            feed.push(phosphor_plugin::MidiEvent {
-                sample_offset: offset.min(BLOCK - 1),
-                status: e.status,
-                data1: e.data1,
-                data2: e.data2,
-            });
-            cursor += 1;
-        }
-        let ctx = MidiFxContext {
-            sample_rate,
-            tempo_bpm,
-            playing: true,
-            num_frames: BLOCK,
-            block_start_tick: clip_start_tick + start_rel,
-            ticks_per_sample,
-        };
-        buf_a.clear();
-        buf_a.extend_from_slice(&feed);
-        for fx in &mut chain {
-            buf_b.clear();
-            fx.process(&buf_a, &mut buf_b, &ctx);
-            std::mem::swap(&mut buf_a, &mut buf_b);
-        }
-        for e in &buf_a {
-            if !matches!(e.status & 0xF0, 0x90 | 0x80) {
-                continue;
-            }
-            let tick = start_rel + (f64::from(e.sample_offset) * ticks_per_sample) as i64;
-            events.push(phosphor_core::clip::ClipEvent {
-                tick: tick.min(length),
-                status: e.status,
-                data1: e.data1,
-                data2: e.data2,
-            });
-        }
-    }
-    // Anything still latched or gated closes at the end.
-    buf_a.clear();
-    for fx in &mut chain {
-        fx.flush(&mut buf_a);
-    }
-    for e in &buf_a {
-        if e.status & 0xF0 == 0x80 {
-            events.push(phosphor_core::clip::ClipEvent {
-                tick: length,
-                status: e.status,
-                data1: e.data1,
-                data2: e.data2,
-            });
-        }
-    }
-    events
-}
-
-/// Pair a rendered event stream into displayable notes — the same pairing
-/// the recorder's snapshot uses, borrowed through [`MidiClip`].
-#[must_use]
-pub fn rendered_events_to_notes(
-    events: Vec<phosphor_core::clip::ClipEvent>,
-    length_ticks: i64,
-) -> Vec<phosphor_core::clip::NoteSnapshot> {
-    let clip = phosphor_core::clip::MidiClip::new(0, length_ticks, events);
-    phosphor_core::clip::ClipSnapshot::from_clip(0, 0, &clip).notes
-}
-#[cfg(test)]
-mod render_tests {
-    use super::*;
-    use phosphor_core::clip::NoteSnapshot;
-    use phosphor_core::transport::Transport;
-
-    const BAR: i64 = Transport::PPQ * 4;
-
-    fn one_note_clip(note: u8, start_tick: i64, duration_ticks: i64) -> crate::state::Clip {
-        crate::state::Clip {
-            number: 1,
-            width: 4,
-            has_content: true,
-            start_tick: 0,
-            length_ticks: BAR,
-            notes: vec![NoteSnapshot { note, velocity: 100, start_tick, duration_ticks, muted: false }],
-            hidden_notes: Vec::new(),
-            controls: Vec::new(),
-        }
-    }
-
-    /// No active devices: the render is the clip's own notes, untouched.
-    #[test]
-    fn an_empty_rack_renders_identity() {
-        let clip = one_note_clip(60, 0, 960);
-        let events = render_clip_through_rack(&clip, &[], 0, 44_100.0, 120.0);
-        let notes = rendered_events_to_notes(events, BAR);
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].note, 60);
-        assert_eq!(notes[0].start_tick, 0);
-
-        // Bypassed counts as absent.
-        let mut arp = MidiFxInstance::new(MidiFxType::Arp);
-        arp.bypass = true;
-        let events = render_clip_through_rack(&clip, &[arp], 0, 44_100.0, 120.0);
-        assert_eq!(rendered_events_to_notes(events, BAR).len(), 1);
-    }
-
-    /// The chord device prints a chord for a one-key clip, and prints the
-    /// same chord every time — determinism is what makes ghosts honest.
-    #[test]
-    fn a_chord_renders_deterministically() {
-        let clip = one_note_clip(48, 0, 1920);
-        let rack = vec![MidiFxInstance::new(MidiFxType::Chord)];
-        let a = render_clip_through_rack(&clip, &rack, 0, 44_100.0, 120.0);
-        let b = render_clip_through_rack(&clip, &rack, 0, 44_100.0, 120.0);
-        assert_eq!(a, b, "two renders of the same clip differed");
-        let notes = rendered_events_to_notes(a, BAR);
-        assert!(notes.len() >= 4, "one key should print a full chord, got {notes:?}");
-        // Every printed note starts where the key was pressed.
-        assert!(notes.iter().all(|n| n.start_tick < 60), "the chord smeared: {notes:?}");
-    }
-
-    /// A held note through the arp prints a run of short notes on the
-    /// grid, every one closed inside the clip.
-    #[test]
-    fn an_arp_prints_a_run_that_closes() {
-        let clip = one_note_clip(60, 0, BAR - 60);
-        let rack = vec![MidiFxInstance::new(MidiFxType::Arp)];
-        let events = render_clip_through_rack(&clip, &rack, 0, 44_100.0, 120.0);
-        let notes = rendered_events_to_notes(events, BAR);
-        // A bar of 1/16ths from a held note: sixteen steps, give or take
-        // the boundary.
-        assert!(
-            (14..=17).contains(&notes.len()),
-            "expected about sixteen steps, got {}: {notes:?}",
-            notes.len()
-        );
-        assert!(notes.iter().all(|n| n.note == 60));
-        assert!(
-            notes.iter().all(|n| n.start_tick + n.duration_ticks <= BAR),
-            "a step ran past the clip"
-        );
-        // The steps land on the 1/16 grid.
-        for n in &notes {
-            let miss = n.start_tick.rem_euclid(240).min(240 - n.start_tick.rem_euclid(240));
-            assert!(miss <= 12, "a step missed the grid by {miss}: {notes:?}");
-        }
-    }
-
-    /// Chord into arp, printed: the run walks the chord's tones.
-    #[test]
-    fn the_full_chain_prints_the_rolling_voicing() {
-        let clip = one_note_clip(48, 0, BAR - 60);
-        let mut chord = MidiFxInstance::new(MidiFxType::Chord);
-        chord.params[5] = 0.0; // bass off, for clean pitch-class checks
-        let rack = vec![chord, MidiFxInstance::new(MidiFxType::Arp)];
-        let events = render_clip_through_rack(&clip, &rack, 0, 44_100.0, 120.0);
-        let notes = rendered_events_to_notes(events, BAR);
-        let mut pc: Vec<u8> = notes.iter().map(|n| n.note % 12).collect();
-        pc.sort_unstable();
-        pc.dedup();
-        assert_eq!(pc, vec![0, 4, 7, 11], "the printed run is not the chord: {pc:?}");
-        assert!(notes.len() > 8, "the chain printed too few steps: {}", notes.len());
     }
 }
 /// The progression editor: a small modal over the chord panel where a

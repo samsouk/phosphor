@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use phosphor_core::fx::db_to_gain;
+use phosphor_dsp::meter::SilenceWatch;
 use phosphor_plugin::sample::{PhraseEvent, SamplePcm};
 use phosphor_plugin::MidiEvent;
 
@@ -60,19 +60,11 @@ const LEAD_BACKOFF_MS: f32 = 8.0;
 /// release fading into nothing is part of the sound.
 const TAIL_FLOOR_DB: f32 = -60.0;
 
-/// A level being *measured*, in linear terms.
-///
-/// Deliberately not [`db_to_gain`]. That one converts a **control**, where
-/// the bottom of a fader has to be silence rather than −60 dB of signal, so
-/// it answers exactly zero at [`phosphor_core::fx::SILENT_DB`] — which is
-/// where [`TAIL_FLOOR_DB`] sits. A threshold of zero is matched by every
-/// sample in the file, including the silent ones, so the tail search found
-/// the last frame of the buffer every time and the documented −60 dB out
-/// never actually came off anything. Measuring a level and setting one are
-/// different jobs; this is the first.
-fn floor_of(db: f32) -> f32 {
-    10.0f32.powf(db / 20.0)
-}
+/// A level being *measured* — see [`phosphor_dsp::meter::level_of`] for why
+/// that is not the fader's conversion. The tail search once used the
+/// fader's, which answers exactly zero at [`TAIL_FLOOR_DB`], matched every
+/// sample in the file, and never took the documented −60 dB off anything.
+use phosphor_dsp::meter::level_of as floor_of;
 
 /// How much room the tail keeps past the last audible sample.
 const TAIL_PAD_MS: f32 = 20.0;
@@ -107,7 +99,7 @@ impl RenderedTake {
     /// all.
     #[must_use]
     pub fn peak_db(&self) -> Option<f32> {
-        (self.peak > 0.0).then(|| 20.0 * self.peak.log10())
+        phosphor_dsp::meter::db_of(self.peak)
     }
 }
 
@@ -120,7 +112,7 @@ impl RenderedTake {
 #[must_use]
 pub fn render_take(
     plan: &TakePlan,
-    rack: &[MidiFxInstance],
+    rack: Rack<'_>,
     instrument: InstrumentType,
     params: &[f32],
 ) -> RenderedTake {
@@ -188,7 +180,7 @@ impl RenderedPhrase {
 /// were already closed at the window by the rack. What plays the release is
 /// the child instrument, live.
 #[must_use]
-pub fn render_phrase(plan: &TakePlan, rack: &[MidiFxInstance]) -> RenderedPhrase {
+pub fn render_phrase(plan: &TakePlan, rack: Rack<'_>) -> RenderedPhrase {
     let events = through_midi_rack(plan, rack)
         .into_iter()
         .map(|e| PhraseEvent {
@@ -245,13 +237,36 @@ fn total_frames(plan: &TakePlan) -> u64 {
 /// An empty or entirely bypassed rack is the identity — the same rule the
 /// clip render follows, and the reason a track with no devices costs
 /// nothing here.
-fn through_midi_rack(plan: &TakePlan, rack: &[MidiFxInstance]) -> Vec<RenderEvent> {
-    use phosphor_core::midi_fx::MidiFxContext;
+/// What a take is played through before its instrument: the track's MIDI
+/// effects and its chord follow, with the song's chords — the same stages,
+/// in the same order, that the live engine ran while it was being played.
+#[derive(Clone, Copy)]
+pub struct Rack<'a> {
+    pub fx: &'a [MidiFxInstance],
+    pub follow: phosphor_core::midi_fx::Follow,
+    pub chords: &'a phosphor_core::chord_map::ChordMap,
+    /// The song tick a free take was played at — the stopped playhead,
+    /// whose chord the follow stage heard. A bar take has its own.
+    pub at: i64,
+}
 
-    let mut chain = crate::state::build_offline_rack(rack, plan.sample_rate, BLOCK);
-    if chain.is_empty() {
+impl<'a> Rack<'a> {
+    /// Just MIDI effects: no follow, no chords.
+    #[must_use]
+    pub fn bare(fx: &'a [MidiFxInstance]) -> Self {
+        Self { fx, follow: phosphor_core::midi_fx::Follow::Off, chords: &phosphor_core::chord_map::NO_CHORDS, at: 0 }
+    }
+}
+
+fn through_midi_rack(plan: &TakePlan, rack: Rack<'_>) -> Vec<RenderEvent> {
+    use phosphor_core::midi_fx::{Follow, Follower, MidiFxContext};
+
+    let mut chain = crate::state::build_offline_rack(rack.fx, plan.sample_rate, BLOCK);
+    let following = rack.follow != Follow::Off && !rack.chords.nothing_to_follow();
+    if chain.is_empty() && !following {
         return plan.events.clone();
     }
+    let mut follower = Follower::new();
 
     let ticks_per_sample = (plan.tempo_bpm * phosphor_core::transport::Transport::PPQ as f64)
         / (60.0 * f64::from(plan.sample_rate));
@@ -288,9 +303,27 @@ fn through_midi_rack(plan: &TakePlan, rack: &[MidiFxInstance]) -> Vec<RenderEven
             block_start_tick: plan.start_tick.unwrap_or(0)
                 + (start as f64 * ticks_per_sample) as i64,
             ticks_per_sample,
+            chords: rack.chords,
+            first_tick: plan.start_tick.map_or(rack.at, |t| t + (start as f64 * ticks_per_sample) as i64),
+            // A phrase is one performance from a fresh rack: it starts
+            // where the rack does, and nothing in it is a clip's start.
+            clip_start: None,
         };
         buf_a.clear();
-        buf_a.extend_from_slice(&feed);
+        if following {
+            // A free take heard the chord at the stopped playhead for every
+            // note; a bar take, the chord under each.
+            let free = plan.start_tick.is_none();
+            follower.process(
+                rack.follow,
+                rack.chords,
+                &feed,
+                |offset| if free { rack.at } else { ctx.first_tick + (f64::from(offset) * ticks_per_sample) as i64 },
+                &mut buf_a,
+            );
+        } else {
+            buf_a.extend_from_slice(&feed);
+        }
         for fx in &mut chain {
             buf_b.clear();
             fx.process(&buf_a, &mut buf_b, &ctx);
@@ -311,6 +344,7 @@ fn through_midi_rack(plan: &TakePlan, rack: &[MidiFxInstance]) -> Vec<RenderEven
     // Anything the chain is still sounding closes at the window, or it
     // hangs into a tail nobody played.
     buf_a.clear();
+    follower.flush(&mut buf_a);
     for fx in &mut chain {
         fx.flush(&mut buf_a);
     }
@@ -349,10 +383,10 @@ fn through_instrument(
     let mut feed: Vec<MidiEvent> = Vec::with_capacity(64);
     let mut cursor = 0usize;
     let performance = plan.frames as usize;
-    // How long the instrument has been under the silence floor, in frames.
-    let mut quiet = 0usize;
-    let silent_for = (SILENCE_MS / 1000.0 * plan.sample_rate) as usize;
-    let floor = db_to_gain(SILENCE_DB);
+    // The same fader-versus-measurement trap as the trim's floor: this
+    // once used the fader's conversion, which is zero at −90 dB, so the
+    // tail never ended early and every free take ran to its cap.
+    let mut silence = SilenceWatch::new(SILENCE_DB, (SILENCE_MS / 1000.0 * plan.sample_rate) as u64);
 
     let mut frame = 0usize;
     while frame < total {
@@ -385,19 +419,11 @@ fn through_instrument(
 
         // Past the performance, a free take runs until the instrument has
         // gone quiet — a release, a delay, a reverb tail — and no further.
-        if frame >= performance && matches!(plan.tail, Tail::ToSilence { .. }) {
-            let loud = left[..block]
-                .iter()
-                .chain(right[..block].iter())
-                .fold(0.0f32, |m, s| m.max(s.abs()));
-            if loud < floor {
-                quiet += block;
-                if quiet >= silent_for {
-                    break;
-                }
-            } else {
-                quiet = 0;
-            }
+        if frame >= performance
+            && matches!(plan.tail, Tail::ToSilence { .. })
+            && silence.feed(peak_of(&left[..block]).max(peak_of(&right[..block])), block as u64)
+        {
+            break;
         }
     }
 
@@ -453,15 +479,13 @@ pub fn audible_region(pcm: &SamplePcm) -> Option<(u64, u64)> {
 }
 
 /// The loudest sample in a buffer, linear.
-#[must_use]
-pub fn peak_of(data: &[f32]) -> f32 {
-    data.iter().fold(0.0f32, |m, s| m.max(s.abs()))
-}
+pub use phosphor_dsp::meter::peak as peak_of;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sampler::capture::{CapturedEvent, TakeCapture};
+    use phosphor_core::fx::db_to_gain;
     use crate::state::MidiFxType;
 
     const SR: f32 = 44_100.0;
@@ -485,8 +509,8 @@ mod tests {
     fn a_render_is_the_same_twice() {
         let plan = plan_of(&[(0, 60, true), (200_000, 60, false)], 400_000);
         let params = crate::preset::defaults(InstrumentType::Synth);
-        let a = render_take(&plan, &[], InstrumentType::Synth, &params);
-        let b = render_take(&plan, &[], InstrumentType::Synth, &params);
+        let a = render_take(&plan, Rack::bare(&[]), InstrumentType::Synth, &params);
+        let b = render_take(&plan, Rack::bare(&[]), InstrumentType::Synth, &params);
         assert_eq!(a.pcm.data, b.pcm.data, "two renders of one take differed");
         assert!(a.peak > 0.0, "the render made no sound at all");
     }
@@ -504,8 +528,8 @@ mod tests {
         let mut shut = open.clone();
         shut[phosphor_dsp::synth::P_CUTOFF] = 0.0;
 
-        let a = render_take(&plan, &[], InstrumentType::Synth, &open);
-        let b = render_take(&plan, &[], InstrumentType::Synth, &shut);
+        let a = render_take(&plan, Rack::bare(&[]), InstrumentType::Synth, &open);
+        let b = render_take(&plan, Rack::bare(&[]), InstrumentType::Synth, &shut);
         assert_ne!(a.pcm.data, b.pcm.data, "the panel never reached the instrument");
         assert!(b.peak < a.peak, "shutting the filter did not make the take darker");
     }
@@ -516,15 +540,15 @@ mod tests {
     fn the_midi_rack_runs_before_the_instrument() {
         let plan = plan_of(&[(0, 48, true), (500_000, 48, false)], 700_000);
         let params = crate::preset::defaults(InstrumentType::Synth);
-        let bare = render_take(&plan, &[], InstrumentType::Synth, &params);
+        let bare = render_take(&plan, Rack::bare(&[]), InstrumentType::Synth, &params);
         let rack = vec![MidiFxInstance::new(MidiFxType::Chord)];
-        let chorded = render_take(&plan, &rack, InstrumentType::Synth, &params);
+        let chorded = render_take(&plan, Rack::bare(&rack), InstrumentType::Synth, &params);
         assert_ne!(bare.pcm.data, chorded.pcm.data, "the chord device never ran");
 
         // ...and a bypassed device is an absent one.
         let mut off = MidiFxInstance::new(MidiFxType::Chord);
         off.bypass = true;
-        let bypassed = render_take(&plan, &[off], InstrumentType::Synth, &params);
+        let bypassed = render_take(&plan, Rack::bare(&[off]), InstrumentType::Synth, &params);
         assert_eq!(bare.pcm.data, bypassed.pcm.data, "a bypassed device changed the take");
     }
 
@@ -543,8 +567,8 @@ mod tests {
             &[(0, 36, true), (100_000, 36, false), (500_000, 72, true), (600_000, 72, false)],
             900_000,
         );
-        let a = render_take(&first_only, &[], InstrumentType::Synth, &params);
-        let b = render_take(&both, &[], InstrumentType::Synth, &params);
+        let a = render_take(&first_only, Rack::bare(&[]), InstrumentType::Synth, &params);
+        let b = render_take(&both, Rack::bare(&[]), InstrumentType::Synth, &params);
         let diverged = a
             .pcm
             .data
@@ -582,7 +606,7 @@ mod tests {
             capped: false,
         };
         let params = crate::preset::defaults(InstrumentType::Synth);
-        let take = render_take(&plan, &[], InstrumentType::Synth, &params);
+        let take = render_take(&plan, Rack::bare(&[]), InstrumentType::Synth, &params);
         let floor = db_to_gain(LEAD_FLOOR_DB);
         let first = (0..take.pcm.frames())
             .find(|&f| {
@@ -680,12 +704,12 @@ mod tests {
     /// point, and a trim would move it.
     #[test]
     fn a_bar_take_is_not_auto_trimmed() {
-        let mut capture = TakeCapture::bars(0, 0, 120.0, SR);
+        let mut capture = TakeCapture::bars(0, 0, &phosphor_core::tempo_map::TempoMap::default(), SR);
         capture.note(CapturedEvent { micros: 300_000, note: 60, velocity: 100, on: true });
         capture.note(CapturedEvent { micros: 600_000, note: 60, velocity: 0, on: false });
         let plan = capture.close(1_900_000).unwrap();
         let params = crate::preset::defaults(InstrumentType::Synth);
-        let take = render_take(&plan, &[], InstrumentType::Synth, &params);
+        let take = render_take(&plan, Rack::bare(&[]), InstrumentType::Synth, &params);
         assert_eq!(take.start_frame, 0, "a bar take was trimmed at the front");
         assert_eq!(take.end_frame, take.pcm.frames());
         // One bar of 4/4 at 120 BPM: two seconds, to the sample.
@@ -698,9 +722,9 @@ mod tests {
     fn a_one_pitch_performance_teaches_a_root() {
         let params = crate::preset::defaults(InstrumentType::Synth);
         let one = plan_of(&[(0, 41, true), (100_000, 41, false), (200_000, 41, true), (300_000, 41, false)], 500_000);
-        assert_eq!(render_take(&one, &[], InstrumentType::Synth, &params).root, Some(41));
+        assert_eq!(render_take(&one, Rack::bare(&[]), InstrumentType::Synth, &params).root, Some(41));
         let chord = plan_of(&[(0, 41, true), (1_000, 45, true), (100_000, 41, false), (100_100, 45, false)], 300_000);
-        assert_eq!(render_take(&chord, &[], InstrumentType::Synth, &params).root, None);
+        assert_eq!(render_take(&chord, Rack::bare(&[]), InstrumentType::Synth, &params).root, None);
     }
 
     /// A free take stops when the instrument does, well short of the two
@@ -710,7 +734,7 @@ mod tests {
     fn the_tail_ends_at_silence_and_the_buffer_stays_loadable() {
         let plan = plan_of(&[(0, 60, true), (50_000, 60, false)], 100_000);
         let params = crate::preset::defaults(InstrumentType::Synth);
-        let take = render_take(&plan, &[], InstrumentType::Synth, &params);
+        let take = render_take(&plan, Rack::bare(&[]), InstrumentType::Synth, &params);
         let seconds = take.pcm.frames() as f32 / SR;
         assert!(seconds < 2.2, "the tail ran to {seconds:.2}s");
         assert!(seconds > 0.1, "the take is shorter than the performance");
@@ -725,8 +749,8 @@ mod tests {
     #[test]
     fn a_phrase_is_the_same_twice() {
         let plan = plan_of(&[(0, 60, true), (200_000, 60, false)], 400_000);
-        let a = render_phrase(&plan, &[]);
-        let b = render_phrase(&plan, &[]);
+        let a = render_phrase(&plan, Rack::bare(&[]));
+        let b = render_phrase(&plan, Rack::bare(&[]));
         assert_eq!(a.events.as_ref(), b.events.as_ref(), "two phrases of one take differed");
         assert_eq!(a.frames, b.frames);
         assert_eq!(a.note_count(), 1);
@@ -741,10 +765,10 @@ mod tests {
     #[test]
     fn the_midi_rack_is_baked_into_a_phrase() {
         let plan = plan_of(&[(0, 48, true), (500_000, 48, false)], 700_000);
-        let bare = render_phrase(&plan, &[]);
+        let bare = render_phrase(&plan, Rack::bare(&[]));
         assert_eq!(bare.note_count(), 1);
 
-        let chorded = render_phrase(&plan, &[MidiFxInstance::new(MidiFxType::Chord)]);
+        let chorded = render_phrase(&plan, Rack::bare(&[MidiFxInstance::new(MidiFxType::Chord)]));
         assert!(
             chorded.note_count() > bare.note_count(),
             "the chord device never ran: {} notes",
@@ -759,7 +783,7 @@ mod tests {
         let mut off = MidiFxInstance::new(MidiFxType::Chord);
         off.bypass = true;
         assert_eq!(
-            render_phrase(&plan, &[off]).events.as_ref(),
+            render_phrase(&plan, Rack::bare(&[off])).events.as_ref(),
             bare.events.as_ref(),
             "a bypassed device changed the phrase",
         );
@@ -774,7 +798,7 @@ mod tests {
             600_000,
         );
         for rack in [Vec::new(), vec![MidiFxInstance::new(MidiFxType::Arp)]] {
-            let phrase = render_phrase(&plan, &rack);
+            let phrase = render_phrase(&plan, Rack::bare(&rack));
             assert!(
                 phrase.events.windows(2).all(|w| w[0].frame <= w[1].frame),
                 "the events came back out of order",
@@ -792,13 +816,13 @@ mod tests {
     #[test]
     fn a_one_finger_phrase_teaches_a_root() {
         let one = plan_of(&[(0, 41, true), (100_000, 41, false)], 300_000);
-        assert_eq!(render_phrase(&one, &[]).root, Some(41));
+        assert_eq!(render_phrase(&one, Rack::bare(&[])).root, Some(41));
         let chord =
             plan_of(&[(0, 41, true), (1_000, 45, true), (100_000, 41, false)], 300_000);
-        assert_eq!(render_phrase(&chord, &[]).root, None);
+        assert_eq!(render_phrase(&chord, Rack::bare(&[])).root, None);
         // An arpeggiator turning one key into a run does not make it a run.
         assert_eq!(
-            render_phrase(&one, &[MidiFxInstance::new(MidiFxType::Arp)]).root,
+            render_phrase(&one, Rack::bare(&[MidiFxInstance::new(MidiFxType::Arp)])).root,
             Some(41),
             "the rack got a vote on the root",
         );
@@ -808,11 +832,11 @@ mod tests {
     /// is the point, and a phrase one frame short would drift every pass.
     #[test]
     fn a_bar_phrase_is_exactly_its_window() {
-        let mut capture = TakeCapture::bars(0, 0, 120.0, SR);
+        let mut capture = TakeCapture::bars(0, 0, &phosphor_core::tempo_map::TempoMap::default(), SR);
         capture.note(CapturedEvent { micros: 300_000, note: 60, velocity: 100, on: true });
         capture.note(CapturedEvent { micros: 600_000, note: 60, velocity: 0, on: false });
         let plan = capture.close(1_900_000).unwrap();
-        let phrase = render_phrase(&plan, &[]);
+        let phrase = render_phrase(&plan, Rack::bare(&[]));
         // One bar of 4/4 at 120 BPM, at 44.1 kHz: two seconds.
         assert_eq!(phrase.frames, (2.0 * SR) as u64);
         assert!((phrase.seconds(SR) - 2.0).abs() < 1e-6);
@@ -825,7 +849,7 @@ mod tests {
         let mut plan = plan_of(&[(0, 60, true), (100_000, 60, false)], 200_000);
         plan.sample_rate = 48_000.0;
         let params = crate::preset::defaults(InstrumentType::Rhodes);
-        let take = render_take(&plan, &[], InstrumentType::Rhodes, &params);
+        let take = render_take(&plan, Rack::bare(&[]), InstrumentType::Rhodes, &params);
         assert_eq!(take.pcm.channels, 2);
         assert_eq!(take.pcm.sample_rate, 48_000.0);
         assert_eq!(take.pcm.data.len() as u64, take.pcm.frames() * 2);

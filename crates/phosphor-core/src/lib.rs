@@ -1,16 +1,31 @@
 pub mod audio;
+pub mod audio_input;
+pub mod chance;
+pub mod chord_map;
+pub mod chord_vocab;
 pub mod clip;
 pub mod cpal_backend;
+pub mod cpal_input;
+pub mod cue;
 pub mod denormal;
+pub mod devices;
 pub mod engine;
+pub mod envelope;
+pub mod fade;
 pub mod fx;
 pub mod metronome;
 pub mod midi_fx;
 pub mod mixer;
+pub mod modulation;
+pub mod note_pressure;
 pub mod parallel;
 pub mod realtime;
 pub mod pattern;
 pub mod project;
+pub mod record_tap;
+pub mod safe_file;
+pub mod silent_clock;
+pub mod tempo_map;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +51,7 @@ pub(crate) mod alloc_count {
 
     thread_local! {
         static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+        static FREES: Cell<u64> = const { Cell::new(0) };
         /// A counter this thread's allocations are also added to: a worker
         /// pool's, so a test can see what its threads did.
         static ALSO_INTO: Cell<*const AtomicU64> = const { Cell::new(std::ptr::null()) };
@@ -72,6 +88,7 @@ pub(crate) mod alloc_count {
             System.alloc(layout)
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let _ = FREES.try_with(|c| c.set(c.get() + 1));
             System.dealloc(ptr, layout);
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -93,6 +110,13 @@ pub(crate) mod alloc_count {
         let before = ALLOCATIONS.with(Cell::get);
         body();
         ALLOCATIONS.with(Cell::get) - before
+    }
+
+    /// How many times memory was freed on this thread while `body` ran.
+    pub(crate) fn frees_during(body: impl FnOnce()) -> u64 {
+        let before = FREES.with(Cell::get);
+        body();
+        FREES.with(Cell::get) - before
     }
 }
 

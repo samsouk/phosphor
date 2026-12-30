@@ -42,9 +42,21 @@ mod tests {
     /// A new track of `instrument`, from the menu and the instrument list.
     fn add_track(d: &mut DeckSim, instrument: InstrumentType) -> usize {
         let before = d.app.nav.tracks.len();
-        menu(d, "add instr");
-        assert!(d.app.nav.instrument_modal.open, "add instr did not open the instrument list");
-        let row = InstrumentType::ALL.iter().position(|i| *i == instrument).unwrap();
+        menu(d, "add track");
+        assert!(d.app.nav.instrument_modal.open, "add track did not open the instrument list");
+        // The browser reopens where it was left, so the walk starts from
+        // the top of each column: LEFT to the families, up to the top and
+        // down to the instrument's family, RIGHT into it, and the same
+        // down its rows.
+        use phosphor_app::state::add_browser::{catalog, Family, Pick};
+        let family = Pick::instrument(instrument).family();
+        // The Drum Rack is its kits: the first one.
+        let row = catalog::family_picks(family).iter().position(|p| p.instrument_type() == Some(instrument)).unwrap();
+        d.press(C::Left);
+        d.turn(C::Navigate, -10);
+        d.turn(C::Navigate, Family::ALL.iter().position(|f| *f == family).unwrap() as i8);
+        d.press(C::Right);
+        d.turn(C::Navigate, -40);
         d.turn(C::Navigate, row as i8);
         d.press(C::Lock);
         assert_eq!(d.app.nav.tracks.len(), before + 1, "no {instrument:?} track was made");
@@ -87,6 +99,15 @@ mod tests {
         assert!(!d.app.nav.space_menu.open, "a transport button left the menu open");
     }
 
+    /// SHIFT+REC is Space+K: with nothing played, it says so.
+    #[test]
+    fn shift_rec_keeps_what_was_just_played() {
+        let mut d = deck("keep");
+        d.shift(C::Rec);
+        let words = d.app.live_status().unwrap_or_default().to_string();
+        assert!(words.starts_with("Nothing played yet"), "SHIFT+REC did not keep: {words}");
+    }
+
     /// The function knob turns the tempo until another job is picked, and
     /// TAP sets it from the beat.
     #[test]
@@ -110,6 +131,17 @@ mod tests {
     #[test]
     fn every_instrument_can_be_added_from_the_deck() {
         let mut d = deck("instruments");
+        // The audio track first: the top row of the Tracks family, the
+        // last family — LEFT to the families, down past the end, RIGHT
+        // into it, one LOCK.
+        menu(&mut d, "add track");
+        d.press(C::Left);
+        d.turn(C::Navigate, 10);
+        d.press(C::Right);
+        d.press(C::Lock);
+        let audio = &d.app.nav.tracks[d.app.nav.track_cursor];
+        assert_eq!(audio.kind, phosphor_core::project::TrackKind::Audio, "the top row made no audio track");
+        d.press(C::Back).press(C::Back);
         for &instrument in InstrumentType::ALL {
             let idx = add_track(&mut d, instrument);
             let made = &d.app.nav.tracks[idx];
@@ -194,28 +226,33 @@ mod tests {
         assert!(d.app.nav.tracks[master].volume < start, "MASTER did not move the master");
     }
 
-    /// A locked instrument's controls are on the column knobs, eight at a
-    /// time; a turn is undoable like a key press; LAST turns it again.
+    /// A locked instrument's controls are on the column knobs a section at a
+    /// time — the pages its face shows; a turn is undoable like a key
+    /// press; LAST turns it again.
     #[test]
     fn the_column_knobs_turn_the_locked_instruments_controls() {
+        use phosphor_dsp::juno::{P_CUTOFF, P_PWM};
         let mut d = deck("knobs");
         let idx = add_track(&mut d, InstrumentType::Juno60);
         part_to(&mut d, Screen::Instrument);
         assert!(d.strip().contains("Instrument"), "the deck's line does not say what is locked: {}", d.strip());
-        let before = d.app.nav.tracks[idx].synth_params[3];
-        d.turn(C::Knob(3), 4);
-        let after = d.app.nav.tracks[idx].synth_params[3];
-        assert_ne!(after, before, "knob 4 did not turn control 4");
-        d.press(C::Undo);
-        assert!((d.app.nav.tracks[idx].synth_params[3] - before).abs() < 1e-6, "UNDO did not take the turn back");
-        // Page two is controls 9-16.
+        // The Juno's pages: PATCH, LFO, DCO — whose second knob is the PWM.
         d.press(C::PageNext);
-        let before = d.app.nav.tracks[idx].synth_params[8];
-        d.turn(C::Knob(0), 3);
-        assert_ne!(d.app.nav.tracks[idx].synth_params[8], before, "page two's first knob is not control 9");
-        let mid = d.app.nav.tracks[idx].synth_params[8];
+        d.press(C::PageNext);
+        let before = d.app.nav.tracks[idx].synth_params[P_PWM];
+        d.turn(C::Knob(1), 4);
+        let after = d.app.nav.tracks[idx].synth_params[P_PWM];
+        assert_ne!(after, before, "the DCO page's second knob did not turn the PWM");
+        d.press(C::Undo);
+        assert!((d.app.nav.tracks[idx].synth_params[P_PWM] - before).abs() < 1e-6, "UNDO did not take the turn back");
+        // The next page is the FILTER, the high-pass and then the cutoff.
+        d.press(C::PageNext);
+        let before = d.app.nav.tracks[idx].synth_params[P_CUTOFF];
+        d.turn(C::Knob(1), 3);
+        assert_ne!(d.app.nav.tracks[idx].synth_params[P_CUTOFF], before, "the FILTER page's second knob is not the cutoff");
+        let mid = d.app.nav.tracks[idx].synth_params[P_CUTOFF];
         d.press(C::FnLast).turn(C::Function, 2);
-        assert_ne!(d.app.nav.tracks[idx].synth_params[8], mid, "LAST did not turn the last knob");
+        assert_ne!(d.app.nav.tracks[idx].synth_params[P_CUTOFF], mid, "LAST did not turn the last knob");
     }
 
     /// On a step grid the pads are steps; everywhere else they are notes.

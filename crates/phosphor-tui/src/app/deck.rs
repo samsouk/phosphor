@@ -93,6 +93,7 @@ impl App {
                 }
             }
         }
+        self.mouse.hold_view = false;
         self.after_input();
     }
 
@@ -113,7 +114,7 @@ impl App {
             Intent::Shift | Intent::Navigate | Intent::Function | Intent::Volume(_) => {}
             Intent::FunctionTarget(target) => self.point_function(target),
             Intent::LoopRecord => self.toggle_loop_record(),
-            Intent::CountIn => self.cycle_count_in(),
+            Intent::CountIn => self.step_count_in(true),
             Intent::Tap => self.tap_tempo(std::time::Instant::now()),
             Intent::Browse => self.deck_browse(),
             Intent::NextPart => self.next_part(),
@@ -150,10 +151,30 @@ impl App {
         self.reconcile_sampler_preview();
         self.reconcile_sampler_source();
         self.reconcile_sampler_learn();
+        self.reconcile_pad_learn();
         // A Drum Rack's kit changes by the knob, undo, a session opening and
         // a kit saved over; the engine hears about all of them from here.
         self.reconcile_user_kits();
-        self.nav.follow_focus();
+        // So do a wavetable track's tables: its table knob, a patch, an undo.
+        self.reconcile_wavetables();
+        // A modulation gesture the keys have left is put away.
+        let on_panel = self.nav.focused_pane == Pane::ClipView
+            && self.nav.clip_view.focus == ClipViewFocus::PianoRoll
+            && self.nav.clip_view.clip_tab == ClipTab::InstConfig;
+        self.nav.settle_mod(on_panel);
+        self.reconcile_ruler();
+        self.reconcile_razor();
+        // The take lanes go with their comp, their track and the pane.
+        self.reconcile_takes();
+        // A crossfade whose join a move, a trim or an undo broke is a plain
+        // fade again; the fades mode goes with the clip it was on.
+        self.reconcile_fades();
+        // Whatever moved the cursor — a key, an undo, a track added or
+        // taken away — its row is one the pane draws.
+        self.nav.keep_cursor_in_view();
+        if !self.mouse.hold_view {
+            self.nav.follow_focus();
+        }
         self.refresh_deck();
     }
 
@@ -182,6 +203,12 @@ impl App {
 
     /// A key, through the keyboard's own door.
     pub(crate) fn press_chord(&mut self, chord: Chord) {
+        // Back is the deck's way out of the computer keyboard, as Esc is
+        // the keyboard's: the deck's other keys are never its notes.
+        if chord.key == Key::Esc && self.nav.computer_keys_play() {
+            self.computer_keys_off();
+            return;
+        }
         let (code, mut modifiers) = match chord.key {
             Key::Char(c) => (
                 KeyCode::Char(c),
@@ -198,7 +225,20 @@ impl App {
         self.press_code(code, modifiers);
     }
 
-    fn press_code(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+    /// A key pressed through the keyboard's own door, for the deck and the
+    /// mouse alike: whatever they do, a key already does. Never a note of
+    /// the computer keyboard's: the letters typed play while it is on, and
+    /// the keys a button presses do the button's job.
+    pub(crate) fn press_code(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let was = std::mem::replace(&mut self.pressing, true);
+        self.press_typed(code, modifiers);
+        self.pressing = was;
+    }
+
+    /// A key exactly as if it were typed, the computer keyboard's included:
+    /// a hint on the bottom bar is the key it names, so under Ctrl+K its
+    /// `esc` leaves the keyboard and its `z` drops an octave.
+    pub(crate) fn press_typed(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         self.handle_event(crossterm::event::Event::Key(crossterm::event::KeyEvent {
             code,
             modifiers,
@@ -207,14 +247,11 @@ impl App {
         }));
     }
 
-    /// Whether the keys are being typed into a field, where a letter is a
-    /// letter and only the arrow keys move.
-    fn typing(&self) -> bool {
-        self.nav.input_modal.open || (self.nav.file_picker.open && !self.nav.file_picker.list_owns_letters())
-    }
-
+    /// While a field that takes letters is up a letter is a letter, so the
+    /// deck's moves go in as the arrow keys, which every such field walks
+    /// with.
     pub(crate) fn press_nav(&mut self, dir: Nav, stride: bool) {
-        if self.typing() {
+        if self.nav.typing() {
             let code = match dir {
                 Nav::Up => KeyCode::Up,
                 Nav::Down => KeyCode::Down,
